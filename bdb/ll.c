@@ -1097,11 +1097,22 @@ static int ll_dta_upd_int(bdb_state_type *bdb_state, int rrn,
              * Otherwise there could be splits in the middle of the btree,
              * which we can't handle under page-order tablescan.  */
 
+            /* Carry the old record's insert time forward so the update does not
+             * reset it: from its odh2 header, or for an odh1 record its genid's
+             * time (unknown under genid48).  Data record only. */
+            uint32_t preserve_insert_secs = 0;
+            if (dtafile == 0 && malloceddta) {
+                if (!peek_odh2_insert_secs(old_dta_out_lcl.data, old_dta_out_lcl.size, &preserve_insert_secs))
+                    preserve_insert_secs =
+                        genid_contains_time(bdb_state) ? (uint32_t)bdb_genid_timestamp(oldgenid) : ODH2_TIME_UNKNOWN;
+                else if (preserve_insert_secs == 0)
+                    preserve_insert_secs = ODH2_TIME_UNKNOWN; /* odh2 with no known insert time: keep it unknown */
+            }
+
             /* Format the payload. */
             DBT packeddta;
-            rc = bdb_prepare_put_pack_updateid(bdb_state, is_blob, dta,
-                                               &packeddta, -1, &freedtaptr,
-                                               formatted_record, odhready);
+            rc = bdb_prepare_put_pack_updateid(bdb_state, is_blob, dta, &packeddta, -1, &freedtaptr, formatted_record,
+                                               odhready, preserve_insert_secs);
             if (rc != 0) {
                 /* packeddta still aliases the caller's unpacked record.  Writing
                  * it would store a record with no ODH, and poke_updateid() below
