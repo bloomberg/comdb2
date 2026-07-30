@@ -843,6 +843,15 @@ static int newsql_row(struct sqlclntstate *clnt, struct response_data *arg,
         r.row_id = arg->row_id;
     }
 
+    /* A reply's length is a signed 32-bit field: a row whose blobs add up past it can't be sent */
+    size_t packed_len = cdb2__sqlresponse__get_packed_size(&r);
+    if (packed_len > INT_MAX - 1024) {
+        char err[128];
+        snprintf(err, sizeof(err), "row too large to send (%zu bytes, maximum %d)", packed_len, INT_MAX - 1024);
+        newsql_error(clnt, err, CDB2__ERROR_CODE__INTERNAL);
+        return -1;
+    }
+
     if (postpone) {
         return newsql_save_postponed_row(clnt, &r);
     } else if (arg->pingpong) {
