@@ -27,4 +27,5 @@ message ImportData {
     required int32 ipu=20;
     required int32 isc=21;
     required int32 dc_odh=22;
+    optional int32 odh2=23; /* absent from older sources, which have no odh2 records */
 }

@@ -402,6 +402,28 @@ function test_resume_is_blocked() {
 	)
 }
 
+function test_import_keeps_odh2_format() {
+	(
+		# Given an odh2 source table whose rows were updated, and a destination creating odh1 tables
+		local src_tbl=odh2tbl dst_tbl=odh2tbl
+		local csc2='schema { int a int c } keys { "A" = a }'
+		query_src_db "create table $src_tbl { $csc2 }" && \
+		query_src_db "insert into $src_tbl(a, c) select value, value from generate_series(1, 10)" && \
+		sleep 2 && query_src_db "update $src_tbl set c = c + 1" > /dev/null || return 1
+		set_dst_tunable "init_with_odh2 0"
+		query_dst_db "create table $dst_tbl { $csc2 }" > /dev/null
+		trap "set_dst_tunable 'init_with_odh2 1'; query_src_db 'drop table $src_tbl'; query_dst_db 'drop table $dst_tbl'" EXIT
+
+		# When
+		query_dst_db "replace table $dst_tbl with LOCAL_$SRC_DBNAME.$src_tbl" > /dev/null || return 1
+
+		# Then the table keeps the source's odh2 format: an index read fetches each row's later update time
+		local q="select comdb2_update_timestamp > comdb2_insert_timestamp from $dst_tbl where a = 5"
+		query_dst_db "explain query plan $q" | grep -q "USING INDEX" || { echo_err "$FUNCNAME: lookup not via index"; return 1; }
+		[[ $(query_dst_db_opts "$q" "--tabs") == "1" ]] || { echo_err "$FUNCNAME: imported odh2 row lost its update time"; return 1; }
+	)
+}
+
 function run_basic_test() {
 	(
 		# Given

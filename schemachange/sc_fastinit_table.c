@@ -127,13 +127,17 @@ int do_fastinit(struct ireq *iq, struct schema_change_type *s, tran_type *tran)
         datacopy_odh = 1;
     }
 
+    /* Follow the current init_with_odh2, so a rebuild upgrades or downgrades every record; needs odh */
+    newdb->odh2 = gbl_init_with_odh2;
+    if (!s->headers)
+        newdb->odh2 = 0;
+
     /* we set compression /odh options in bdb only here.
        for full operation they also need to be set in the meta tables.
        however the new db gets its meta table assigned further down,
        so we can't set meta options until we're there. */
-    set_bdb_option_flags(newdb, s->headers, s->ip_updates,
-                         newdb->instant_schema_change, newdb->schema_version,
-                         s->compress, s->compress_blobs, datacopy_odh);
+    set_bdb_option_flags(newdb, s->headers, s->ip_updates, newdb->instant_schema_change, newdb->schema_version,
+                         s->compress, s->compress_blobs, datacopy_odh, newdb->odh2);
 
     MEMORY_SYNC;
 
