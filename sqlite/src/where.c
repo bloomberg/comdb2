@@ -549,7 +549,12 @@ static int isDistinctRedundant(
   */
   for(i=0; i<pDistinct->nExpr; i++){
     Expr *p = sqlite3ExprSkipCollate(pDistinct->a[i].pExpr);
+#if defined(SQLITE_BUILDING_FOR_COMDB2)
+    /* rowid and comdb2_rowid are unique; the timestamp pseudo-columns (-3..-5) are not */
+    if( p->op==TK_COLUMN && p->iTable==iBase && p->iColumn<0 && p->iColumn>=-2 ) return 1;
+#else
     if( p->op==TK_COLUMN && p->iTable==iBase && p->iColumn<0 ) return 1;
+#endif
   }
 
   /* Loop through all indices on the table, checking each to see if it makes

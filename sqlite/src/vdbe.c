@@ -27,6 +27,8 @@
 #include <strings.h>
 #include <sql.h>
 
+int comdb2genidcontainstime(void);
+
 /* Comdb2 routines called from vdbe */
 void set_cook_fields(BtCursor *pCur, int cols);
 void sqlite3SetConversionError(void);
@@ -94,13 +96,28 @@ void getRowid(BtCursor *pCursor, i64 rowId, u8 p3, Mem *pOut)
     sqlite3VdbeMemSetStr(pOut, zRowId, nRowId, SQLITE_UTF8, sqlite3_free);
     return;
   }
-  if( p3==2 ){
+  /* p3 2/3: comdb2_rowtimestamp and comdb2_insert_timestamp (same value),
+   * p3 4: comdb2_update_timestamp.  Prefer the odh2 header time; with none,
+   * an odh1 row falls back to its time-based genid.  NULL for a synthetic row
+   * or an odh1 row under genid48, whose genid carries no time. */
+  if( p3==2 || p3==3 || p3==4 ){
     unsigned long long genId = 0;
+    u32 secs;
     if( sqlite3BtreeGetGenId(rowId, &genId, 0, 0)!=SQLITE_OK ){
       MemSetTypeFlag(pOut, MEM_Null);
       return;
     }
-    pOut->u.i = (genId & 0xffffffff00000000ull) >> 32;
+    secs = (p3==4) ? sqlite3BtreeUpdateTimestamp(pCursor)
+                   : sqlite3BtreeInsertTimestamp(pCursor);
+    if( secs==0 ){
+      /* GENID_SYNTHETIC_BIT (top bit) set => uncommitted synthetic row. */
+      if( (genId & 0x8000000000000000ull) || !comdb2genidcontainstime() ){
+        MemSetTypeFlag(pOut, MEM_Null);
+        return;
+      }
+      secs = (u32)((genId & 0xffffffff00000000ull) >> 32);
+    }
+    pOut->u.i = secs;
     MemSetTypeFlag(pOut, MEM_Int);
     sqlite3VdbeMemDatetimefy(pOut);
   }
@@ -6050,6 +6067,13 @@ case OP_Rowid: {                 /* out2 */
     pOut->flags = MEM_Null;
     break;
   }else if( pC->deferredMoveto ){
+#if defined(SQLITE_BUILDING_FOR_COMDB2)
+    /* Timestamps come from the cursor's row, so finish the deferred seek first */
+    if( pOp->p3>=2 && pOp->p3<=4 ){
+      rc = sqlite3VdbeFinishMoveto(pC);
+      if( rc ) goto abort_due_to_error;
+    }
+#endif
     v = pC->movetoTarget;
 #ifndef SQLITE_OMIT_VIRTUALTABLE
   }else if( pC->eCurType==CURTYPE_VTAB ){

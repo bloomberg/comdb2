@@ -2068,8 +2068,8 @@ err:
                 get_flags |= DB_DIRTY_READ;
 
             /* now get the data */
-            rc = bdb_get_unpack(bdb_state, bdb_state->dbp_data[0][dtafile], tid,
-                                &dbt_key, &dbt_data, ver, get_flags);
+            rc = bdb_get_unpack_times(bdb_state, bdb_state->dbp_data[0][dtafile], tid, &dbt_key, &dbt_data, ver,
+                                      get_flags, &args->insert_secs, &args->update_secs);
 
             if (rc == 0) {
                 *genid = foundgenid;
