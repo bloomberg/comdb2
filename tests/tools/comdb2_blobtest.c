@@ -41,6 +41,16 @@ int main(int argc, char *argv[]) {
         printf("can't allocate %llu bytes for buffer\n", sz);
         return 1;
     }
+    /* BLOBTEST_RANDOM=1: incompressible bytes, so the full size reaches disk */
+    if (getenv("BLOBTEST_RANDOM")) {
+        uint64_t x = 0x9e3779b97f4a7c15ULL ^ (uint64_t)id;
+        for (unsigned long long i = 0; i < sz; i++) {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            ((unsigned char *)buf)[i] = (unsigned char)x;
+        }
+    }
     cdb2_hndl_tp *db;
     int rc = cdb2_open(&db, dbname, "default", 0);
     if (rc) {
