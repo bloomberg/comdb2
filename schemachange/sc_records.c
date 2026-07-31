@@ -458,6 +458,7 @@ void convert_record_data_cleanup(struct convert_record_data *data)
         free(data->old_blb_buf);
         data->old_blb_buf = NULL;
     }
+    data->blb_buf_cap = data->old_blb_buf_cap = 0;
     if (data->rec) {
         free_db_record(data->rec);
         data->rec = NULL;
@@ -2240,6 +2241,21 @@ static void clear_redo_genid_hash(hash_t *h)
     hash_clear(h);
 }
 
+/* Blob records can be ~2GB, so grow to the size reconstruct reports rather than preallocating the max */
+static int grow_blb_buf(void **buf, int *cap, int need)
+{
+    void *p;
+    if (need < 1)
+        need = 1;
+    if (*buf && *cap >= need)
+        return 0;
+    if ((p = realloc(*buf, need)) == NULL)
+        return -1;
+    *buf = p;
+    *cap = need;
+    return 0;
+}
+
 static int unpack_blob_record(struct convert_record_data *data, void *blb_buf,
                               int dtalen, blob_status_t *blb, int blbix)
 {
@@ -2314,15 +2330,6 @@ static int reconstruct_blob_records(struct convert_record_data *data,
     bdb_osql_log_rec_t *rec = NULL;
     int blbix = 0;
 
-    if (!data->blb_buf) {
-        data->blb_buf = malloc(max_blob_length_for_table(data->from) + ODH_SIZE_RESERVE);
-        if (!data->blb_buf) {
-            logmsg(LOGMSG_ERROR, "%s:%d failed to malloc blob buffer\n",
-                   __func__, __LINE__);
-            return -1;
-        }
-    }
-
     LISTC_FOR_EACH(&pbrecs->recs, rec, lnk)
     {
         if ((rc = logc->get(logc, &rec->lsn, logdta, DB_SET)) != 0) {
@@ -2368,10 +2375,15 @@ static int reconstruct_blob_records(struct convert_record_data *data,
                 free_ptr = add_dta;
             }
 
-            /* Reconstruct the add. */
-            if ((rc = bdb_reconstruct_add(bdb_state, &rec->lsn, NULL, sizeof(genid_t), data->blb_buf,
-                                          max_blob_length_for_table(data->from) + ODH_SIZE_RESERVE, &dtalen, &ixlen)) !=
-                0) {
+            /* Reconstruct the add into an exact-size buffer */
+            void *addbuf = NULL;
+            rc = bdb_reconstruct_add_alloc(bdb_state, &rec->lsn, NULL, sizeof(genid_t), &addbuf, &dtalen, &ixlen);
+            if (rc == 0) {
+                free(data->blb_buf);
+                data->blb_buf = addbuf;
+                data->blb_buf_cap = dtalen;
+            }
+            if (rc != 0) {
                 logmsg(LOGMSG_ERROR, "%s:%d failed to reconstruct add rc=%d\n",
                        __func__, __LINE__, rc);
                 goto error;
@@ -2408,7 +2420,11 @@ static int reconstruct_blob_records(struct convert_record_data *data,
                 free_ptr = del_dta;
             }
 
-            /* Reconstruct the delete. */
+            /* Reconstruct the delete (its length is logged, so size the buffer to it first). */
+            if (grow_blb_buf(&data->blb_buf, &data->blb_buf_cap, dtalen)) {
+                rc = -1;
+                goto error;
+            }
             if ((rc = bdb_reconstruct_delete(
                      bdb_state, &rec->lsn, &page, &index, NULL, sizeof(genid_t),
                      data->blb_buf, dtalen, &dtalen)) != 0) {
@@ -2426,16 +2442,6 @@ static int reconstruct_blob_records(struct convert_record_data *data,
             break;
         case DB_llog_undo_upd_dta:
         case DB_llog_undo_upd_dta_lk:
-            if (!data->old_blb_buf) {
-                data->old_blb_buf = malloc(max_blob_length_for_table(data->from) + ODH_SIZE_RESERVE);
-                if (!data->old_blb_buf) {
-                    logmsg(LOGMSG_ERROR, "%s:%d failed to malloc blob buffer\n",
-                           __func__, __LINE__);
-                    rc = -1;
-                    goto error;
-                }
-            }
-
             if (rec->type == DB_llog_undo_upd_dta_lk) {
                 if ((rc = llog_undo_upd_dta_lk_read(
                          bdb_state->dbenv, logdta->data, &upd_dta_lk)) != 0) {
@@ -2458,17 +2464,22 @@ static int reconstruct_blob_records(struct convert_record_data *data,
                 dtalen = upd_dta->old_dta_len;
             }
 
-            if (0 ==
-                bdb_inplace_cmp_genids(data->from->handle, oldgenid, genid)) {
-                rc = bdb_reconstruct_inplace_update(
-                    bdb_state, &rec->lsn, data->old_blb_buf, &prevlen,
-                    data->blb_buf, &updlen, NULL, NULL, NULL);
+            /* Reconstruct both records into exact-size buffers */
+            void *oldbuf = NULL, *newbuf = NULL;
+            if (0 == bdb_inplace_cmp_genids(data->from->handle, oldgenid, genid)) {
+                rc = bdb_reconstruct_inplace_update_alloc(bdb_state, &rec->lsn, &oldbuf, &prevlen, &newbuf, &updlen,
+                                                          NULL, NULL, NULL);
             } else {
-                prevlen = updlen = max_blob_length_for_table(data->from) + ODH_SIZE_RESERVE;
-                rc = bdb_reconstruct_update(bdb_state, &rec->lsn, &page, &index,
-                                            NULL, NULL, data->old_blb_buf,
-                                            &prevlen, NULL, NULL, data->blb_buf,
-                                            &updlen);
+                rc = bdb_reconstruct_update_alloc(bdb_state, &rec->lsn, &page, &index, &oldbuf, &prevlen, &newbuf,
+                                                  &updlen);
+            }
+            if (rc == 0) {
+                free(data->old_blb_buf);
+                data->old_blb_buf = oldbuf;
+                data->old_blb_buf_cap = prevlen;
+                free(data->blb_buf);
+                data->blb_buf = newbuf;
+                data->blb_buf_cap = updlen;
             }
             if (rc != 0) {
                 logmsg(LOGMSG_ERROR,
@@ -2535,8 +2546,8 @@ static int unpack_and_upgrade_ondisk_record(struct convert_record_data *data,
                                             void *unpack, struct odh *odh)
 {
     int rc = 0;
-    if ((rc = bdb_unpack(data->from->handle, dta, *dtalen, unpack,
-                         data->from->lrl + ODH_SIZE, odh, NULL)) != 0) {
+    if ((rc = bdb_unpack(data->from->handle, dta, *dtalen, unpack, data->from->lrl + ODH_SIZE_RESERVE, odh, NULL)) !=
+        0) {
         logmsg(LOGMSG_ERROR, "%s:%d error unpacking buf rc=%d\n", __func__,
                __LINE__, rc);
         return rc;
@@ -2652,7 +2663,7 @@ static int live_sc_redo_add(struct convert_record_data *data, DB_LOGC *logc,
     llog_undo_add_dta_args *add_dta = NULL;
     llog_undo_add_dta_lk_args *add_dta_lk = NULL;
 
-    dtalen = data->from->lrl + ODH_SIZE;
+    dtalen = data->from->lrl + ODH_SIZE_RESERVE;
     brecs.genid = rec->genid;
     pbrecs = hash_find(data->blob_hash, &brecs);
     if (pbrecs) {
@@ -3051,7 +3062,7 @@ static int live_sc_redo_update(struct convert_record_data *data, DB_LOGC *logc,
     } else {
         unsigned long long prevgenid, newgenid;
         int prevgenidlen, newgenidlen;
-        prevlen = updlen = data->from->lrl + ODH_SIZE;
+        prevlen = updlen = data->from->lrl + ODH_SIZE_RESERVE;
         prevgenidlen = newgenidlen = sizeof(unsigned long long);
         rc = bdb_reconstruct_update(bdb_state, &rec->lsn, &page, &index,
                                     &prevgenid, &prevgenidlen,
@@ -3665,10 +3676,10 @@ void *live_sc_logical_redo_thd(struct convert_record_data *data)
     }
 
     listc_init(&data->redo_lsns, offsetof(struct redo_genid_lsns, linkv));
-    data->dta_buf = malloc(data->from->lrl + ODH_SIZE);
-    data->old_dta_buf = malloc(data->from->lrl + ODH_SIZE);
-    data->unpack_dta_buf = malloc(data->from->lrl + ODH_SIZE);
-    data->unpack_old_dta_buf = malloc(data->from->lrl + ODH_SIZE);
+    data->dta_buf = malloc(data->from->lrl + ODH_SIZE_RESERVE);
+    data->old_dta_buf = malloc(data->from->lrl + ODH_SIZE_RESERVE);
+    data->unpack_dta_buf = malloc(data->from->lrl + ODH_SIZE_RESERVE);
+    data->unpack_old_dta_buf = malloc(data->from->lrl + ODH_SIZE_RESERVE);
     data->blb_buf = NULL;
     data->old_blb_buf = NULL;
     if (!data->dta_buf || !data->old_dta_buf || !data->unpack_dta_buf ||

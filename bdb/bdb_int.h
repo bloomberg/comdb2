@@ -1534,6 +1534,14 @@ int bdb_reconstruct_inplace_update(bdb_state_type *bdb_state, DB_LSN *startlsn,
                                    int *newd_sz, int *offset, int *outpage,
                                    int *outidx);
 
+/* _alloc variants malloc the data records to their exact size; caller frees */
+int bdb_reconstruct_add_alloc(bdb_state_type *bdb_state, DB_LSN *startlsn, void *key, int keylen, void **data,
+                              int *p_dtalen, int *p_keylen);
+int bdb_reconstruct_update_alloc(bdb_state_type *bdb_state, DB_LSN *startlsn, int *page, int *index, void **prevdata,
+                                 int *prevdatalen, void **newdata, int *newdatalen);
+int bdb_reconstruct_inplace_update_alloc(bdb_state_type *bdb_state, DB_LSN *startlsn, void **origd, int *origd_sz,
+                                         void **newd, int *newd_sz, int *offset, int *outpage, int *outidx);
+
 unsigned long long get_id(bdb_state_type *bdb_state);
 
 int bdb_get_active_stripe_int(bdb_state_type *bdb_state);
