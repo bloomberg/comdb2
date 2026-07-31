@@ -49,6 +49,8 @@ struct convert_record_data {
     void *unpack_old_dta_buf;
     void *blb_buf;
     void *old_blb_buf;
+    int blb_buf_cap; /* blob buffers grow to the largest reconstructed record */
+    int old_blb_buf_cap;
     tran_type *trans;
     enum convert_scan_mode scanmode;
     int live, lastrrn, lasttime, outrc;
