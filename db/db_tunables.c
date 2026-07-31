@@ -1230,6 +1230,17 @@ static int fdb_push_write_update(void *context, void *value)
     return 0;
 }
 
+/* randomize_odh2 leaves odh2 records behind when turned off, so remember it was ever on */
+static int randomize_odh2_update(void *context, void *value)
+{
+    comdb2_tunable *tunable = (comdb2_tunable *)context;
+    int val = *(int *)value;
+    *(int *)tunable->var = val;
+    if (val)
+        gbl_odh2_randomized = 1;
+    return 0;
+}
+
 static int fdb_push_update(void *context, void *value)
 {
     comdb2_tunable *tunable = (comdb2_tunable *)context;
