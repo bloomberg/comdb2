@@ -465,6 +465,51 @@ int bdb_fetch_blobs_by_rrn_and_genid_cursor(
         blobptrs, pparent, args, bdberr);
 }
 
+/* Read a data record's odh2 times under the parent cursor's curtran (its locker and snapshot).
+ * Reads only the header; tables that can't hold odh2 skip the fetch. */
+int bdb_fetch_odh2_times_cursor(bdb_state_type *bdb_state, unsigned long long genid, bdb_cursor_ifn_t *pparent,
+                                uint32_t *insert_secs, uint32_t *update_secs, int *bdberr)
+{
+    bdb_cursor_impl_t *parent = pparent->impl;
+    uint8_t hdr[ODH2_SIZE];
+    DBT key = {0}, data = {0};
+    int rc;
+
+    *insert_secs = *update_secs = 0;
+    *bdberr = 0;
+    if (is_genid_synthetic(genid))
+        return -1;
+    if (!bdb_may_have_odh2(bdb_state))
+        return 0;
+
+    BDB_READLOCK("bdb_fetch_odh2_times_cursor");
+    DB *dbp = get_dbp_from_genid(bdb_state, 0, genid, NULL);
+    DBC *dbcp =
+        get_cursor_for_cursortran_flags(parent->curtran, dbp, parent->use_snapcur ? DB_CUR_SNAPSHOT : 0, bdberr);
+    if (!dbcp) {
+        BDB_RELLOCK();
+        return -1;
+    }
+    if (ip_updates_enabled(bdb_state))
+        genid = get_search_genid(bdb_state, genid);
+    key.data = &genid;
+    key.size = key.ulen = sizeof(genid);
+    key.flags = DB_DBT_USERMEM;
+    data.data = hdr;
+    data.ulen = data.dlen = sizeof(hdr);
+    data.flags = DB_DBT_USERMEM | DB_DBT_PARTIAL;
+    rc = dbcp->c_get(dbcp, &key, &data, DB_SET);
+    if (rc == 0 && data.size == ODH2_SIZE && (hdr[0] & ODH2_FLAG)) {
+        *insert_secs = ((uint32_t)hdr[8] << 24) | ((uint32_t)hdr[9] << 16) | ((uint32_t)hdr[10] << 8) | hdr[11];
+        *update_secs = ((uint32_t)hdr[12] << 24) | ((uint32_t)hdr[13] << 16) | ((uint32_t)hdr[14] << 8) | hdr[15];
+    }
+    dbcp->c_close(dbcp);
+    BDB_RELLOCK();
+    if (rc == DB_LOCK_DEADLOCK)
+        *bdberr = BDBERR_DEADLOCK;
+    return rc ? -1 : 0;
+}
+
 int bdb_fetch_blobs_by_rrn_and_genid_tran(
     bdb_state_type *bdb_state, tran_type *tran, int rrn,
     unsigned long long genid, int numblobs, int *dtafilenums, size_t *blobsizes,

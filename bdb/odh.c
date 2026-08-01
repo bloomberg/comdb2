@@ -289,6 +289,12 @@ void bdb_odh2_keep_times(uint32_t insert_secs, uint32_t update_secs)
     keep_update_secs = update_secs;
 }
 
+/* Can this table hold odh2 records?  If not there are no timestamps to read. */
+int bdb_may_have_odh2(bdb_state_type *bdb_state)
+{
+    return bdb_state->ondisk_header && (bdb_state->odh2 || !genid_contains_time(bdb_state));
+}
+
 void init_odh(bdb_state_type *bdb_state, struct odh *odh, void *rec,
               size_t reclen, int is_blob)
 {
