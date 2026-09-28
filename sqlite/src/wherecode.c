@@ -1198,9 +1198,12 @@ static void codeCursorHint(
   if( gbl_fdb_set_cursor_hint_by_from_position ){
     /* HACK: The FROM-clause item at this loop's level is not the table this
     ** loop reads once the planner reorders the join. */
-    if( pWInfo->pTabList->a[pLevel - pWInfo->a].zDatabase==NULL ) return;
-  }else if( pTabItem->pTab==0
-         || sqlite3SchemaToIndex(db, pTabItem->pTab->pSchema)<=1 ){
+    SrcItem *pLevelItem = &pWInfo->pTabList->a[pLevel - pWInfo->a];
+    if( pLevelItem->fg.fixedSchema
+     || pLevelItem->fg.isSubquery
+     || pLevelItem->u4.zDatabase==NULL ) return;
+  }else if( pTabItem->pSTab==0
+         || sqlite3SchemaToIndex(db, pTabItem->pSTab->pSchema)<=1 ){
     /* Only remote cursors act on hints; schema indexes above 1 are remote
     ** databases. */
     return;
