@@ -1417,7 +1417,7 @@ void check_ireq_sc_state_clean(struct ireq *iq)
  *  - during resume run, pscs contains a malloced list (there is no osqlsession) of schema changes recovered from the
  * persistent sclist
  */
-static int bplog_schemachange_run(struct ireq *iq, uuid_t uuid, void *pscs)
+static int bplog_schemachange_run(struct ireq *iq, uuid_t uuid, void *pscs, struct sc_tran_ctx *ctx)
 {
     LISTC_T(struct schema_change_type) *scs = pscs;
     struct schema_change_type *sc, *tmp;
@@ -1435,6 +1435,14 @@ static int bplog_schemachange_run(struct ireq *iq, uuid_t uuid, void *pscs)
      * sc_pending_mtx is not needed.  Computed here, never from inside the loop,
      * so a thread already dispatched can never observe a stale value. */
     iq->sc_shared = (scs->count > 1);
+
+    /* the schema changes of this transaction share ctx */
+    if (ctx) {
+        LISTC_FOR_EACH(scs, sc, scs_lnk)
+        {
+            sc_tran_ctx_attach(sc, ctx);
+        }
+    }
 
     /* run the asynchronous (do_XX) part of the schema changes;
      * this will have the successfully started linked in iq->sc_pending;
@@ -1775,14 +1783,24 @@ int bplog_schemachange(struct ireq *iq)
         return ERR_SC;
     }
 
-    rc = bplog_schemachange_run(iq, iq->sorese->uuid, &iq->sorese->scs);
+    struct sc_tran_ctx *ctx = sc_tran_ctx_new();
+
+    rc = bplog_schemachange_run(iq, iq->sorese->uuid, &iq->sorese->scs, ctx);
 
     /* this will handle the schema changes that were submitted and
      * are now hanging in iq->sc_pending
      */
 
     /* TODO: review rc and replace that with iq->errstat */
-    return bplog_schemachange_wait(iq, rc);
+    rc = bplog_schemachange_wait(iq, rc);
+
+    /* all the schema change threads are done, publish their results */
+    if (ctx) {
+        sc_tran_ctx_publish(ctx, iq);
+        sc_tran_ctx_put(ctx);
+    }
+
+    return rc;
 }
 
 int get_schema_change_txns(struct ireq *iq, tran_type **logi,
@@ -2385,7 +2403,10 @@ int resume_sc_multiddl_txn(sc_list_t *scl, hash_t *tables)
      *   waiting for them to finish (by means of scs_status)
      *
      */
-    rc = bplog_schemachange_run(iq, scl->uuid, &scs);
+    struct sc_tran_ctx *ctx = sc_tran_ctx_new();
+    rc = bplog_schemachange_run(iq, scl->uuid, &scs, ctx);
+    if (ctx)
+        sc_tran_ctx_put(ctx); /* no client to publish to; the schema changes hold it */
     /* iq->sc_pending alone is not a reliable "nothing started" test: a resumed
      * partition merge returns after dispatching a thread that links into
      * sc_pending later, and still uses iq until it signals its status
