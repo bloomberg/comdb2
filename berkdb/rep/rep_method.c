@@ -1441,6 +1441,7 @@ restart:
 		rep->tally_off, __func__, __LINE__) != 0) {
 		logmsg(LOGMSG_USER,
 				"%s line %d rep-tally failed, lockdone\n", __func__, __LINE__);
+		ret = DB_REP_UNAVAIL;
 		goto lockdone;
 	}
 	__rep_cmp_vote(dbenv, rep, &rep->eid, rep->egen, &lsn, priority, 
