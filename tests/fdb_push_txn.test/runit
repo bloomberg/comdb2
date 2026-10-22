@@ -362,6 +362,50 @@ EOF
 sp_expect "client transaction, sp: remote insert, local update, rollback" SRC "select count(*) from t where id=19" 1
 sp_expect "client transaction, sp: remote insert, local update, rollback" REM "select count(*) from t where id=211" 0
 
+# effects of a procedure transaction count each pushed write once, with the
+# local writes
+create_sp sp_txn_effects <<EOF
+    db:begin()
+    db:exec("insert into ${RTBL} select value from generate_series(212, 213)")
+    db:exec("insert into t values (701)")
+    db:exec("insert into ${RTBL} values (214)")
+    db:commit()
+EOF
+echo "== sp: begin, remote insert, local insert, remote insert, commit, effects"
+eff=$(commit_effects <<EOF
+exec procedure sp_txn_effects()
+EOF
+)
+echo "sp commit effects: $eff"
+[[ "$eff" != "4 0 0 0 4" ]] && spfail="$spfail\nsp transaction effects '$eff', expected '4 0 0 0 4'"
+sp_expect "sp: transaction effects" SRC "select count(*) from t where id=701" 1
+sp_expect "sp: transaction effects" REM "select count(*) from t where id between 212 and 214" 3
+
+# a remote write cannot be pushed in a procedure transaction that is not
+# socksql, like in a client transaction
+create_sp sp_txn_rc <<EOF
+    db:begin()
+    db:exec("insert into t values (702)")
+    local _, rc = db:exec("insert into ${RTBL} values (215)")
+    if rc ~= 0 then
+        db:emit(db:error())
+        db:rollback()
+        return 0
+    end
+    db:commit()
+EOF
+echo "== sp: read committed, begin, local insert, remote insert"
+out=$($SRC default - 2>&1 <<EOF
+set transaction read committed
+exec procedure sp_txn_rc()
+EOF
+)
+echo "$out"
+echo "$out" | grep -q "cannot be pushed in a READ COMMITTED transaction" ||
+    spfail="$spfail\nsp read committed transaction: remote write was not rejected"
+sp_expect "sp: read committed transaction" SRC "select count(*) from t where id=702" 0
+sp_expect "sp: read committed transaction" REM "select count(*) from t where id=215" 0
+
 [[ -n "$spfail" ]] && failexit "stored procedure transactions:$(echo -e "$spfail")"
 
 if cat ${TESTDIR}/logs/${SECONDARY_DBNAME}*.db 2>/dev/null | grep -q "wrong sql transaction"; then

@@ -173,7 +173,7 @@ int fdb_push_write_setup(Parse *pParse, enum ast_type type, Table *pTab)
         return -1;
     }
 
-    if (clnt->in_client_trans && clnt->dbtran.mode != TRANLEVEL_SOSQL) {
+    if (in_sql_trans(clnt) && clnt->dbtran.mode != TRANLEVEL_SOSQL) {
         sqlite3ErrorMsg(pParse, "remote write to %s cannot be pushed in a %s transaction", pDb->zDbSName,
                         tranlevel_tostr(clnt->dbtran.mode));
         return -1;
@@ -734,7 +734,7 @@ int handle_fdb_push_write(sqlclntstate *clnt, struct errstat *err, int n_extra_s
             rc = -2;
             goto free;
         }
-        if (clnt->in_client_trans) {
+        if (in_sql_trans(clnt)) {
             /* if not standalone, and this is the first reachout to this fdb, send begin;
              * mark the remote transaction, so commit/rollback reach it even if
              * there is no local transaction
@@ -915,7 +915,7 @@ int handle_fdb_push_write(sqlclntstate *clnt, struct errstat *err, int n_extra_s
         }
     }
 
-    if (!clnt->in_client_trans) {
+    if (!in_sql_trans(clnt)) {
         goto free;
     }
 
