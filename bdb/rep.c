@@ -727,6 +727,16 @@ int gbl_throttle_logput_trace = 0;
 /* The CATCHUP_WINDOW default: a node gets live log again once the master starts waiting for it */
 int gbl_incoherent_logput_window = 40000000;
 
+static unsigned long long rep_bytes_behind(bdb_state_type *bdb_state, struct interned_string *host)
+{
+    struct hostinfo *h = retrieve_hostinfo(host);
+    struct hostinfo *m = retrieve_hostinfo(bdb_state->repinfo->master_host_interned);
+    DB_LSN *lsnp = &h->seqnum.lsn;
+    DB_LSN *masterlsn = &m->seqnum.lsn;
+    /* A node at or past the master (a starting node acks INT_MAX:INT_MAX) is 0 bytes behind */
+    return log_compare(masterlsn, lsnp) > 0 ? subtract_lsn(bdb_state, masterlsn, lsnp) : 0;
+}
+
 static int throttle_updates_incoherent_nodes(netinfo_type *netinfo_ptr, struct interned_string *host)
 {
     bdb_state_type *bdb_state = net_get_usrptr(netinfo_ptr);
@@ -748,15 +758,7 @@ static int throttle_updates_incoherent_nodes(netinfo_type *netinfo_ptr, struct i
 
     /* INCOHERENT & INCOHERENT_SLOW */
     if (is_incoherent(bdb_state, host)) {
-
-        DB_LSN *lsnp, *masterlsn;
-        struct hostinfo *h = retrieve_hostinfo(host);
-        struct hostinfo *m = retrieve_hostinfo(bdb_state->repinfo->master_host_interned);
-
-        lsnp = &h->seqnum.lsn;
-        masterlsn = &m->seqnum.lsn;
-        /* A node at or past the master (a starting node acks INT_MAX:INT_MAX) is 0 bytes behind */
-        cntbytes = log_compare(masterlsn, lsnp) > 0 ? subtract_lsn(bdb_state, masterlsn, lsnp) : 0;
+        cntbytes = rep_bytes_behind(bdb_state, host);
         if (cntbytes > window) {
             ret = 1;
             throttles++;
@@ -801,6 +803,8 @@ void rep_reset_send_callcount(void) { callcount = 0; }
 void rep_reset_send_bytecount(void) { bytecount = 0; }
 
 extern int gbl_decoupled_logputs;
+
+__thread int bdb_sc_nodrop_logputs;
 
 int berkdb_send_rtn(DB_ENV *dbenv, const DBT *control, const DBT *rec,
                     const DB_LSN *lsnp, char *host, uint32_t flags,
@@ -1014,8 +1018,8 @@ int berkdb_send_rtn(DB_ENV *dbenv, const DBT *control, const DBT *rec,
         type[num] = USER_TYPE_BERKDB_REP;
         flag[num] = (is_logput ? NET_SEND_LOGPUT : (NET_SEND_NODROP | NET_SEND_NODELAY)) |
                     ((flags & DB_REP_NODROP) ? NET_SEND_NODROP : 0) |
-                    (bdb_state->attr->net_inorder_logputs ? NET_SEND_INORDER : 0) |
-                    (nodelay ? NET_SEND_NODELAY : 0) |
+                    ((is_logput && bdb_sc_nodrop_logputs) ? NET_SEND_NODROP : 0) |
+                    (bdb_state->attr->net_inorder_logputs ? NET_SEND_INORDER : 0) | (nodelay ? NET_SEND_NODELAY : 0) |
                     (flags & DB_REP_TRACE ? NET_SEND_TRACE : 0);
         ++num;
         rc = net_send_all(bdb_state->repinfo->netinfo, num, data, sz, type, flag);
@@ -1044,7 +1048,7 @@ int berkdb_send_rtn(DB_ENV *dbenv, const DBT *control, const DBT *rec,
         if (!is_logput)
             sendflags |= (NET_SEND_NODROP | NET_SEND_NODELAY);
 
-        if (flags & DB_REP_NODROP)
+        if ((flags & DB_REP_NODROP) || (is_logput && bdb_sc_nodrop_logputs))
             sendflags |= NET_SEND_NODROP;
 
         if (bdb_state->attr->net_inorder_logputs)
@@ -2039,6 +2043,19 @@ void bdb_all_incoherent(bdb_state_type *bdb_state)
                        __func__, __LINE__);
 
     Pthread_mutex_unlock(&(bdb_state->coherent_state_lock));
+}
+
+int bdb_rep_net_pressure(bdb_state_type *bdb_state, struct net_wr_pressure *peers, int max, size_t *wr_max)
+{
+    int n = net_get_wr_pressure(bdb_state->repinfo->netinfo, peers, max, wr_max);
+    uint32_t window = gbl_incoherent_logput_window;
+    for (int i = 0; i < n; ++i) {
+        if (!peers[i].host)
+            continue;
+        peers[i].lag_bytes = rep_bytes_behind(bdb_state, peers[i].host);
+        peers[i].suppressed = window > 0 && is_incoherent(bdb_state, peers[i].host) && peers[i].lag_bytes > window;
+    }
+    return n;
 }
 
 int bdb_get_num_notcoherent(bdb_state_type *bdb_state)

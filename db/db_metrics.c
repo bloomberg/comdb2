@@ -121,6 +121,13 @@ struct comdb2_metrics_store {
     int64_t temptable_create_reqs;
     int64_t temptable_spills;
     int64_t net_drops;
+    int64_t sc_bp_waits;
+    int64_t sc_bp_wait_ms;
+    int64_t sc_bp_bypasses;
+    int64_t sc_bp_reserved_bytes;
+    int64_t sc_bp_armed;
+    int64_t sc_bp_arms;
+    int64_t sc_bp_armed_ms;
     int64_t rep_deadlocks;
     int64_t rw_evicts;
     int64_t standing_queue_time;
@@ -371,6 +378,20 @@ comdb2_metric gbl_metrics[] = {
      STATISTIC_COLLECTION_TYPE_CUMULATIVE, &stats.temptable_spills, NULL},
     {"net_drops", "Number of packets that didn't fit on network queue and were dropped", STATISTIC_INTEGER,
      STATISTIC_COLLECTION_TYPE_CUMULATIVE, &stats.net_drops, NULL},
+    {"sc_bp_waits", "Schema change rows that waited for replicant write buffers", STATISTIC_INTEGER,
+     STATISTIC_COLLECTION_TYPE_CUMULATIVE, &stats.sc_bp_waits, NULL},
+    {"sc_bp_wait_ms", "Time schema change spent waiting for replicant write buffers", STATISTIC_INTEGER,
+     STATISTIC_COLLECTION_TYPE_CUMULATIVE, &stats.sc_bp_wait_ms, NULL},
+    {"sc_bp_bypasses", "Replicants schema change stopped waiting on because their write buffer stopped draining",
+     STATISTIC_INTEGER, STATISTIC_COLLECTION_TYPE_CUMULATIVE, &stats.sc_bp_bypasses, NULL},
+    {"sc_bp_reserved_bytes", "Bytes of schema change rows admitted but not yet committed", STATISTIC_INTEGER,
+     STATISTIC_COLLECTION_TYPE_LATEST, &stats.sc_bp_reserved_bytes, NULL},
+    {"sc_bp_armed", "1 while schema change back-pressure is armed because a replicant is behind", STATISTIC_INTEGER,
+     STATISTIC_COLLECTION_TYPE_LATEST, &stats.sc_bp_armed, NULL},
+    {"sc_bp_arms", "Times schema change back-pressure was armed", STATISTIC_INTEGER,
+     STATISTIC_COLLECTION_TYPE_CUMULATIVE, &stats.sc_bp_arms, NULL},
+    {"sc_bp_armed_ms", "Time schema change back-pressure was armed", STATISTIC_INTEGER,
+     STATISTIC_COLLECTION_TYPE_CUMULATIVE, &stats.sc_bp_armed_ms, NULL},
     {"rep_deadlocks", "Replication deadlocks", STATISTIC_INTEGER, STATISTIC_COLLECTION_TYPE_CUMULATIVE,
      &stats.rep_deadlocks, NULL},
     {"rw_evictions", "Dirty page evictions", STATISTIC_INTEGER, STATISTIC_COLLECTION_TYPE_CUMULATIVE, &stats.rw_evicts,
@@ -562,6 +583,14 @@ int64_t gbl_fastsql_execute_stop;
 extern int64_t gbl_distributed_commit_count;
 extern int64_t gbl_not_durable_commit_count;
 extern int64_t gbl_incoherent_slow_skips;
+extern int64_t gbl_sc_bp_waits;
+extern int64_t gbl_sc_bp_wait_ms;
+extern int64_t gbl_sc_bp_bypasses;
+extern int64_t gbl_sc_bp_reserved_bytes;
+extern int64_t gbl_sc_bp_armed;
+extern int64_t gbl_sc_bp_arms;
+extern int64_t gbl_sc_bp_armed_ms;
+void sc_bp_expire_armed(void);
 extern int64_t gbl_inmem_repdb_memory;
 extern int64_t gbl_physrep_metadb_sql_count;
 extern int64_t gbl_blob_cache_shrinks;
@@ -918,6 +947,14 @@ int refresh_metrics(void)
     stats.temptable_spills = gbl_temptable_spills;
 
     stats.net_drops = get_hosts_metric("replication", NET_DROPS);
+    stats.sc_bp_waits = gbl_sc_bp_waits;
+    stats.sc_bp_wait_ms = gbl_sc_bp_wait_ms;
+    stats.sc_bp_bypasses = gbl_sc_bp_bypasses;
+    stats.sc_bp_reserved_bytes = gbl_sc_bp_reserved_bytes;
+    sc_bp_expire_armed();
+    stats.sc_bp_armed = gbl_sc_bp_armed;
+    stats.sc_bp_arms = gbl_sc_bp_arms;
+    stats.sc_bp_armed_ms = gbl_sc_bp_armed_ms;
 
     bdb_rep_deadlocks(thedb->bdb_env, &stats.rep_deadlocks);
 
