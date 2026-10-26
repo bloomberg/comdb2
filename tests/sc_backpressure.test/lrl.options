@@ -1,0 +1,8 @@
+dtastripe 8
+blobstripe
+setattr SC_USE_NUM_THREADS 2
+setattr SC_DECREASE_THRDS_ON_DEADLOCK 1
+sc_net_backpressure on
+# Keep a stopped peer connected long enough to exercise the 10s bypass.
+# The normal 5s heartbeat timeout would disconnect it first.
+heartbeat_check_time 60
