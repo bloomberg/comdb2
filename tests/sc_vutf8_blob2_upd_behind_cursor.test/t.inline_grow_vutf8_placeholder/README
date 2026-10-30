@@ -1,0 +1,4 @@
+Update rows behind the sc cursor without touching the vutf8 column whose
+inline size is changing.  The update sends a placeholder for the unchanged
+value, so the schema change has to fetch the blob to convert the record.
+Without that, the schema change aborts with "vutf8_convert: missing inblob".

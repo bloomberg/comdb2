@@ -1,0 +1,4 @@
+INSERT INTO t1(a, b, s, txt) VALUES(1, 1, 's1', 'Model,BAM12')
+INSERT INTO t1(a, b, s, txt) VALUES(1, 2, 's2', NULL)
+INSERT INTO t1(a, b, s, txt) VALUES(1, 3, 's1', '')
+INSERT INTO t1(a, b, s, txt) VALUES(1, 4, 's2', 'xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx')
