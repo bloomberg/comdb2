@@ -13,6 +13,10 @@ for f in `ls -d t.*`; do
     echo ">>>>>> Testing $f"
 
     cdb2sql $dbnm --host $master "DROP TABLE IF EXISTS t1"
+    # optional setup, e.g. parent tables for constraints
+    if [[ -f $f/pre ]]; then
+        cdb2sql $dbnm --host $master -f $f/pre
+    fi
     cdb2sql $dbnm --host $master "CREATE TABLE t1 { `cat $f/csc2 ` }"
 
     cdb2sql $dbnm --host $master -f $f/insert
@@ -21,6 +25,7 @@ for f in `ls -d t.*`; do
     cdb2sql $dbnm --host $master "EXEC PROCEDURE sys.cmd.send('convert_record_sleep 1')"
 
     cdb2sql $dbnm --host $master "ALTER TABLE t1 { `cat $f/new.csc2` }" &
+    alter_pid=$!
 
     # let sc cursor advance so we can update rows behind it
     sleep 6
@@ -29,7 +34,10 @@ for f in `ls -d t.*`; do
     cdb2sql $dbnm --host $master -f $f/update
 
     # let sc finish and verify
-    wait
+    if ! wait $alter_pid; then
+        echo "ALTER failed for $f"
+        exit 1
+    fi
     cdb2sql $dbnm --host $master "EXEC PROCEDURE sys.cmd.verify('t1')"
     cdb2sql $dbnm --host $master "SELECT * FROM t1 order by a, b" | diff $f/expected -
 

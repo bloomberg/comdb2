@@ -1,0 +1,18 @@
+schema
+{
+    int a
+    int b
+    cstring s[8]
+    byte deleted dbstore=0
+    vutf8 txt null=yes
+}
+keys
+{
+    "B" = b datacopy(txt)
+    "S" = s + b
+    "P" = s + b {WHERE deleted=x'00'}
+}
+constraints
+{
+    "S" -> <"p":"S">
+}

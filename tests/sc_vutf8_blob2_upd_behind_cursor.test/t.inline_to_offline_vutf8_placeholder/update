@@ -1,0 +1,6 @@
+UPDATE t1 SET a = 2
+set transaction read committed
+BEGIN
+UPDATE t1 SET a = 3
+UPDATE t1 SET a = 4 WHERE b < 3
+COMMIT

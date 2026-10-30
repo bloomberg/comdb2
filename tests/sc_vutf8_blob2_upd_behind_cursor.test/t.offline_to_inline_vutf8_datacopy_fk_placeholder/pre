@@ -1,0 +1,3 @@
+DROP TABLE IF EXISTS p
+CREATE TABLE p { schema { cstring s[8] } keys { "S" = s } }$$
+INSERT INTO p VALUES('s1'), ('s2'), ('z')
