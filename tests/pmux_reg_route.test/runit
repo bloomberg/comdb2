@@ -1,0 +1,224 @@
+#!/usr/bin/env bash
+bash -n "$0" || exit 1
+
+# A slow pmux reply to "reg" lets routed connections reach the db before the
+# reply. The db must accept them and still finish registering, or every routed
+# connection to it fails until it restarts.
+
+dbnm=pmuxreg
+for pport in $(seq 5110 5199); do
+    (echo >/dev/tcp/127.0.0.1/$pport) 2>/dev/null || break
+done
+sock=/tmp/pmux.regroute.$pport.socket
+log=$TESTDIR/${dbnm}.log
+cfg=$TESTDIR/regroute.cfg
+iterations=10
+export CDB2_DISABLE_SOCKPOOL=1
+
+failexit() {
+    echo "FAILED: $1"
+    exit 1
+}
+
+cleanup() {
+    [[ -n "$clients" ]] && kill $clients >/dev/null 2>&1
+    [[ -n "$dbpid" ]] && kill -9 $dbpid >/dev/null 2>&1
+    [[ -n "$pmuxpid" ]] && kill -9 $pmuxpid >/dev/null 2>&1
+    rm -f $sock
+}
+trap cleanup EXIT
+
+# Our own pmux, which delays its reply to "reg" by 500ms
+${PMUX_EXE} -f -b $sock -p $pport -r 20004:20005 -D 500 &
+pmuxpid=$!
+
+${COMDB2_EXE} ${dbnm} --create --dir $TESTDIR/${dbnm} --tunable "portmux_bind_path $sock" --tunable "portmux_port $pport" >/dev/null 2>&1
+${COMDB2_EXE} ${dbnm} --lrl $TESTDIR/${dbnm}/${dbnm}.lrl >$log 2>&1 &
+dbpid=$!
+
+cp $DBDIR/comdb2db.cfg $cfg
+echo 'comdb2_config:allow_pmux_route:true' >>$cfg
+echo "comdb2_config:portmuxport=$pport" >>$cfg
+
+sql() {
+    timeout 10 cdb2sql --cdb2cfg $cfg $dbnm --host localhost "$@"
+}
+
+# Wait until routed connections work
+wait_routed() {
+    local i
+    for ((i = 0; i < 60; i++)); do
+        sql "select 1" >/dev/null 2>&1 && return 0
+        sleep 1
+    done
+    return 1
+}
+
+# Wait for replication to have registered with pmux $1 times
+wait_registered() {
+    local i
+    for ((i = 0; i < 30; i++)); do
+        [[ $(grep -c "process_reg_reply: svc:replication accepting" $log) -ge $1 ]] && return 0
+        sleep 1
+    done
+    return 1
+}
+
+wait_routed || failexit "db not reachable through pmux route"
+wait_registered 1 || failexit "db never registered with pmux"
+
+# Raw routed connections keep arriving while the db re-registers
+client() {
+    while :; do
+        sleep 0.05
+        exec 3<>/dev/tcp/127.0.0.1/$pport 2>/dev/null || continue
+        echo "rte comdb2/replication/$dbnm" >&3
+        read -t 1 -u 3 reply
+        exec 3>&-
+    done
+}
+for i in 1 2 3 4; do
+    client &
+    clients="$clients $!"
+done
+
+for ((i = 0; i < iterations; i++)); do
+    for ((try = 0; try < 30; try++)); do
+        sql "exec procedure sys.cmd.send('pmux_reregister')" >/dev/null 2>&1 && break
+        sleep 1
+    done
+    [[ $try -lt 30 ]] || failexit "routed connections fail after re-register $i"
+    wait_registered $((i + 2)) || failexit "re-register $i did not complete"
+done
+
+kill $clients >/dev/null 2>&1
+wait $clients 2>/dev/null
+clients=""
+
+wait_routed || failexit "routed connections fail after re-registering"
+
+n=$(sed -n '/do_pmux_reregister/,$p' $log | grep -c "routed fd:.* before reg reply")
+[[ $n -gt 0 ]] || failexit "no connection was routed before a reg reply"
+grep "bad pmux reply" $log && failexit "db misread a routed fd as the reg reply"
+n=$(grep -c "do_pmux_reregister: svc:replication" $log)
+[[ $n -ge $iterations ]] || failexit "re-registered only $n times"
+n=$(grep -c "process_reg_reply: svc:replication accepting" $log)
+[[ $n -gt $iterations ]] || failexit "replication registered only $n times"
+
+# Re-register while accepts are paused at the connection limit: once with the reply held until
+# after the resume (unix_ev freed at resume), once with it arriving before (must stay paused)
+sql "exec procedure sys.cmd.send('bdb setattr MAXAPPSOCKSLIMIT 2')" >/dev/null || failexit "lower appsock limit"
+sql "put tunable accept_headroom 0" >/dev/null || failexit "set accept_headroom"
+fifo=$TESTDIR/regroute.ctl
+paused=$(grep -c "maybe_disable_accept: pausing" $log)
+for order in resume_first reply_first; do
+    rm -f $fifo && mkfifo $fifo
+    ctlout=$TESTDIR/regroute.ctl.out
+    cdb2sql --cdb2cfg $cfg $dbnm --host localhost - <$fifo >$ctlout 2>&1 &
+    ctl=$!
+    exec 4>$fifo
+    echo "select 1" >&4
+    # the control session must be connected before accepts pause
+    for ((i = 0; i < 30; i++)); do
+        grep -q "1=1" $ctlout && break
+        sleep 1
+    done
+    [[ $i -lt 30 ]] || failexit "$order: control session never connected"
+    paused=$(grep -c "maybe_disable_accept: pausing" $log)
+    holders=""
+    for i in 1 2 3 4; do
+        # an idle routed connection counts against the limit until it sends a byte
+        ( exec 3<>/dev/tcp/127.0.0.1/$pport; echo "rte comdb2/replication/$dbnm" >&3; read -t 1 -u 3 reply; exec sleep 60 ) &
+        holders="$holders $!"
+    done
+    for ((i = 0; i < 30; i++)); do
+        [[ $(grep -c "maybe_disable_accept: pausing" $log) -gt $paused ]] && break
+        sleep 1
+    done
+    [[ $i -lt 30 ]] || failexit "$order: accepts never paused"
+    kill -STOP $pmuxpid
+    rereg=$(grep -c "do_pmux_reregister: svc:replication" $log)
+    echo "exec procedure sys.cmd.send('pmux_reregister')" >&4
+    # the re-register must run while the holders keep accepts paused
+    for ((i = 0; i < 30; i++)); do
+        [[ $(grep -c "do_pmux_reregister: svc:replication" $log) -gt $rereg ]] && break
+        sleep 1
+    done
+    [[ $i -lt 30 ]] || failexit "$order: re-register did not run during the pause"
+    sleep 1
+    extras=""
+    if [[ $order == reply_first ]]; then
+        reg=$(grep -c "process_reg_reply: svc:replication accepting on unix" $log)
+        kill -CONT $pmuxpid
+        for ((i = 0; i < 30; i++)); do
+            [[ $(grep -c "process_reg_reply: svc:replication accepting on unix" $log) -gt $reg ]] && break
+            sleep 1
+        done
+        [[ $i -lt 30 ]] || failexit "$order: registration did not complete during the pause"
+        # with accepts still paused these must wait in the unix socket, not count as pending
+        for i in 1 2; do
+            ( exec 3<>/dev/tcp/127.0.0.1/$pport; echo "rte comdb2/replication/$dbnm" >&3; read -t 1 -u 3 reply; exec sleep 15 ) &
+            extras="$extras $!"
+        done
+        sleep 2
+        resumed=$(grep -c "maybe_enable_accept: resuming" $log)
+    fi
+    kill $holders >/dev/null 2>&1
+    if [[ $order == reply_first ]]; then
+        for ((i = 0; i < 5; i++)); do
+            [[ $(grep -c "maybe_enable_accept: resuming" $log) -gt $resumed ]] && break
+            sleep 1
+        done
+        [[ $i -lt 5 ]] || failexit "$order: accepts did not resume; the new unix event was armed during the pause"
+        kill $extras >/dev/null 2>&1
+    fi
+    sleep 2
+    kill -0 $dbpid 2>/dev/null || failexit "$order: db crashed resuming accepts after a re-register"
+    [[ $order == resume_first ]] && kill -CONT $pmuxpid
+    exec 4>&-
+    wait $ctl 2>/dev/null
+    wait_routed || failexit "$order: routed connections fail after resuming"
+done
+n=$(grep -c "maybe_enable_accept: resuming" $log)
+[[ $n -ge 2 ]] || failexit "accepts were paused only $n times"
+
+# Connections pmux routes before the reg reply (it delays the reply) must not get past the limit either
+early=$(grep -c "routed fd:.* before reg reply" $log)
+rejected=$(grep -c "over the connection limit, closing routed fd" $log)
+rm -f $fifo && mkfifo $fifo
+cdb2sql --cdb2cfg $cfg $dbnm --host localhost - <$fifo >$ctlout 2>&1 &
+ctl=$!
+exec 4>$fifo
+echo "select 1" >&4
+for ((i = 0; i < 30; i++)); do grep -q "1=1" $ctlout && break; sleep 1; done
+[[ $i -lt 30 ]] || failexit "early fds: control session never connected"
+paused=$(grep -c "maybe_disable_accept: pausing" $log)
+holders=""
+for i in 1 2 3 4; do
+    ( exec 3<>/dev/tcp/127.0.0.1/$pport; echo "rte comdb2/replication/$dbnm" >&3; read -t 1 -u 3 reply; exec sleep 60 ) &
+    holders="$holders $!"
+done
+for ((i = 0; i < 30; i++)); do
+    [[ $(grep -c "maybe_disable_accept: pausing" $log) -gt $paused ]] && break
+    sleep 1
+done
+[[ $i -lt 30 ]] || failexit "early fds: accepts never paused"
+echo "exec procedure sys.cmd.send('pmux_reregister')" >&4
+# idle routed connections, opened through the re-register and its delayed reply
+for ((i = 0; i < 40; i++)); do
+    ( exec 3<>/dev/tcp/127.0.0.1/$pport; echo "rte comdb2/replication/$dbnm" >&3; read -t 1 -u 3 reply; exec sleep 10 ) &
+    holders="$holders $!"
+    sleep 0.1
+done
+sleep 2
+n=$(grep -c "routed fd:.* before reg reply" $log)
+[[ $n -eq $early ]] || failexit "$((n - early)) connections routed before the reg reply got past the limit"
+n=$(grep -c "over the connection limit, closing routed fd" $log)
+[[ $n -gt $rejected ]] || failexit "no connection was routed before the reg reply during the pause"
+kill $holders >/dev/null 2>&1
+exec 4>&-
+wait $ctl 2>/dev/null
+wait_routed || failexit "early fds: routed connections fail after resuming"
+sql "exec procedure sys.cmd.send('bdb setattr MAXAPPSOCKSLIMIT 1400')" >/dev/null 2>&1
+
+echo "Success"
