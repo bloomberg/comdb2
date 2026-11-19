@@ -71,6 +71,7 @@ int rep_qstat_has_allreq(void);
 extern int db_is_exiting(void);
 
 extern int gbl_exit;
+extern int gbl_debug_elect_delay_vote2_ms;
 extern int gbl_rep_printlock;
 extern int gbl_dispatch_rowlocks_bench;
 extern int gbl_rowlocks_bench_logical_rectype;
@@ -2588,6 +2589,9 @@ rep_verify_err:if (logc != NULL && (t_ret = __log_c_close(logc)) != 0 &&
 			fromline = __LINE__;
 			goto errlock;
 		}
+		/* Test hook: let our elect thread reach its phase-2 wait before a peer's vote2 counts */
+		if (gbl_debug_elect_delay_vote2_ms > 0)
+			poll(NULL, 0, gbl_debug_elect_delay_vote2_ms);
 		Pthread_mutex_lock(&rep_candidate_lock);
 		MUTEX_LOCK(dbenv, db_rep->rep_mutexp);
 
