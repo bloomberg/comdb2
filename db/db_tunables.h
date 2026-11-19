@@ -1568,8 +1568,8 @@ REGISTER_TUNABLE("rep_process_msg_print_rc", "Print rc from rep_process_msg.", T
 REGISTER_TUNABLE("verbose_master_req", "Print trace showing master-req protocol.", TUNABLE_BOOLEAN,
                  &gbl_verbose_master_req, EXPERIMENTAL | INTERNAL, NULL, NULL, NULL, NULL);
 REGISTER_TUNABLE("elect_master_req_ms",
-                 "Longest an election waits for a master to answer its master-req. (Default: 200)", TUNABLE_INTEGER,
-                 &gbl_elect_master_req_ms, EXPERIMENTAL | INTERNAL, NULL, NULL, NULL, NULL);
+                 "Caps the election master-req wait at timeout/4; the wait is a tenth of the cap. (Default: 200)",
+                 TUNABLE_INTEGER, &gbl_elect_master_req_ms, EXPERIMENTAL | INTERNAL, NULL, NULL, NULL, NULL);
 REGISTER_TUNABLE("verbose_send_cohlease", "Print trace from lease-issue thread.", TUNABLE_BOOLEAN,
                  &gbl_verbose_send_coherency_lease, EXPERIMENTAL | INTERNAL, NULL, NULL, NULL, NULL);
 REGISTER_TUNABLE("reset_on_unelectable_cluster", "Reset master if unelectable.", TUNABLE_BOOLEAN,
@@ -1810,6 +1810,11 @@ REGISTER_TUNABLE("queuedb_file_interval",
                  "Check on this interval each queuedb against its configured "
                  "maximum file size. (Default: 60000ms)", TUNABLE_INTEGER,
                  &gbl_queuedb_file_interval, READONLY, NULL, NULL, NULL, NULL);
+REGISTER_TUNABLE("debug_elect_delay_vote2_ms", "Delay handling each received vote2 by this many ms. (Default: 0)",
+                 TUNABLE_INTEGER, &gbl_debug_elect_delay_vote2_ms, EXPERIMENTAL | INTERNAL, NULL, NULL, NULL, NULL);
+REGISTER_TUNABLE("debug_elect_exit_on_win",
+                 "Exit as soon as this node wins an election, before upgrading. (Default: off)", TUNABLE_BOOLEAN,
+                 &gbl_debug_elect_exit_on_win, EXPERIMENTAL | INTERNAL, NULL, NULL, NULL, NULL);
 REGISTER_TUNABLE("debug_elect_lose_round",
                  "Fail this node's next election round once another node is master (at most 30 seconds), "
                  "as a timeout would.  (Default: off)",

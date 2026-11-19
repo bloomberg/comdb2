@@ -72,12 +72,13 @@ static int __rep_set_rep_db_pagesize __P((DB_ENV *, int));
 static int __rep_get_rep_db_pagesize __P((DB_ENV *, int *));
 static int __rep_set_ignore __P((DB_ENV *, int (*func)(const char *filename)));
 static int __rep_set_can_vote __P((DB_ENV *, int (*func)(DB_ENV *, const char *host)));
+static int __rep_set_is_connected __P((DB_ENV *, int (*func)(DB_ENV *, const char *host)));
 static int __rep_set_num_voters __P((DB_ENV *, int (*func)(DB_ENV *)));
 static int __rep_set_log_trigger __P((DB_ENV *, void *(*is_log_trigger)(const char *filename), int (*log_trigger_cb)(void *trigger, const DB_LSN *lsn, const DB_LSN *commit_lsn, const char *filename, u_int32_t rectype, const void *log)));
 static int __rep_start __P((DB_ENV *, DBT *, u_int32_t, u_int32_t));
 static int __rep_stat __P((DB_ENV *, DB_REP_STAT **, u_int32_t));
 static int __rep_deadlocks __P((DB_ENV *, u_int64_t *));
-static int __rep_wait __P((DB_ENV *, u_int32_t, char **, u_int32_t *, u_int32_t, u_int32_t));
+static int __rep_wait __P((DB_ENV *, u_int32_t, char **, u_int32_t *, u_int32_t, u_int32_t, const char *));
 
 extern int gbl_is_physical_replicant;
 extern int gbl_inmem_repdb;
@@ -137,6 +138,7 @@ __rep_dbenv_create(dbenv)
 		dbenv->set_rep_signal_logfill = __rep_set_signal_logfill;
 		dbenv->set_rep_ignore = __rep_set_ignore;
 		dbenv->set_rep_can_vote = __rep_set_can_vote;
+		dbenv->set_rep_is_connected = __rep_set_is_connected;
 		dbenv->set_rep_num_voters = __rep_set_num_voters;
 		dbenv->set_log_trigger = __rep_set_log_trigger;
 		dbenv->set_truncate_sc_callback = __rep_set_truncate_sc_callback;
@@ -1066,6 +1068,20 @@ __rep_set_can_vote(dbenv, f_can_vote)
 }
 
 /*
+ * __rep_set_is_connected --
+ *  Register function which tells elections whether we still have a connection to a host
+ */
+static int
+__rep_set_is_connected(dbenv, f_is_connected)
+	DB_ENV *dbenv;
+	int (*f_is_connected) __P((DB_ENV *, const char *));
+{
+	PANIC_CHECK(dbenv);
+	dbenv->rep_is_connected = f_is_connected;
+	return (0);
+}
+
+/*
  * __rep_set_num_voters --
  *  Register function which counts the voters we are connected to, ourselves included
  */
@@ -1290,6 +1306,14 @@ err:
 
 extern int gbl_elect_master_req_ms;
 
+/* Phase-1 waits have effectively been min(timeout/10, .5s) since 2018; keep that.
+ * Phase 2 (vote2 cast, waiting on the winner) gets the full timeout. */
+static inline u_int32_t
+__rep_phase1_wait(u_int32_t timeout)
+{
+	return (timeout > 5000000) ? 500000 : (timeout / 10 ? timeout / 10 : 1);
+}
+
 /*
  * __rep_elect --
  *	Called after master failure to hold/participate in an election for
@@ -1377,7 +1401,7 @@ __rep_elect(dbenv, nsites, priority, timeout, newgen, already_master, eidp)
 	mreq_timeout = timeout / 4;
 	if (gbl_elect_master_req_ms > 0 && mreq_timeout > gbl_elect_master_req_ms * 1000)
 		mreq_timeout = gbl_elect_master_req_ms * 1000;
-	ret = __rep_wait(dbenv, mreq_timeout, eidp, newgen, 0, REP_F_EPHASE1);
+	ret = __rep_wait(dbenv, __rep_phase1_wait(mreq_timeout), eidp, newgen, 0, REP_F_EPHASE1, NULL);
 	switch (ret) {
 	case 0:
 		/* Check if we found a master. */
@@ -1503,7 +1527,7 @@ restart:
 				early_vote2, REP_VOTE2);
 	}
 
-	ret = __rep_wait(dbenv, timeout, eidp, newgen, egen, REP_F_EPHASE1);
+	ret = __rep_wait(dbenv, __rep_phase1_wait(timeout), eidp, newgen, egen, REP_F_EPHASE1, NULL);
 	switch (ret) {
 		case 0:
 			/* Check if election complete or phase complete. */
@@ -1643,7 +1667,9 @@ restart:
 			}
 		}
 phase2:
-		ret = __rep_wait(dbenv, timeout, eidp, newgen, 0, REP_F_EPHASE2);
+		/* A voter stops waiting if the election moves on (egen) or the node it voted for disconnects */
+		ret = __rep_wait(dbenv, timeout, eidp, newgen, egen, REP_F_EPHASE2,
+			(send_vote != db_eid_invalid && send_vote != rep->eid) ? send_vote : NULL);
 #ifdef DIAGNOSTIC
 				if (FLD_ISSET(dbenv->verbose,
 					DB_VERB_REPLICATION))
@@ -1658,6 +1684,7 @@ phase2:
 						"%s line %d returning %d master %s egen is %d\n",
 						__func__, __LINE__, ret, *eidp, *newgen);
 				return (0);
+			case DB_ELECTION_GENCHG:
 			case DB_TIMEOUT:
 				ret = DB_REP_UNAVAIL;
 				break;
@@ -1779,6 +1806,10 @@ err:	MUTEX_UNLOCK(dbenv, db_rep->rep_mutexp);
 	return (ret);
 }
 
+extern pthread_mutex_t gbl_rep_egen_lk;
+extern pthread_cond_t gbl_rep_egen_cd;
+extern int gbl_debug_elect_exit_on_win;
+
 /*
  * __rep_elect_master
  *	Set up for new master from election.  Must be called with
@@ -1799,6 +1830,15 @@ __rep_elect_master(dbenv, rep, eidp)
 	if (eidp != NULL)
 		*eidp = rep->master_id;
 	rep->stat.st_elections_won++;
+	/* Test hook: die as a just-elected winner, before upgrading */
+	if (gbl_debug_elect_exit_on_win) {
+		logmsg(LOGMSG_FATAL, "%s: debug_elect_exit_on_win, exiting\n", __func__);
+		_exit(1);
+	}
+	/* Wake the elect thread's phase-2 wait now rather than at its next slice */
+	Pthread_mutex_lock(&gbl_rep_egen_lk);
+	Pthread_cond_broadcast(&gbl_rep_egen_cd);
+	Pthread_mutex_unlock(&gbl_rep_egen_lk);
 #ifdef DIAGNOSTIC
 	if (FLD_ISSET(dbenv->verbose, DB_VERB_REPLICATION))
 		__db_err(dbenv,
@@ -1809,17 +1849,15 @@ __rep_elect_master(dbenv, rep, eidp)
 #endif
 }
 
-extern pthread_mutex_t gbl_rep_egen_lk;
-extern pthread_cond_t gbl_rep_egen_cd;
-
 static int
-__rep_wait(dbenv, timeout, eidp, outegen, inegen, flags)
+__rep_wait(dbenv, timeout, eidp, outegen, inegen, flags, peer)
 	DB_ENV *dbenv;
 	u_int32_t timeout;
 	char **eidp;
 	u_int32_t *outegen;
 	u_int32_t inegen;
 	u_int32_t flags;
+	const char *peer;
 {
 	DB_REP *db_rep;
 	REP *rep;
@@ -1840,12 +1878,13 @@ __rep_wait(dbenv, timeout, eidp, outegen, inegen, flags)
 	 * Sleep repeatedly for the smaller of .5s and timeout/10.
 	 */
 	while (timeout > 0) {
-		sleeptime = (timeout > 5000000) ? (500000 * 1000) : (timeout * 1000) / 10;
+		/* sleeptime is in usecs, like timeout */
+		sleeptime = (timeout > 5000000) ? 500000 : timeout / 10;
 		if (sleeptime == 0)
-			sleeptime = 1000;
+			sleeptime = 1;
 
 		clock_gettime(CLOCK_REALTIME, &tm);
-		tm.tv_nsec += sleeptime;
+		tm.tv_nsec += (long)sleeptime * 1000;
 		while (tm.tv_nsec >= 1000000000) {
 			tm.tv_nsec -= 1000000000;
 			tm.tv_sec += 1;
@@ -1859,7 +1898,10 @@ __rep_wait(dbenv, timeout, eidp, outegen, inegen, flags)
 		*outegen = rep->egen;
 		Pthread_mutex_unlock(&gbl_rep_egen_lk);
 		MUTEX_LOCK(dbenv, db_rep->rep_mutexp);
-		done = !F_ISSET(rep, flags) && rep->master_id != db_eid_invalid;
+		/* A phase-2 winner is done once elected: the upgrade that clears EPHASE2 needs our readlock */
+		done = rep->master_id != db_eid_invalid &&
+			(!F_ISSET(rep, flags) ||
+			 (flags == REP_F_EPHASE2 && F_ISSET(rep, REP_F_MASTERELECT)));
 
 		*eidp = rep->master_id;
 		/* Not sure if this is right */
@@ -1873,6 +1915,11 @@ __rep_wait(dbenv, timeout, eidp, outegen, inegen, flags)
 
 		if (genchange)
 			return (DB_ELECTION_GENCHG);
+
+		if (peer && dbenv->rep_is_connected && !dbenv->rep_is_connected(dbenv, peer)) {
+			logmsg(LOGMSG_USER, "%s: lost connection to %s, ending wait\n", __func__, peer);
+			return (DB_TIMEOUT);
+		}
 
 		if (timeout > sleeptime)
 			timeout -= sleeptime;
