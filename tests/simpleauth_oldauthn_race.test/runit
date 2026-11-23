@@ -1,0 +1,102 @@
+#!/usr/bin/env bash
+bash -n "$0" || exit 1
+
+# Parallel SQL shards share the parent's authdata, and the parent and its shards
+# record oldAuthnResult into it concurrently under oldAuthnLock. Hammer that path
+# and make sure the server survives. The stmt_reuse_off variant runs it with
+# allow_old_authn_statement off, where only the parent records inside a transaction.
+
+source ${TESTSROOTDIR}/tools/runit_common.sh
+
+dbnm=$1
+
+if [ "x$dbnm" == "x" ] ; then
+    failexit "need a DB name"
+fi
+
+SA="${TESTSBUILDDIR}/simpleauth_test ${dbnm}"
+OP="bpi:procauth:cluster:test:user:op:bpkg:setup"
+USR="bpi:procauth:cluster:test:user:racer:bpkg:myapp"
+
+NCLIENTS=${NCLIENTS:-16}
+NITERS=${NITERS:-200}
+NTABLES=${NTABLES:-8}
+
+$SA "$OP" "create table if not exists comdb2_simple_auth(cluster cstring(20) default '*', user cstring(20) default '*', bpkg cstring(50) default '*', verb cstring(20) default '*', resourcetype cstring(20) default '*', resourcename cstring(50) default '*')" \
+    "create unique index if not exists comdb2_simple_auth_ix on comdb2_simple_auth(cluster, user, bpkg, verb, resourcetype, resourcename)" \
+    "insert into comdb2_simple_auth(cluster, user, bpkg, verb, resourcetype, resourcename) values('*', '*', '*', '*', '*', '*') on conflict do nothing" \
+    || failexit "auth setup failed"
+
+tables=()
+for ((n = 1; n <= NTABLES; n++)); do
+    t=t$n
+    tables+=($t)
+    $SA "$OP" "create table $t(a int, b cstring(64))" || failexit "create $t failed"
+    $SA "$OP" "insert into $t select value, 'row' || value from generate_series(1, 100)" || failexit "populate $t failed"
+done
+
+# Inside the transaction the parent and the shards check their tables concurrently
+UNION=""
+for t in "${tables[@]}"; do
+    UNION="${UNION:+$UNION union all }select a, b from $t"
+done
+
+client() {
+    local id=$1
+    local stmts=()
+    for ((i = 0; i < NITERS; i++)); do
+        stmts+=("begin" "insert into t1 values($id, 'w')" "$UNION" "insert into t2 values($id, 'w')" "commit")
+    done
+    $SA "$USR" "${stmts[@]}" > /dev/null 2> client.$id.err
+}
+
+pids=()
+for ((c = 1; c <= NCLIENTS; c++)); do
+    client $c &
+    pids+=($!)
+done
+
+clientfail=0
+for p in "${pids[@]}"; do
+    wait $p || clientfail=1
+done
+
+if ! $SA "$OP" "select 1" > /dev/null 2>&1; then
+    tail -20 client.*.err
+    failexit "database did not survive concurrent oldAuthnResult access"
+fi
+
+if [ $clientfail -ne 0 ]; then
+    tail -20 client.*.err
+    failexit "client failed"
+fi
+
+# Guard against passing vacuously: the racer's writes must have gone through
+# simpleauth (authz_cache off), and the UNION ALL must have run on shards.
+# Clients may land on any node, so sum over every node's log and dohsql stats
+nwrites=0
+nreqs=0
+maxdist=0
+for node in ${CLUSTER:-$(hostname)}; do
+    if [ -n "$CLUSTER" ]; then dblog=${TESTDIR}/logs/${dbnm}.${node}.db; else dblog=${TESTDIR}/logs/${dbnm}.db; fi
+    n=$(grep "principal='$USR'" $dblog | grep -c "action='comdb2:Write'")
+    nwrites=$((nwrites + n))
+
+    dohsql=$(cdb2sql ${CDB2_OPTIONS} --tabs $dbnm --host $node "exec procedure sys.cmd.send('stat dohsql')")
+    echo "$node: $dohsql"
+    n=$(echo "$dohsql" | awk '/^Num requests:/ {print $3}')
+    nreqs=$((nreqs + ${n:-0}))
+    n=$(echo "$dohsql" | awk '/^Max distribution:/ {print $3}')
+    [ "${n:-0}" -gt $maxdist ] && maxdist=$n
+done
+[ "$nwrites" -ge $((NCLIENTS * NITERS)) ] || failexit "only $nwrites write checks reached simpleauth"
+[ "$nreqs" -gt 0 ] || failexit "no parallel sql requests ran"
+[ "${maxdist:-0}" -gt 1 ] || failexit "parallel sql never used more than one shard"
+
+expected=$((100 + NCLIENTS * NITERS))
+for t in t1 t2; do
+    cnt=$($SA "$OP" "select count(*) as c from $t")
+    [ "$cnt" = "(c=$expected)" ] || failexit "$t count: expected $expected, got $cnt"
+done
+
+echo "Success"

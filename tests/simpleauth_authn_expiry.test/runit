@@ -1,0 +1,146 @@
+#!/usr/bin/env bash
+bash -n "$0" || exit 1
+
+# A statement reuses the authn from its start, so a table it first touches
+# after the identity expired is still allowed. The next statement, and any
+# statement started with an expired identity, is denied.
+#
+# Intended: with allow_old_authn_statement (default off, set in lrl.options) a long
+# statement, e.g. a consumer procedure, is never re-authenticated, however long it runs.
+
+source ${TESTSROOTDIR}/tools/runit_common.sh
+
+dbnm=$1
+
+if [ "x$dbnm" == "x" ] ; then
+    failexit "need a DB name"
+fi
+
+SA="${TESTSBUILDDIR}/simpleauth_test ${dbnm}"
+OP="bpi:procauth:cluster:test:user:op:bpkg:setup"
+USR="bpi:procauth:cluster:test:user:expiry:bpkg:myapp"
+
+$SA "$OP" "create table if not exists comdb2_simple_auth(cluster cstring(20) default '*', user cstring(20) default '*', bpkg cstring(50) default '*', verb cstring(20) default '*', resourcetype cstring(20) default '*', resourcename cstring(50) default '*')" \
+    "create unique index if not exists comdb2_simple_auth_ix on comdb2_simple_auth(cluster, user, bpkg, verb, resourcetype, resourcename)" \
+    "insert into comdb2_simple_auth(cluster, user, bpkg, verb, resourcetype, resourcename) values('*', '*', '*', '*', '*', '*') on conflict do nothing" \
+    "create table t1(a int)" "create table t2(a int)" "create table t3(a int)" \
+    "insert into t1 select value from generate_series(1, 10)" \
+    "insert into t2 select value from generate_series(1, 20)" "insert into t3 values(1)" \
+    || failexit "setup failed"
+
+# Identities expire EXP seconds after the test builds them, leaving room for connect and the
+# first reads on a loaded host; statements sleep SLEEP seconds to read past the expiry
+EXP=5
+SLEEP=7
+
+# t1 is read at the start, t2 only after sleep($SLEEP), by which time the identity has expired
+LATE="select (select count(*) from t1) as a, sleep($SLEEP) as s, (select count(*) from t2) as b"
+
+# Set on every node: each simpleauth_test run may connect to a different one
+set_tunable() {
+    local node
+    for node in ${CLUSTER:-$(hostname)}; do
+        $CDB2SQL_EXE $CDB2_OPTIONS $dbnm --host $node "put tunable $1 $2" > /dev/null ||
+            failexit "cannot set $1 $2 on $node"
+    done
+}
+
+# The identity expires $1 seconds from now
+usr_expiring_in() {
+    echo "$USR:exp:$(( $(date +%s) + $1 ))"
+}
+
+echo "TEST 1: table first read after expiry, same statement"
+out=$($SA "$(usr_expiring_in $EXP)" "$LATE" 2>&1) || failexit "late read was denied: $out"
+[[ "$out" == *"b=20"* ]] || failexit "unexpected output: $out"
+
+echo "TEST 2: expired identity starts a new statement"
+out=$($SA "$(usr_expiring_in -1)" "select count(*) from t1" 2>&1) && failexit "expired identity was allowed: $out"
+[[ "$out" == *"isn't allowed to make request on this db"* ]] || failexit "wrong error for expired identity: $out"
+
+# t1 was authorized by the previous statement; authz_cache is per statement, so it is checked again
+echo "TEST 3: next statement on the same connection after expiry"
+out=$($SA "$(usr_expiring_in $EXP)" "$LATE" "select count(*) from t1" 2>&1) &&
+    failexit "statement after expiry was allowed: $out"
+[[ "$out" == *"b=20"* && "$out" == *"[select count(*) from t1] failed"* ]] ||
+    failexit "wrong statement failed: $out"
+
+echo "TEST 4: table first read after expiry, same transaction"
+out=$($SA "$(usr_expiring_in $EXP)" "begin" "select count(*) from t1" "select sleep($SLEEP)" \
+      "select count(*) from t2" "commit" 2>&1) || failexit "late read in transaction was denied: $out"
+
+# Arm 0 of a UNION ALL runs on the parent, the later arms on parallel shards.
+# The second arm (CROSS JOIN keeps t2 outer) reads t3 only after the sleep, so its first t3
+# check is on a shard after expiry.
+PAR="select a from t1 union all select t3.a from t2 cross join t3 where t2.a = 1 and sleep($SLEEP) >= 0"
+
+echo "TEST 5: table first read after expiry, parallel shard of the same statement"
+out=$($SA "$(usr_expiring_in $EXP)" "$PAR" 2>&1) || failexit "late read on a shard was denied: $out"
+[[ $(echo "$out" | wc -l) -eq 11 ]] || failexit "unexpected output: $out"
+
+echo "TEST 6: table first read after expiry, parallel shard in the same transaction"
+out=$($SA "$(usr_expiring_in $EXP)" "begin" "select count(*) from t1" "select sleep($SLEEP)" \
+      "select a from t1 union all select a from t3" "commit" 2>&1) || failexit "late shard read in transaction was denied: $out"
+
+echo "TEST 7: with allow_old_authn off, the late read is denied"
+set_tunable allow_old_authn 0
+out=$($SA "$(usr_expiring_in $EXP)" "$LATE" 2>&1) && failexit "late read allowed without reuse: $out"
+out=$($SA "$(usr_expiring_in $EXP)" "$PAR" 2>&1) && failexit "late read on a shard allowed without reuse: $out"
+set_tunable allow_old_authn 1
+
+# The parent and every shard of a UNION ALL share one authdata and record the authn
+# concurrently; an unsynchronized record can double free or leak, so this may only crash sometimes
+echo "TEST 8: concurrent parallel statements, in and out of a transaction"
+UNION="select a from t1 union all select a from t2 union all select a from t3 union all select a from t1 union all select a from t2 union all select a from t3"
+pids=()
+for ((c = 0; c < 8; c++)); do
+    stmts=()
+    for ((i = 0; i < 100; i++)); do
+        stmts+=("$UNION" "begin" "$UNION" "commit")
+    done
+    $SA "$USR" "${stmts[@]}" > /dev/null 2> client.$c.err &
+    pids+=($!)
+done
+for p in "${pids[@]}"; do
+    wait $p || { tail -5 client.*.err; failexit "parallel client failed"; }
+done
+$SA "$OP" "select 1" > /dev/null || failexit "database did not survive concurrent parallel statements"
+
+echo "TEST 9: with allow_old_authn_statement off, the late read is denied outside a transaction only"
+set_tunable allow_old_authn_statement 0
+out=$($SA "$(usr_expiring_in $EXP)" "$LATE" 2>&1) && failexit "late read allowed without statement reuse: $out"
+out=$($SA "$(usr_expiring_in $EXP)" "begin" "select count(*) from t1" "select sleep($SLEEP)" \
+      "select count(*) from t2" "commit" 2>&1) || failexit "late read in transaction was denied: $out"
+set_tunable allow_old_authn_statement 1
+
+echo "TEST 10: an expired identity switched to inside a transaction does not reuse the old one's authn"
+USR2="bpi:procauth:cluster:test:user:other:bpkg:myapp"
+out=$($SA "$USR" "begin" "select count(*) from t1" "@id=$USR2:exp:$(( $(date +%s) - 1 ))" \
+      "select count(*) from t2" "commit" 2>&1) && failexit "expired switched-to identity was allowed: $out"
+[[ "$out" == *"[select count(*) from t2] failed"* ]] || failexit "wrong statement failed: $out"
+
+# TEST 6 without allow_old_authn_statement: allow_old_authn only covers the client's own clnt (in_client_trans).
+# The t3 arm runs on a parallel shard with its own clnt outside the transaction, so it re-authenticates
+# the expired identity. Only allow_old_authn_statement lets a shard reuse the statement's authn.
+echo "TEST 11: with allow_old_authn_statement off, a late shard read in a transaction is denied"
+set_tunable allow_old_authn_statement 0
+out=$($SA "$(usr_expiring_in $EXP)" "begin" "select count(*) from t1" "select sleep($SLEEP)" \
+      "select a from t1 union all select a from t3" "commit" 2>&1) &&
+    failexit "late shard read in transaction allowed without statement reuse: $out"
+[[ "$out" == *"[select a from t1 union all select a from t3] failed"* ]] || failexit "wrong statement failed: $out"
+set_tunable allow_old_authn_statement 1
+
+echo "TEST 12: malformed exp: identity data is treated as expired"
+for bad in "exp:abc" "exp:" "exp:$(( $(date +%s) + 60 ))x"; do
+    out=$($SA "$USR:$bad" "select count(*) from t1" 2>&1) && failexit "malformed '$bad' was allowed: $out"
+    [[ "$out" == *"isn't allowed to make request on this db"* ]] || failexit "wrong error for '$bad': $out"
+done
+
+# t1 was authorized by the previous statement; the late statement must check it again so that
+# its authn is recorded before the identity expires
+echo "TEST 13: table first read after expiry, after a statement that read the earlier table"
+out=$($SA "$(usr_expiring_in $EXP)" "select count(*) from t1" "$LATE" 2>&1) ||
+    failexit "late read after a cached table was denied: $out"
+[[ "$out" == *"b=20"* ]] || failexit "unexpected output: $out"
+
+echo "Success"

@@ -7,7 +7,9 @@
  * sets it on the cdb2api handle, and runs the queries. When multiple
  * SQL statements are provided, they all run on the same connection
  * handle, exercising auth reuse (allow_old_authn). Prints results
- * to stdout; exits 0 on success, 1 on failure.
+ * to stdout; exits 0 on success, 1 on failure. A principal ending in
+ * ":exp:<epoch>" sends "exp:<epoch>" as the identity data instead.
+ * An argument "@id=<principal>" switches the identity for later statements.
  */
 #include <cstdio>
 #include <cstdlib>
@@ -17,6 +19,28 @@
 extern "C" {
 #include <cdb2api.h>
 #include <cdb2api_hndl.h>
+}
+
+static CDB2SQLQUERY__IdentityBlob *make_id(const char *principal)
+{
+    auto *id = static_cast<CDB2SQLQUERY__IdentityBlob *>(calloc(1, sizeof(CDB2SQLQUERY__IdentityBlob)));
+    cdb2__sqlquery__identity_blob__init(id);
+    id->principal = strdup(principal);
+    id->majorversion = 1;
+    id->minorversion = 0;
+    char *exp = strstr(id->principal, ":exp:");
+    if (exp)
+        *exp++ = '\0';
+    id->data.data = reinterpret_cast<uint8_t *>(strdup(exp ? exp : "dummy"));
+    id->data.len = strlen(reinterpret_cast<char *>(id->data.data));
+    return id;
+}
+
+static void free_id(CDB2SQLQUERY__IdentityBlob *id)
+{
+    free(id->principal);
+    free(id->data.data);
+    free(id);
 }
 
 static int run_query(cdb2_hndl_tp *hndl, const char *sql)
@@ -51,7 +75,11 @@ static int run_query(cdb2_hndl_tp *hndl, const char *sql)
         printf(")\n");
     }
 
-    return (rc == CDB2_OK_DONE) ? 0 : 1;
+    if (rc != CDB2_OK_DONE) {
+        fprintf(stderr, "[%s] failed with rc %d %s\n", sql, rc, cdb2_errstr(hndl));
+        return 1;
+    }
+    return 0;
 }
 
 int main(int argc, char **argv)
@@ -78,26 +106,23 @@ int main(int argc, char **argv)
     }
 
     /* Build a dummy IdentityBlob with the given principal */
-    auto *id = static_cast<CDB2SQLQUERY__IdentityBlob *>(calloc(1, sizeof(CDB2SQLQUERY__IdentityBlob)));
-    cdb2__sqlquery__identity_blob__init(id);
-    id->principal = strdup(principal);
-    id->majorversion = 1;
-    id->minorversion = 0;
-    id->data.data = reinterpret_cast<uint8_t *>(strdup("dummy"));
-    id->data.len = 5;
+    CDB2SQLQUERY__IdentityBlob *id = make_id(principal);
     hndl->id_blob = id;
 
     int failed = 0;
     for (int i = 3; i < argc; i++) {
+        if (strncmp(argv[i], "@id=", 4) == 0) {
+            free_id(id);
+            hndl->id_blob = id = make_id(argv[i] + 4);
+            continue;
+        }
         if (run_query(hndl, argv[i])) {
             failed = 1;
             break;
         }
     }
 
-    free(id->principal);
-    free(id->data.data);
-    free(id);
+    free_id(id);
     hndl->id_blob = nullptr;
     cdb2_close(hndl);
     return failed;
