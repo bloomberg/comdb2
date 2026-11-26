@@ -2143,6 +2143,22 @@ static unsigned long long genid_from_dbt(int ixnum, DBT *dkey, DBT *ddta)
  * `stat prefault` */
 unsigned long long gbl_prefault_lock_giveups;
 
+/* Each prefault worker thread keeps one locker for all its lookups:
+ * allocating and freeing one per lookup takes the lock region's lockers
+ * mutex twice, which the block processors also take to begin and end their
+ * transactions.  The environment lives as long as the process. */
+static __thread u_int32_t prefault_lockerid;
+static __thread DB_ENV *prefault_locker_env;
+
+/* free the thread's prefault locker, at the end of a prefault worker */
+void bdb_prefault_locker_free(void)
+{
+    if (prefault_lockerid)
+        prefault_locker_env->lock_id_free(prefault_locker_env, prefault_lockerid);
+    prefault_lockerid = 0;
+    prefault_locker_env = NULL;
+}
+
 static int bdb_fetch_prefault_int(
     int return_dta, int direction, int lookahead, bdb_state_type *bdb_state,
     void *ix, int ixnum, int ixlen, void *lastix, int lastrrn,
@@ -2151,42 +2167,55 @@ static int bdb_fetch_prefault_int(
     int numblobs, int *dtafilenums, size_t *blobsizes, size_t *bloboffs,
     void **blobptrs, bdb_fetch_args_t *args, int *bdberr)
 {
-    u_int32_t lockerid = 0;
+    DB_ENV *dbenv = bdb_state->dbenv;
     DB_LOCKREQ request;
     int rc;
     int llrc;
+    int gaveup;
 
+    /* The kept id belongs to prefault_locker_env.  All tables share one
+       environment for the life of the process, so this only guards against
+       a change that is not expected; the old id is dropped rather than
+       freed because its environment may already be closed */
+    if (prefault_locker_env != dbenv)
+        prefault_lockerid = 0;
     /* A prefault lookup is advisory: it gives up on a lock it would wait
        for (the page is in use, so likely cached already) rather than join a
        deadlock cycle with the block processors */
-    rc = bdb_state->dbenv->lock_id_flags(bdb_state->dbenv, &lockerid, DB_LOCK_ID_LOWPRI | DB_LOCK_ID_NOWAIT);
-    if (rc != 0) {
-        *bdberr = BDBERR_MISC;
-        return -1;
+    if (!prefault_lockerid) {
+        rc = dbenv->lock_id_flags(dbenv, &prefault_lockerid, DB_LOCK_ID_LOWPRI | DB_LOCK_ID_NOWAIT);
+        if (rc != 0) {
+            prefault_lockerid = 0;
+            *bdberr = BDBERR_MISC;
+            return -1;
+        }
+        prefault_locker_env = dbenv;
     }
 
-    rc = bdb_lock_table_read_fromlid(bdb_state, lockerid);
+    rc = bdb_lock_table_read_fromlid(bdb_state, prefault_lockerid);
     if (rc != 0) {
-        bdb_state->dbenv->lock_id_free(bdb_state->dbenv, lockerid);
-        ATOMIC_ADD64(gbl_prefault_lock_giveups, 1);
+        llrc = -1;
         *bdberr = BDBERR_MISC;
-        return -1;
+        gaveup = 1;
+    } else {
+        llrc = bdb_fetch_int_ll(return_dta, direction, lookahead, bdb_state, ix, ixnum, ixlen, lastix, lastrrn,
+                                lastgenid, dta, dtalen, reqdtalen, ixfound, rrn, recnum, genid, numblobs, dtafilenums,
+                                blobsizes, bloboffs, blobptrs, 1, NULL, NULL, args, prefault_lockerid, bdberr);
+        /* the locker never waits, so a deadlock return is a refused lock */
+        gaveup = (llrc != 0 && *bdberr == BDBERR_DEADLOCK);
     }
-
-    llrc = bdb_fetch_int_ll(return_dta, direction, lookahead, bdb_state, ix,
-                            ixnum, ixlen, lastix, lastrrn, lastgenid, dta,
-                            dtalen, reqdtalen, ixfound, rrn, recnum, genid,
-                            numblobs, dtafilenums, blobsizes, bloboffs,
-                            blobptrs, 1, NULL, NULL, args, lockerid, bdberr);
-    /* the locker never waits, so a deadlock return is a refused lock */
-    if (llrc != 0 && *bdberr == BDBERR_DEADLOCK)
-        ATOMIC_ADD64(gbl_prefault_lock_giveups, 1);
 
     memset(&request, 0, sizeof(request));
     request.op = DB_LOCK_PUT_ALL;
-    bdb_state->dbenv->lock_vec(bdb_state->dbenv, lockerid, 0, &request, 1,
-                               NULL);
-    bdb_state->dbenv->lock_id_free(bdb_state->dbenv, lockerid);
+    dbenv->lock_vec(dbenv, prefault_lockerid, 0, &request, 1, NULL);
+
+    /* A refused lock can come from a mark another locker left on ours (a
+       row lock deadlock flag stays set): start the next lookup with a fresh
+       locker */
+    if (gaveup) {
+        ATOMIC_ADD64(gbl_prefault_lock_giveups, 1);
+        bdb_prefault_locker_free();
+    }
 
     return llrc;
 }

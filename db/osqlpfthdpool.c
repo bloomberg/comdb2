@@ -17,6 +17,7 @@
 #include "comdb2.h"
 #include "comdb2_atomic.h"
 #include "sc_util.h"
+#include "bdb_fetch.h"
 
 extern const char *get_tablename_from_rpl(int is_uuid, const uint8_t *rpl, int rpllen, int *tableversion);
 
@@ -105,10 +106,20 @@ static int ix_has_expr(struct dbtable *db, int ix)
     return 0;
 }
 
+/* A worker keeps a locker for its lookups (see bdb_fetch_prefault_int):
+ * free it when the thread ends, unless the process is exiting (the lock
+ * region may be gone) */
+static void osqlpfault_thd_end(struct thdpool *pool, void *thddata)
+{
+    if (!db_is_exiting())
+        bdb_prefault_locker_free();
+}
+
 int osqlpfthdpool_init(void)
 {
     int i = 0;
     gbl_osqlpfault_thdpool = thdpool_create("osqlpfaultpool", 0);
+    thdpool_set_delt_fn(gbl_osqlpfault_thdpool, osqlpfault_thd_end);
 
     if (!gbl_exit_on_pthread_create_fail)
         thdpool_unset_exit(gbl_osqlpfault_thdpool);
