@@ -1459,6 +1459,7 @@ struct ireq {
 
     /* osql prefault step index */
     int *osql_step_ix;
+    unsigned osqlpf_seq; /* lookahead seq of the op the block processor applies, 0: none */
 
     tran_type *sc_logical_tran;
     tran_type *sc_tran;
@@ -1676,8 +1677,10 @@ typedef struct {
     uint64_t bp_pending;   /* generation << 32 | block processor key lookups queued or running */
     int bp_last;           /* of which queued for the block processor's last row */
     unsigned lookahead_gen;   /* generation of the slot's transaction, set by the osql reader */
-    uint64_t lookahead;       /* generation << 32 | lookahead requests queued or running */
-    uint64_t lookahead_state; /* generation << 32 | LA_STARTED, LA_INCOMPLETE (osqlpfthdpool.c) */
+    unsigned lookahead_enq_seq; /* highest seq of a lookahead request counted, set by the osql reader */
+    uint64_t lookahead;         /* generation << 32 | lookahead requests queued or running */
+    uint64_t lookahead_done;    /* generation << 32 | every lookahead request of a seq up to this one ended */
+    uint64_t lookahead_drop;    /* generation << 32 | lowest seq of a lookahead request dropped, 0: none */
 } osqlpf_step;
 
 /* global settings */
