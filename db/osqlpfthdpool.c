@@ -18,6 +18,7 @@
 #include "comdb2_atomic.h"
 #include "sc_util.h"
 #include "bdb_fetch.h"
+#include "thread_stats.h"
 
 extern const char *get_tablename_from_rpl(int is_uuid, const uint8_t *rpl, int rpllen, int *tableversion);
 
@@ -60,7 +61,67 @@ extern unsigned long long gbl_prefault_lock_giveups;
 /* Totals since start, printed by `stat prefault`, to tell whether osql
  * prefault does useful work or drops everything */
 static unsigned long long pf_slots, pf_noslot, pf_drop_txn, pf_drop_applied, pf_drop_sc, pf_lookups, pf_bpk_rows,
-    pf_bpk_busy, pf_bpk_lookahead, pf_bpk_pending, pf_bpk_lookahead_seq, pf_bpr_queued, pf_bpr_changed;
+    pf_bpk_busy, pf_bpk_lookahead, pf_bpk_pending, pf_bpk_lookahead_seq, pf_bpr_queued, pf_bpr_changed, pf_bpk_warm;
+
+/* Key prefetch pays off only when its lookups read pages from disk. The
+ * workers count their key lookups and those that read a page; every
+ * osqlpf_bp_keys_auto_window lookups, key prefetch turns off if fewer than
+ * osqlpf_bp_keys_auto_off_pct percent of them read a page, and back on above
+ * osqlpf_bp_keys_auto_on_pct. While it is off the block processor still
+ * sends one row in OSQLPF_AUTO_PROBE, so that a cache turning cold is seen
+ * even when the lookahead looks up no keys. berkdb counts the page reads of
+ * a thread only with thread stats and a read alarm: without them, key
+ * prefetch stays on. */
+int gbl_osqlpf_bp_keys_auto = 1;
+int gbl_osqlpf_bp_keys_auto_window = 1024;
+double gbl_osqlpf_bp_keys_auto_off_pct = 1;
+double gbl_osqlpf_bp_keys_auto_on_pct = 3;
+extern int __berkdb_read_alarm_ms;
+#define OSQLPF_AUTO_BATCH 16 /* lookups a worker counts before it adds them to the window */
+#define OSQLPF_AUTO_PROBE 16
+static int auto_warm;                  /* 1: the cache is warm, key prefetch is off */
+static unsigned long long auto_window; /* lookups << 32 | of which read a page */
+static unsigned long long auto_flips;
+static int auto_last; /* the last window's share of lookups that read a page, in 1/100 % */
+
+static int osqlpf_auto_armed(void)
+{
+    return gbl_osqlpf_bp_keys_auto && gbl_bb_berkdb_enable_thread_stats && __berkdb_read_alarm_ms;
+}
+
+/* a worker's key lookup is done: count it, and whether it read a page */
+static void osqlpf_auto_count(int read)
+{
+    static __thread unsigned n, r;
+    unsigned long long w, nw, win = gbl_osqlpf_bp_keys_auto_window > 0 ? gbl_osqlpf_bp_keys_auto_window : 1;
+    double pct;
+    int warm;
+
+    n++;
+    r += read;
+    if (n < OSQLPF_AUTO_BATCH)
+        return;
+    w = ATOMIC_ADD64(auto_window, (unsigned long long)n << 32 | r);
+    n = r = 0;
+    if ((w >> 32) < win)
+        return;
+    /* the window is full: the thread that empties it decides */
+    w = XCHANGE64(auto_window, 0);
+    nw = w >> 32;
+    if (nw < win) { /* another thread emptied it first: give the counts back */
+        ATOMIC_ADD64(auto_window, w);
+        return;
+    }
+    pct = 100.0 * (w & 0xffffffff) / nw;
+    XCHANGE32(auto_last, (int)(pct * 100));
+    warm = ATOMIC_LOAD32(auto_warm);
+    if (warm ? pct > gbl_osqlpf_bp_keys_auto_on_pct : pct < gbl_osqlpf_bp_keys_auto_off_pct) {
+        XCHANGE32(auto_warm, !warm);
+        ATOMIC_ADD64(auto_flips, 1);
+        logmsg(LOGMSG_USER, "osqlpf key prefetch %s: %.2f%% of the last %llu key lookups read a page\n",
+               warm ? "on" : "off", pct, nw);
+    }
+}
 
 void osqlpf_stats(void)
 {
@@ -79,6 +140,11 @@ void osqlpf_stats(void)
            ATOMIC_LOAD64(pf_bpk_lookahead_seq));
     logmsg(LOGMSG_USER, "osqlpf block processor row requests queued %llu, dropped: table changed %llu\n",
            ATOMIC_LOAD64(pf_bpr_queued), ATOMIC_LOAD64(pf_bpr_changed));
+    logmsg(LOGMSG_USER,
+           "osqlpf key prefetch switch %s, key prefetch %s, last window %.2f%% of key lookups read a page, flips "
+           "%llu, rows skipped: cache warm %llu\n",
+           osqlpf_auto_armed() ? "armed" : "not armed", osqlpf_auto_armed() && ATOMIC_LOAD32(auto_warm) ? "off" : "on",
+           ATOMIC_LOAD32(auto_last) / 100.0, ATOMIC_LOAD64(auto_flips), ATOMIC_LOAD64(pf_bpk_warm));
 }
 
 static void osqlpf_set_table(osqlpf_rq_t *req, struct dbtable *db)
@@ -361,6 +427,21 @@ static void osqlpf_queue_op(int type, const struct osqlpf_tbl *tbl, unsigned lon
     osqlpf_submit(&t, rec, reclen);
 }
 
+/* a worker's key lookup; with the switch armed, count whether it read a page */
+static int osqlpf_key_lookup(struct ireq *iq, int ix, void *key, int len)
+{
+    int fndrrn = 0, armed = osqlpf_auto_armed(), rc;
+    char fndkey[MAXKEYLEN + 1];
+    unsigned long long genid = 0;
+    unsigned reads = armed ? bdb_get_thread_stats()->n_preads : 0;
+
+    ATOMIC_ADD64(pf_lookups, 1);
+    rc = ix_find_prefault(iq, ix, key, len, fndkey, &fndrrn, &genid, NULL, NULL, 0);
+    if (armed && is_good_ix_find_rc(rc)) /* not a lookup that gave up on a lock */
+        osqlpf_auto_count(bdb_get_thread_stats()->n_preads != reads);
+    return rc;
+}
+
 static void osqlpfault_do_work(struct thdpool *pool, void *work, void *thddata)
 {
     int rc = 0;
@@ -410,11 +491,7 @@ static void osqlpfault_do_work(struct thdpool *pool, void *work, void *thddata)
     iq.usedb = db;
 
     if (req->type == OSQLPFRQ_KEY) {
-        int fndrrn = 0;
-        char fndkey[MAXKEYLEN + 1];
-        unsigned long long genid = 0;
-        ATOMIC_ADD64(pf_lookups, 1);
-        rc = ix_find_prefault(&iq, req->index, req->key, req->len, fndkey, &fndrrn, &genid, NULL, NULL, 0);
+        rc = osqlpf_key_lookup(&iq, req->index, req->key, req->len);
         done_ok = is_good_ix_find_rc(rc); /* a lookup that failed or gave up on a lock may have read nothing */
         goto done;
     }
@@ -424,9 +501,8 @@ static void osqlpfault_do_work(struct thdpool *pool, void *work, void *thddata)
 
     if (req->type == OSQLPFRQ_BPROW) {
         struct osqlpf_key own;
-        int fndrrn = 0, nq;
-        char fndkey[MAXKEYLEN + 1];
-        unsigned long long genid = 0, last;
+        unsigned long long last;
+        int nq;
 
         /* queue all keys but one, so that their leaves are read in parallel,
            then look that one up here */
@@ -436,10 +512,8 @@ static void osqlpfault_do_work(struct thdpool *pool, void *work, void *thddata)
         last = req->bprow << 32 | 1;
         if (nq > 0)
             CAS64(gbl_osqlpf_step[slot].bp_last, last, last + nq);
-        if (own.len > 0) {
-            ATOMIC_ADD64(pf_lookups, 1);
-            ix_find_prefault(&iq, own.ix, own.key, own.len, fndkey, &fndrrn, &genid, NULL, NULL, 0);
-        }
+        if (own.len > 0)
+            osqlpf_key_lookup(&iq, own.ix, own.key, own.len);
         done_ok = 1;
         goto done;
     }
@@ -606,6 +680,7 @@ int osql_page_prefault(char *rpl, int rplen, struct osqlpf_tbl *tbl, int **iq_st
 int gbl_osqlpf_bp_keys = 1;
 void osqlpf_bp_keys(struct ireq *iq, const void *oldrec, const void *newrec)
 {
+    static __thread unsigned probe;
     struct dbtable *db = iq->usedb;
     int *slot = iq->osql_step_ix;
     osqlpf_step *s;
@@ -650,6 +725,17 @@ void osqlpf_bp_keys(struct ireq *iq, const void *oldrec, const void *newrec)
     if (thdpool_get_queue_depth(gbl_osqlpfault_thdpool) > 0) {
         ATOMIC_ADD64(pf_bpk_busy, 1);
         return;
+    }
+    /* the cache is warm (see osqlpf_auto_count): skip, but for one row in
+       OSQLPF_AUTO_PROBE, whose lookups tell when the cache turns cold */
+    if (ATOMIC_LOAD32(auto_warm)) {
+        if (!osqlpf_auto_armed()) { /* not counting: armed again, start from "on" */
+            XCHANGE32(auto_warm, 0);
+            XCHANGE64(auto_window, 0);
+        } else if (++probe % OSQLPF_AUTO_PROBE != 0) {
+            ATOMIC_ADD64(pf_bpk_warm, 1);
+            return;
+        }
     }
     ATOMIC_ADD64(pf_bpk_rows, 1);
 
