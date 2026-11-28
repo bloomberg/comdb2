@@ -48,6 +48,11 @@ typedef struct osqlpf_rq {
     void *handle;
     unsigned long long tableversion;
     unsigned gen; /* the slot's generation when the request was queued */
+    /* block processor row: its records (in the request's allocation) and its
+       number in the transaction */
+    char *oldrec;
+    char *newrec;
+    unsigned long long bprow;
 } osqlpf_rq_t;
 
 extern unsigned long long gbl_prefault_lock_giveups;
@@ -55,7 +60,7 @@ extern unsigned long long gbl_prefault_lock_giveups;
 /* Totals since start, printed by `stat prefault`, to tell whether osql
  * prefault does useful work or drops everything */
 static unsigned long long pf_slots, pf_noslot, pf_drop_txn, pf_drop_applied, pf_drop_sc, pf_lookups, pf_bpk_rows,
-    pf_bpk_busy, pf_bpk_lookahead, pf_bpk_pending, pf_bpk_lookahead_seq;
+    pf_bpk_busy, pf_bpk_lookahead, pf_bpk_pending, pf_bpk_lookahead_seq, pf_bpr_queued, pf_bpr_changed;
 
 void osqlpf_stats(void)
 {
@@ -72,6 +77,8 @@ void osqlpf_stats(void)
            ATOMIC_LOAD64(pf_bpk_lookahead));
     logmsg(LOGMSG_USER, "osqlpf block processor rows skipped: lookahead done through their op %llu\n",
            ATOMIC_LOAD64(pf_bpk_lookahead_seq));
+    logmsg(LOGMSG_USER, "osqlpf block processor row requests queued %llu, dropped: table changed %llu\n",
+           ATOMIC_LOAD64(pf_bpr_queued), ATOMIC_LOAD64(pf_bpr_changed));
 }
 
 static void osqlpf_set_table(osqlpf_rq_t *req, struct dbtable *db)
@@ -182,10 +189,11 @@ enum { LA_ADD, LA_MIN, LA_MAX };
 #define LA_VAL(w) ((unsigned)(w))
 #define LA_WORD(g, v) ((uint64_t)(g) << 32 | (unsigned)(v))
 
-/* the request belongs to the slot's current transaction */
-static int osqlpf_la_mine(osqlpf_rq_t *req)
+/* the request belongs to the current transaction of the slot: a stale request
+ * must not touch the counts of the slot's next owner */
+static int osqlpf_slot_mine(osqlpf_rq_t *req, int slot)
 {
-    osqlpf_step *s = &gbl_osqlpf_step[req->i];
+    osqlpf_step *s = &gbl_osqlpf_step[slot];
     return req->rqid == ATOMIC_LOAD64(s->rqid) &&
            (req->rqid != OSQL_RQID_USE_UUID || !comdb2uuidcmp(req->uuid, s->uuid));
 }
@@ -276,11 +284,28 @@ static int osqlpf_submit(const osqlpf_rq_t *tmpl, const void *rec, int reclen)
     return -1;
 }
 
-/* Queue a lookup of key k->key of index k->index; pending (if not NULL, a
- * word of k's generation) counts it until it is done. 1 if queued. */
-static int osqlpf_submit_key(const osqlpf_rq_t *k, uint64_t *pending)
+/* the key the worker of a block processor row looks up itself */
+struct osqlpf_key {
+    int ix;
+    int len; /* 0: none yet */
+    char key[MAXKEYLEN + 1];
+};
+
+/* Queue a lookup of key k->key of index k->index; a block processor request
+ * counts it in its slot's bp_pending, in its generation, until it is done.
+ * With keep, the first key goes there instead, for the caller. 1 if queued. */
+static int osqlpf_submit_key(const osqlpf_rq_t *k, struct osqlpf_key *keep)
 {
-    int counted = pending && osqlpf_la_update(pending, k->gen, 1, LA_ADD) >= 0;
+    uint64_t *pending = k->i <= -2 ? &gbl_osqlpf_step[-2 - k->i].bp_pending : NULL;
+    int counted;
+
+    if (keep && keep->len == 0) {
+        keep->ix = k->index;
+        keep->len = k->len;
+        memcpy(keep->key, k->key, k->len);
+        return 0;
+    }
+    counted = pending && osqlpf_la_update(pending, k->gen, 1, LA_ADD) >= 0;
     if (osqlpf_submit(k, NULL, 0) == 0)
         return 1;
     if (counted)
@@ -292,7 +317,8 @@ static int osqlpf_submit_key(const osqlpf_rq_t *k, uint64_t *pending)
  * formed from the ondisk rows oldrec and newrec (either can be NULL); a new
  * key equal to the old one is looked up once. *k gives the table, slot and
  * session of the requests. Returns the number of lookups queued. */
-static int osqlpf_queue_keys(osqlpf_rq_t *k, int first_ix, const void *oldrec, const void *newrec, uint64_t *pending)
+static int osqlpf_queue_keys(osqlpf_rq_t *k, int first_ix, const void *oldrec, const void *newrec,
+                             struct osqlpf_key *keep)
 {
     char kn[MAXKEYLEN + 1];
     struct dbtable *db = k->db;
@@ -301,6 +327,7 @@ static int osqlpf_queue_keys(osqlpf_rq_t *k, int first_ix, const void *oldrec, c
     k->type = OSQLPFRQ_KEY;
     k->genid = -1;
     k->record = NULL;
+    k->oldrec = k->newrec = NULL;
     for (ix = first_ix; ix < db->nix; ix++) {
         if (ix_has_expr(db, ix))
             continue;
@@ -312,10 +339,10 @@ static int osqlpf_queue_keys(osqlpf_rq_t *k, int first_ix, const void *oldrec, c
         o = oldrec && stag_ondisk_to_ix(db, ix, (char *)oldrec, (char *)k->key) != -1;
         n = newrec && stag_ondisk_to_ix(db, ix, (char *)newrec, kn) != -1;
         if (o)
-            nq += osqlpf_submit_key(k, pending);
+            nq += osqlpf_submit_key(k, keep);
         if (n && !(o && memcmp(k->key, kn, ksz) == 0)) {
             memcpy(k->key, kn, ksz);
-            nq += osqlpf_submit_key(k, pending);
+            nq += osqlpf_submit_key(k, keep);
         }
     }
     return nq;
@@ -342,6 +369,7 @@ static void osqlpfault_do_work(struct thdpool *pool, void *work, void *thddata)
     unsigned char *oldrow = NULL;
     int schema_locked = 0;
     int done_ok = 0; /* the request did its lookup (and queued its key requests) */
+    int slot = req->i >= 0 ? req->i : -2 - req->i; /* i <= -2: block processor (osqlpf_bp_keys) */
     init_fake_ireq(thedb, &iq);
     bdb_thread_event(thedb->bdb_env, BDBTHR_EVENT_START);
     if (gbl_prefault_udp)
@@ -350,10 +378,9 @@ static void osqlpfault_do_work(struct thdpool *pool, void *work, void *thddata)
     if (!gbl_osqlpfault_threads)
         goto done;
 
-    /* i < 0: issued by the block processor itself (osqlpf_bp_keys), no session checks */
     /* the slot fields are read without a lock while their owner writes them (atomics); a request
        that is stale by the time it runs only costs one lookup */
-    if (req->i >= 0 && !osqlpf_la_mine(req)) {
+    if (slot >= 0 && !osqlpf_slot_mine(req, slot)) {
         ATOMIC_ADD64(pf_drop_txn, 1);
         goto done;
     }
@@ -374,7 +401,10 @@ static void osqlpfault_do_work(struct thdpool *pool, void *work, void *thddata)
     struct dbtable *db = get_dbtable_by_name(req->tablename);
     if (db == NULL || db->tableversion != req->tableversion ||
         (req->db && (db != req->db || db->handle != req->handle))) {
-        ATOMIC_ADD64(pf_drop_sc, 1);
+        if (req->type == OSQLPFRQ_BPROW) /* its records may have the old format */
+            ATOMIC_ADD64(pf_bpr_changed, 1);
+        else
+            ATOMIC_ADD64(pf_drop_sc, 1);
         goto done;
     }
     iq.usedb = db;
@@ -386,6 +416,31 @@ static void osqlpfault_do_work(struct thdpool *pool, void *work, void *thddata)
         ATOMIC_ADD64(pf_lookups, 1);
         rc = ix_find_prefault(&iq, req->index, req->key, req->len, fndkey, &fndrrn, &genid, NULL, NULL, 0);
         done_ok = is_good_ix_find_rc(rc); /* a lookup that failed or gave up on a lock may have read nothing */
+        goto done;
+    }
+
+    osqlpf_rq_t k = *req;
+    osqlpf_set_table(&k, db);
+
+    if (req->type == OSQLPFRQ_BPROW) {
+        struct osqlpf_key own;
+        int fndrrn = 0, nq;
+        char fndkey[MAXKEYLEN + 1];
+        unsigned long long genid = 0, last;
+
+        /* queue all keys but one, so that their leaves are read in parallel,
+           then look that one up here */
+        own.len = 0;
+        nq = osqlpf_queue_keys(&k, 1, req->oldrec, req->newrec, &own);
+        /* count them as the block processor's last row's, if it still is (see osqlpf_bp_keys) */
+        last = req->bprow << 32 | 1;
+        if (nq > 0)
+            CAS64(gbl_osqlpf_step[slot].bp_last, last, last + nq);
+        if (own.len > 0) {
+            ATOMIC_ADD64(pf_lookups, 1);
+            ix_find_prefault(&iq, own.ix, own.key, own.len, fndkey, &fndrrn, &genid, NULL, NULL, 0);
+        }
+        done_ok = 1;
         goto done;
     }
 
@@ -403,8 +458,6 @@ static void osqlpfault_do_work(struct thdpool *pool, void *work, void *thddata)
     /* the new row is read with the table's layout: it must be that long */
     if (req->record && req->len < getdatsize(db))
         goto done;
-    osqlpf_rq_t k = *req;
-    osqlpf_set_table(&k, db);
     osqlpf_queue_keys(&k, 0, oldrow, req->record, NULL);
     /* the master fills sequence columns of a new row: its keys may differ */
     struct schema *ondisk = get_schema(db, -1);
@@ -467,7 +520,9 @@ int osql_page_prefault(char *rpl, int rplen, struct osqlpf_tbl *tbl, int **iq_st
         }
         ATOMIC_ADD64(pf_slots, 1);
         XCHANGE32(gbl_osqlpf_step[*ii].applying, 0);
-        gbl_osqlpf_step[*ii].bp_last = 0;
+        /* no lookup counted; the row numbers go on, so that the
+           compare-and-swap of a previous owner's worker cannot match */
+        XCHANGE64(gbl_osqlpf_step[*ii].bp_last, ATOMIC_LOAD64(gbl_osqlpf_step[*ii].bp_last) & ~0xffffffffULL);
         g = ATOMIC_LOAD32(gbl_osqlpf_step[*ii].lookahead_gen) + 1; /* only the slot's owner changes it */
         XCHANGE64(gbl_osqlpf_step[*ii].bp_pending, LA_WORD(g, 0));
         XCHANGE32(gbl_osqlpf_step[*ii].lookahead_enq_seq, 0);
@@ -543,44 +598,51 @@ int osql_page_prefault(char *rpl, int rplen, struct osqlpf_tbl *tbl, int **iq_st
 }
 
 /* Block processor (tunable osqlpf_bp_keys): before it changes a row's index
- * entries one after another, look up its old and new keys in the prefault pool
- * so that their leaf pages are read in parallel.  Index 0 is left out: the
- * block processor works on it first. Only for osql transactions that hold a
- * slot: the slot counts the lookups. */
+ * entries one after another, have the prefault pool look up its old and new
+ * keys so that their leaf pages are read in parallel.  The block processor
+ * only copies the row into one request; a worker forms the keys.  Index 0 is
+ * left out: the block processor works on it first. Only for osql
+ * transactions that hold a slot: the slot counts the lookups. */
 int gbl_osqlpf_bp_keys = 1;
 void osqlpf_bp_keys(struct ireq *iq, const void *oldrec, const void *newrec)
 {
-    osqlpf_rq_t k = {0};
     struct dbtable *db = iq->usedb;
     int *slot = iq->osql_step_ix;
-    int nq;
+    osqlpf_step *s;
+    unsigned long long last;
     unsigned seq = iq->osqlpf_seq, drop;
+    osqlpf_rq_t *req;
+    char *p;
+    int len;
 
     iq->osqlpf_seq = 0; /* the lookahead covered the op's first row only (not an upsert's update) */
 
-    if (!gbl_osqlpf_bp_keys || !gbl_osqlpfault_threads || !gbl_osqlpfault_thdpool || !db || !slot ||
+    /* db->nix <= 1: no index past index 0, nothing to look up */
+    if (!gbl_osqlpf_bp_keys || !gbl_osqlpfault_threads || !gbl_osqlpfault_thdpool || !db || db->nix <= 1 || !slot ||
         thdpool_get_status(gbl_osqlpfault_thdpool))
         return;
+    s = &gbl_osqlpf_step[*slot];
     /* A lookup of a page this transaction already changed waits for its
        commit. While lookups queued before the previous row still run, queue
        no more (in a large transaction they would hold every worker until the
-       commit). */
-    if (LA_VAL(ATOMIC_LOAD64(gbl_osqlpf_step[*slot].bp_pending)) > gbl_osqlpf_step[*slot].bp_last) {
+       commit). bp_last is read first: a worker raises bp_pending before it
+       raises bp_last, so a race can only skip a row. */
+    last = ATOMIC_LOAD64(s->bp_last);
+    if (LA_VAL(ATOMIC_LOAD64(s->bp_pending)) > (last & 0xffffffff)) {
         ATOMIC_ADD64(pf_bpk_pending, 1);
         return;
     }
     /* the transaction's lookahead already read these keys (count first: see
        osqlpf_la_end); only for an op's row: the lookahead never saw the
        others (an upsert's update, a cascade) */
-    if (seq && LA_VAL(ATOMIC_LOAD64(gbl_osqlpf_step[*slot].lookahead)) == 0 &&
-        ATOMIC_LOAD32(gbl_osqlpf_step[*slot].lookahead_enq_seq) &&
-        LA_VAL(ATOMIC_LOAD64(gbl_osqlpf_step[*slot].lookahead_drop)) == 0) {
+    if (seq && LA_VAL(ATOMIC_LOAD64(s->lookahead)) == 0 && ATOMIC_LOAD32(s->lookahead_enq_seq) &&
+        LA_VAL(ATOMIC_LOAD64(s->lookahead_drop)) == 0) {
         ATOMIC_ADD64(pf_bpk_lookahead, 1);
         return;
     }
     /* or every lookahead request of this row's op ended (done first: see osqlpf_la_end) */
-    if (seq && seq <= LA_VAL(ATOMIC_LOAD64(gbl_osqlpf_step[*slot].lookahead_done)) &&
-        ((drop = LA_VAL(ATOMIC_LOAD64(gbl_osqlpf_step[*slot].lookahead_drop))) == 0 || seq < drop)) {
+    if (seq && seq <= LA_VAL(ATOMIC_LOAD64(s->lookahead_done)) &&
+        ((drop = LA_VAL(ATOMIC_LOAD64(s->lookahead_drop))) == 0 || seq < drop)) {
         ATOMIC_ADD64(pf_bpk_lookahead_seq, 1);
         return;
     }
@@ -590,9 +652,38 @@ void osqlpf_bp_keys(struct ireq *iq, const void *oldrec, const void *newrec)
         return;
     }
     ATOMIC_ADD64(pf_bpk_rows, 1);
-    k.i = -2 - *slot; /* request index < 0: issued by the block processor */
-    k.gen = ATOMIC_LOAD32(gbl_osqlpf_step[*slot].lookahead_gen); /* its lookups count in this generation */
-    osqlpf_set_table(&k, db);
-    nq = osqlpf_queue_keys(&k, 1, oldrec, newrec, &gbl_osqlpf_step[*slot].bp_pending);
-    gbl_osqlpf_step[*slot].bp_last = nq; /* the block processor's own field: only it reads it */
+
+    /* one request with a copy of the records; advisory: give up on any failure */
+    len = getdatsize(db);
+    req = calloc(1, sizeof(osqlpf_rq_t) + (oldrec ? len : 0) + (newrec ? len : 0));
+    if (req == NULL)
+        return;
+    req->type = OSQLPFRQ_BPROW;
+    req->index = -1;
+    osqlpf_set_table(req, db);
+    req->genid = -1;
+    req->i = -2 - *slot; /* request index < 0: issued by the block processor */
+    p = (char *)(req + 1);
+    if (oldrec) {
+        req->oldrec = memcpy(p, oldrec, len);
+        p += len;
+    }
+    if (newrec)
+        req->newrec = memcpy(p, newrec, len);
+    /* the slot's transaction: its lookups count in bp_pending, in its
+       generation; bp_last holds the row's number and its lookups, 1 until
+       the worker queues its keys */
+    req->rqid = ATOMIC_LOAD64(s->rqid);
+    comdb2uuidcpy(req->uuid, s->uuid);
+    req->gen = ATOMIC_LOAD32(s->lookahead_gen);
+    req->bprow = (last >> 32) + 1;
+    XCHANGE64(s->bp_last, req->bprow << 32 | 1);
+    osqlpf_la_update(&s->bp_pending, req->gen, 1, LA_ADD);
+    if (osqlpf_enqueue(req) != 0) {
+        osqlpf_la_update(&s->bp_pending, req->gen, -1, LA_ADD);
+        XCHANGE64(s->bp_last, last);
+        free(req);
+        return;
+    }
+    ATOMIC_ADD64(pf_bpr_queued, 1);
 }
