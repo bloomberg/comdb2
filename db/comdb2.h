@@ -1674,8 +1674,8 @@ typedef struct {
     unsigned long long rqid;
     int applying; /* the block processor started: lookahead work is useless */
     uuid_t uuid;
-    uint64_t bp_pending;   /* generation << 32 | block processor key lookups queued or running */
-    int bp_last;           /* of which queued for the block processor's last row */
+    uint64_t bp_pending;        /* generation << 32 | block processor key lookups queued or running */
+    unsigned long long bp_last; /* the block processor's last row: its number << 32 | its lookups */
     unsigned lookahead_gen;   /* generation of the slot's transaction, set by the osql reader */
     unsigned lookahead_enq_seq; /* highest seq of a lookahead request counted, set by the osql reader */
     uint64_t lookahead;         /* generation << 32 | lookahead requests queued or running */

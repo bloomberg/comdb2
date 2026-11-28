@@ -373,6 +373,10 @@ enum osqlpfrq_type {
                                           */
 
     OSQLPFRQ_EXITTHD = 7,
+    /* given a table, the old and/or new record of the row the block processor
+       is about to change: form its keys, enque OSQLPFRQ_KEY for each but one,
+       and fault that one */
+    OSQLPFRQ_BPROW = 8,
     OSQLPFRQ_OSQLREQ = 99
 };
 
