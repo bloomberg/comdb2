@@ -1673,10 +1673,11 @@ typedef struct {
     unsigned long long rqid;
     int applying; /* the block processor started: lookahead work is useless */
     uuid_t uuid;
-    int bp_pending;        /* block processor key lookups queued or running */
+    uint64_t bp_pending;   /* generation << 32 | block processor key lookups queued or running */
     int bp_last;           /* of which queued for the block processor's last row */
-    int lookahead_pending; /* lookahead requests queued or running */
-    int lookahead_state;   /* LA_STARTED, LA_INCOMPLETE (osqlpfthdpool.c) */
+    unsigned lookahead_gen;   /* generation of the slot's transaction, set by the osql reader */
+    uint64_t lookahead;       /* generation << 32 | lookahead requests queued or running */
+    uint64_t lookahead_state; /* generation << 32 | LA_STARTED, LA_INCOMPLETE (osqlpfthdpool.c) */
 } osqlpf_step;
 
 /* global settings */
