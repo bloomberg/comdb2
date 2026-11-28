@@ -55,7 +55,7 @@ extern unsigned long long gbl_prefault_lock_giveups;
 /* Totals since start, printed by `stat prefault`, to tell whether osql
  * prefault does useful work or drops everything */
 static unsigned long long pf_slots, pf_noslot, pf_drop_txn, pf_drop_applied, pf_drop_sc, pf_lookups, pf_bpk_rows,
-    pf_bpk_busy, pf_bpk_lookahead, pf_bpk_pending;
+    pf_bpk_busy, pf_bpk_lookahead, pf_bpk_pending, pf_bpk_lookahead_seq;
 
 void osqlpf_stats(void)
 {
@@ -70,6 +70,8 @@ void osqlpf_stats(void)
            "lookahead done %llu\n",
            ATOMIC_LOAD64(pf_bpk_rows), ATOMIC_LOAD64(pf_bpk_pending), ATOMIC_LOAD64(pf_bpk_busy),
            ATOMIC_LOAD64(pf_bpk_lookahead));
+    logmsg(LOGMSG_USER, "osqlpf block processor rows skipped: lookahead done through their op %llu\n",
+           ATOMIC_LOAD64(pf_bpk_lookahead_seq));
 }
 
 static void osqlpf_set_table(osqlpf_rq_t *req, struct dbtable *db)
@@ -161,14 +163,21 @@ static void osqlpfault_do_work_pp(struct thdpool *pool, void *work,
                                   void *thddata, int op);
 
 /* Lookahead progress of a transaction, in its slot: lookahead counts its
- * requests queued or running; lookahead_state is LA_STARTED once one was
- * queued, plus LA_INCOMPLETE once one was dropped before doing its work.
- * Started, complete and nothing pending: the lookahead has read every key of
- * the transaction, so the block processor need not prefetch them again.
- * Both carry the slot's generation, and change only if it is the request's:
- * a request of a previous owner cannot change the next owner's (and nothing
- * waits for it). */
-enum { LA_STARTED = 1, LA_INCOMPLETE = 2 };
+ * requests queued or running; lookahead_drop is the lowest seq of a request
+ * dropped before doing its work (or not built, or of an op whose lookahead
+ * could not be queued). Some request counted, none pending and none dropped:
+ * the lookahead has read every key of the transaction, so the block processor
+ * need not prefetch them again.
+ * Per op: the osql reader counts the request of an op before the request of
+ * the next op (higher seq), and a request counts its key requests before it
+ * ends. So when the count drops to 0, every request of every op up to the
+ * highest seq counted (read before the decrement) has ended:
+ * lookahead_done. Below lookahead_drop, such an op is fully read.
+ * The words carry the slot's generation, which the osql reader bumps when it
+ * takes the slot, and change by compare-and-swap only while the generation is
+ * the request's: a request of a previous owner cannot change the next
+ * owner's, and nothing waits for it. */
+enum { LA_ADD, LA_MIN, LA_MAX };
 #define LA_GEN(w) ((unsigned)((w) >> 32))
 #define LA_VAL(w) ((unsigned)(w))
 #define LA_WORD(g, v) ((uint64_t)(g) << 32 | (unsigned)(v))
@@ -181,16 +190,20 @@ static int osqlpf_la_mine(osqlpf_rq_t *req)
            (req->rqid != OSQL_RQID_USE_UUID || !comdb2uuidcmp(req->uuid, s->uuid));
 }
 
-/* count + d, or bits | d, of generation g: the new value, or -1 if the slot
- * moved on */
-static long long osqlpf_la_update(uint64_t *p, unsigned g, int d, int bits)
+/* add v to, or lower (0 is none) or raise to v, the value of generation g:
+ * the new value, or -1 if the slot moved on */
+static long long osqlpf_la_update(uint64_t *p, unsigned g, unsigned v, int op)
 {
     uint64_t w, n;
     do {
+        unsigned o;
         w = ATOMIC_LOAD64(*p);
+        o = LA_VAL(w);
         if (LA_GEN(w) != g)
             return -1;
-        n = LA_WORD(g, bits ? LA_VAL(w) | d : LA_VAL(w) + d);
+        if ((op == LA_MIN && o && o <= v) || (op == LA_MAX && o >= v))
+            return o;
+        n = LA_WORD(g, op == LA_ADD ? o + v : v);
     } while (!CAS64(*p, w, n));
     return LA_VAL(n);
 }
@@ -198,26 +211,31 @@ static long long osqlpf_la_update(uint64_t *p, unsigned g, int d, int bits)
 static void osqlpf_la_begin(osqlpf_rq_t *req)
 {
     osqlpf_step *s = &gbl_osqlpf_step[req->i];
-    if (osqlpf_la_update(&s->lookahead, req->gen, 1, 0) >= 0)
-        osqlpf_la_update(&s->lookahead_state, req->gen, LA_STARTED, 1);
+    if (osqlpf_la_update(&s->lookahead, req->gen, 1, LA_ADD) >= 0 &&
+        req->type != OSQLPFRQ_KEY) /* an op's request, from the osql reader: after the count */
+        XCHANGE32(s->lookahead_enq_seq, (unsigned)req->seq);
 }
 
 static void osqlpf_la_end(osqlpf_rq_t *req, int dropped)
 {
     osqlpf_step *s;
+    unsigned enq;
     if (req->i < 0)
         return;
     s = &gbl_osqlpf_step[req->i];
     if (dropped) /* before the decrement: whoever sees the count drop sees this */
-        osqlpf_la_update(&s->lookahead_state, req->gen, LA_STARTED | LA_INCOMPLETE, 1);
-    osqlpf_la_update(&s->lookahead, req->gen, -1, 0);
+        osqlpf_la_update(&s->lookahead_drop, req->gen, (unsigned)req->seq, LA_MIN);
+    enq = ATOMIC_LOAD32(s->lookahead_enq_seq); /* before the decrement */
+    if (osqlpf_la_update(&s->lookahead, req->gen, -1, LA_ADD) == 0)
+        osqlpf_la_update(&s->lookahead_done, req->gen, enq, LA_MAX);
 }
 
-/* a request that could not be built: the lookahead is incomplete */
-static int osqlpf_la_drop(int i, unsigned gen)
+/* a request that could not be built, or an op whose lookahead cannot be
+   queued: the lookahead is incomplete from this op on */
+static int osqlpf_la_drop(int i, unsigned gen, unsigned long long seq)
 {
     if (i >= 0)
-        osqlpf_la_update(&gbl_osqlpf_step[i].lookahead_state, gen, LA_STARTED | LA_INCOMPLETE, 1);
+        osqlpf_la_update(&gbl_osqlpf_step[i].lookahead_drop, gen, (unsigned)seq, LA_MIN);
     return -1;
 }
 
@@ -238,15 +256,15 @@ static int osqlpf_submit(const osqlpf_rq_t *tmpl, const void *rec, int reclen)
 {
     osqlpf_rq_t *req;
     if (rec && reclen > 0xffff) /* longer than any record: req->len cannot hold it */
-        return osqlpf_la_drop(tmpl->i, tmpl->gen);
+        return osqlpf_la_drop(tmpl->i, tmpl->gen, tmpl->seq);
     if ((req = malloc(sizeof(osqlpf_rq_t))) == NULL)
-        return osqlpf_la_drop(tmpl->i, tmpl->gen);
+        return osqlpf_la_drop(tmpl->i, tmpl->gen, tmpl->seq);
     *req = *tmpl;
     req->record = NULL;
     if (rec) {
         if ((req->record = malloc(reclen)) == NULL) {
             free(req);
-            return osqlpf_la_drop(tmpl->i, tmpl->gen);
+            return osqlpf_la_drop(tmpl->i, tmpl->gen, tmpl->seq);
         }
         memcpy(req->record, rec, reclen);
         req->len = reclen;
@@ -262,11 +280,11 @@ static int osqlpf_submit(const osqlpf_rq_t *tmpl, const void *rec, int reclen)
  * word of k's generation) counts it until it is done. 1 if queued. */
 static int osqlpf_submit_key(const osqlpf_rq_t *k, uint64_t *pending)
 {
-    int counted = pending && osqlpf_la_update(pending, k->gen, 1, 0) >= 0;
+    int counted = pending && osqlpf_la_update(pending, k->gen, 1, LA_ADD) >= 0;
     if (osqlpf_submit(k, NULL, 0) == 0)
         return 1;
     if (counted)
-        osqlpf_la_update(pending, k->gen, -1, 0);
+        osqlpf_la_update(pending, k->gen, -1, LA_ADD);
     return 0;
 }
 
@@ -415,7 +433,7 @@ static void osqlpfault_do_work_pp(struct thdpool *pool, void *work,
         break;
     }
     if (req->i <= -2) /* a block processor request of slot -2 - i is done */
-        osqlpf_la_update(&gbl_osqlpf_step[-2 - req->i].bp_pending, req->gen, -1, 0);
+        osqlpf_la_update(&gbl_osqlpf_step[-2 - req->i].bp_pending, req->gen, -1, LA_ADD);
     free(req->record);
     free(req);
 }
@@ -435,7 +453,7 @@ int osql_page_prefault(char *rpl, int rplen, struct osqlpf_tbl *tbl, int **iq_st
        request: queue nothing, and the lookahead misses this op */
     if (!gbl_osqlpfault_threads || thdpool_get_status(gbl_osqlpfault_thdpool)) {
         if (*iq_step_ix)
-            osqlpf_la_drop(**iq_step_ix, ATOMIC_LOAD32(gbl_osqlpf_step[**iq_step_ix].lookahead_gen));
+            osqlpf_la_drop(**iq_step_ix, ATOMIC_LOAD32(gbl_osqlpf_step[**iq_step_ix].lookahead_gen), seq);
         return 0;
     }
 
@@ -452,9 +470,11 @@ int osql_page_prefault(char *rpl, int rplen, struct osqlpf_tbl *tbl, int **iq_st
         gbl_osqlpf_step[*ii].bp_last = 0;
         g = ATOMIC_LOAD32(gbl_osqlpf_step[*ii].lookahead_gen) + 1; /* only the slot's owner changes it */
         XCHANGE64(gbl_osqlpf_step[*ii].bp_pending, LA_WORD(g, 0));
+        XCHANGE32(gbl_osqlpf_step[*ii].lookahead_enq_seq, 0);
         XCHANGE64(gbl_osqlpf_step[*ii].lookahead, LA_WORD(g, 0));
+        XCHANGE64(gbl_osqlpf_step[*ii].lookahead_done, LA_WORD(g, 0));
         /* ops before this one (seq 1) were missed: no slot was free, or prefault was off */
-        XCHANGE64(gbl_osqlpf_step[*ii].lookahead_state, LA_WORD(g, seq > 1 ? LA_STARTED | LA_INCOMPLETE : 0));
+        XCHANGE64(gbl_osqlpf_step[*ii].lookahead_drop, LA_WORD(g, seq > 1 ? 1 : 0));
         XCHANGE32(gbl_osqlpf_step[*ii].lookahead_gen, g);
         comdb2uuidcpy(gbl_osqlpf_step[*ii].uuid, uuid);
         XCHANGE64(gbl_osqlpf_step[*ii].rqid, rqid); /* last: whoever sees this rqid sees this uuid */
@@ -483,8 +503,10 @@ int osql_page_prefault(char *rpl, int rplen, struct osqlpf_tbl *tbl, int **iq_st
         p_buf = p_dt;
         p_buf = (uint8_t *)osqlcomm_del_type_get(&dt, p_buf, p_buf_end,
                                                  rpl_op.type == OSQL_DELETE);
-        if (p_buf == NULL || tbl->name[0] == '\0')
+        if (p_buf == NULL || tbl->name[0] == '\0') {
+            osqlpf_la_drop(last_step_idex, ATOMIC_LOAD32(gbl_osqlpf_step[last_step_idex].lookahead_gen), seq);
             break;
+        }
         osqlpf_queue_op(OSQLPFRQ_OLDDATA_OLDKEYS, tbl, dt.genid, NULL, 0, last_step_idex, rqid, uuid, seq);
     } break;
     case OSQL_INSREC:
@@ -494,8 +516,10 @@ int osql_page_prefault(char *rpl, int rplen, struct osqlpf_tbl *tbl, int **iq_st
         uint8_t *p_buf = p_dt;
         pData = (uint8_t *)osqlcomm_ins_type_get(&dt, p_buf, p_buf_end,
                                                  rpl_op.type == OSQL_INSREC);
-        if (pData == NULL || tbl->name[0] == '\0' || dt.nData <= 0 || dt.nData > p_buf_end - pData)
+        if (pData == NULL || tbl->name[0] == '\0' || dt.nData <= 0 || dt.nData > p_buf_end - pData) {
+            osqlpf_la_drop(last_step_idex, ATOMIC_LOAD32(gbl_osqlpf_step[last_step_idex].lookahead_gen), seq);
             break;
+        }
         osqlpf_queue_op(OSQLPFRQ_NEWDATA_NEWKEYS, tbl, -1, pData, dt.nData, last_step_idex, rqid, uuid, seq);
     } break;
     case OSQL_UPDREC:
@@ -505,8 +529,10 @@ int osql_page_prefault(char *rpl, int rplen, struct osqlpf_tbl *tbl, int **iq_st
         unsigned char *pData;
         pData = (uint8_t *)osqlcomm_upd_type_get(&dt, p_buf, p_buf_end,
                                                  rpl_op.type == OSQL_UPDATE);
-        if (pData == NULL || tbl->name[0] == '\0' || dt.nData <= 0 || dt.nData > p_buf_end - pData)
+        if (pData == NULL || tbl->name[0] == '\0' || dt.nData <= 0 || dt.nData > p_buf_end - pData) {
+            osqlpf_la_drop(last_step_idex, ATOMIC_LOAD32(gbl_osqlpf_step[last_step_idex].lookahead_gen), seq);
             break;
+        }
         osqlpf_queue_op(OSQLPFRQ_OLDDATA_OLDKEYS_NEWKEYS, tbl, dt.genid, pData, dt.nData, last_step_idex, rqid, uuid,
                         seq);
     } break;
@@ -528,6 +554,9 @@ void osqlpf_bp_keys(struct ireq *iq, const void *oldrec, const void *newrec)
     struct dbtable *db = iq->usedb;
     int *slot = iq->osql_step_ix;
     int nq;
+    unsigned seq = iq->osqlpf_seq, drop;
+
+    iq->osqlpf_seq = 0; /* the lookahead covered the op's first row only (not an upsert's update) */
 
     if (!gbl_osqlpf_bp_keys || !gbl_osqlpfault_threads || !gbl_osqlpfault_thdpool || !db || !slot ||
         thdpool_get_status(gbl_osqlpfault_thdpool))
@@ -540,10 +569,19 @@ void osqlpf_bp_keys(struct ireq *iq, const void *oldrec, const void *newrec)
         ATOMIC_ADD64(pf_bpk_pending, 1);
         return;
     }
-    /* the transaction's lookahead already read these keys (count first: see osqlpf_la_end) */
-    if (LA_VAL(ATOMIC_LOAD64(gbl_osqlpf_step[*slot].lookahead)) == 0 &&
-        LA_VAL(ATOMIC_LOAD64(gbl_osqlpf_step[*slot].lookahead_state)) == LA_STARTED) {
+    /* the transaction's lookahead already read these keys (count first: see
+       osqlpf_la_end); only for an op's row: the lookahead never saw the
+       others (an upsert's update, a cascade) */
+    if (seq && LA_VAL(ATOMIC_LOAD64(gbl_osqlpf_step[*slot].lookahead)) == 0 &&
+        ATOMIC_LOAD32(gbl_osqlpf_step[*slot].lookahead_enq_seq) &&
+        LA_VAL(ATOMIC_LOAD64(gbl_osqlpf_step[*slot].lookahead_drop)) == 0) {
         ATOMIC_ADD64(pf_bpk_lookahead, 1);
+        return;
+    }
+    /* or every lookahead request of this row's op ended (done first: see osqlpf_la_end) */
+    if (seq && seq <= LA_VAL(ATOMIC_LOAD64(gbl_osqlpf_step[*slot].lookahead_done)) &&
+        ((drop = LA_VAL(ATOMIC_LOAD64(gbl_osqlpf_step[*slot].lookahead_drop))) == 0 || seq < drop)) {
+        ATOMIC_ADD64(pf_bpk_lookahead_seq, 1);
         return;
     }
     /* only with spare capacity: behind a backlog the lookups would come after the block processor's own reads */

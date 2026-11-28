@@ -1104,10 +1104,15 @@ static int process_this_session(
 
         lastrcv = receivedrows;
 
+        /* osql prefault: the lookahead queued this op with the seq after its own (osql_bplog_saveop) */
+        oplog_key_t *pfkey = drain_adds ? opkey_ins : opkey;
+        iq->osqlpf_seq = pfkey ? pfkey->seq + 1 : 0;
+
         /* This call locks pages:func is osql_process_packet */
         rc_out = func(iq, sess->uuid, iq_tran, &data, datalen,
                       &flags, &updCols, blobs, step, err, &receivedrows);
         free(data);
+        iq->osqlpf_seq = 0;
 
         EVENTLOG_DEBUG(
             if (rc_out != 0 && rc_out != OSQL_RC_DONE) {
