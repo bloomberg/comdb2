@@ -1042,6 +1042,21 @@ REGISTER_TUNABLE("osqlpf_bp_keys",
                  "With osqlprefaultthreads, the block processor looks up the old and new keys of each row it changes "
                  "in the prefault pool, so that their leaf pages are read in parallel. (Default: on)",
                  TUNABLE_BOOLEAN, &gbl_osqlpf_bp_keys, EXPERIMENTAL, NULL, NULL, NULL, NULL);
+REGISTER_TUNABLE("osqlpf_bp_keys_auto",
+                 "Turn osqlpf_bp_keys off while its key lookups find their pages in the cache, and back on when "
+                 "they read them from disk. Needs berkdb thread stats and a read alarm. (Default: on)",
+                 TUNABLE_BOOLEAN, &gbl_osqlpf_bp_keys_auto, EXPERIMENTAL, NULL, NULL, NULL, NULL);
+REGISTER_TUNABLE("osqlpf_bp_keys_auto_off_pct",
+                 "osqlpf_bp_keys_auto turns key prefetch off when fewer than this percentage of the key lookups of "
+                 "a window read a page from disk. (Default: 1)",
+                 TUNABLE_DOUBLE, &gbl_osqlpf_bp_keys_auto_off_pct, EXPERIMENTAL, NULL, NULL, NULL, NULL);
+REGISTER_TUNABLE("osqlpf_bp_keys_auto_on_pct",
+                 "osqlpf_bp_keys_auto turns key prefetch back on when more than this percentage of the key lookups "
+                 "of a window read a page from disk. (Default: 3)",
+                 TUNABLE_DOUBLE, &gbl_osqlpf_bp_keys_auto_on_pct, EXPERIMENTAL, NULL, NULL, NULL, NULL);
+REGISTER_TUNABLE("osqlpf_bp_keys_auto_window",
+                 "Number of key lookups osqlpf_bp_keys_auto counts before each decision. (Default: 1024)",
+                 TUNABLE_INTEGER, &gbl_osqlpf_bp_keys_auto_window, EXPERIMENTAL, NULL, NULL, NULL, NULL);
 REGISTER_TUNABLE("osql_verify_ext_chk",
                  "For block transaction mode only - after this many verify "
                  "errors, check if transaction is non-commitable (see default "
