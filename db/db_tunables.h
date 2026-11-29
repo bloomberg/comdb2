@@ -2085,10 +2085,10 @@ REGISTER_TUNABLE("reorder_idx_writes", "reorder_idx_writes",
                  NULL, NULL, NULL, NULL);
 
 REGISTER_TUNABLE("rep_write_hints",
-                 "When a write statement ends, a replica sends the master, in one lossy UDP packet through the UDP "
-                 "prefault sender thread, up to 32 pages to prefetch: the data pages, index leaf pages and blob leaf "
-                 "pages of the rows it updates or deletes. socksql (default) transactions only; needed on the master "
-                 "too. (Default: off)",
+                 "When a write statement ends, a replica sends the master and the other replicas, in one lossy UDP "
+                 "packet each through the UDP prefault sender thread, up to 32 pages to prefetch: the data pages, "
+                 "index leaf pages and blob leaf pages of the rows it updates or deletes. socksql (default) "
+                 "transactions only; needed on the master too. (Default: off)",
                  TUNABLE_BOOLEAN, &gbl_rep_write_hints, EXPERIMENTAL, NULL, NULL, NULL, NULL);
 
 REGISTER_TUNABLE("disable_tpsc_tblvers",
