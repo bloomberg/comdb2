@@ -258,6 +258,10 @@ int osql_page_prefault(char *rpl, int rplen, struct dbtable **last_db,
     uint8_t *p_buf_end = p_buf + rplen;
     osqlcomm_rpl_type_get(&rpl_op, p_buf, p_buf_end);
 
+    /* a stopped pool refuses (and logs) every request: do not queue any */
+    if (thdpool_get_status(gbl_osqlpfault_thdpool))
+        return 0;
+
     if (*iq_step_ix == NULL) {
         Pthread_mutex_lock(&osqlpf_mutex);
         ii = queue_next(gbl_osqlpf_stepq);
@@ -340,7 +344,8 @@ void osqlpf_bp_keys(struct dbtable *db, const void *oldrec, const void *newrec)
 {
     osqlpf_rq_t k = {0};
 
-    if (!gbl_osqlpf_bp_keys || !gbl_osqlpfault_threads || !gbl_osqlpfault_thdpool || !db)
+    if (!gbl_osqlpf_bp_keys || !gbl_osqlpfault_threads || !gbl_osqlpfault_thdpool || !db ||
+        thdpool_get_status(gbl_osqlpfault_thdpool))
         return;
     /* only with spare capacity: behind a backlog the lookups would come after the block processor's own reads */
     if (thdpool_get_queue_depth(gbl_osqlpfault_thdpool) > 0)
