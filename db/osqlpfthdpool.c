@@ -18,6 +18,8 @@
 #include "comdb2_atomic.h"
 #include "sc_util.h"
 
+extern const char *get_tablename_from_rpl(int is_uuid, const uint8_t *rpl, int rpllen, int *tableversion);
+
 struct thdpool *gbl_osqlpfault_thdpool = NULL;
 
 osqlpf_step *gbl_osqlpf_step = NULL;
@@ -52,6 +54,16 @@ static void osqlpf_set_table(osqlpf_rq_t *req, struct dbtable *db)
     strncpy0(req->tablename, db->tablename, sizeof(req->tablename));
     req->handle = db->handle;
     req->tableversion = db->tableversion;
+}
+
+/* From the osql reader thread, which holds no schema lock: only the name and
+ * version the replica sent; the worker looks the table up under the lock */
+static void osqlpf_set_table_name(osqlpf_rq_t *req, const struct osqlpf_tbl *tbl)
+{
+    req->db = NULL;
+    strncpy0(req->tablename, tbl->name, sizeof(req->tablename));
+    req->handle = NULL;
+    req->tableversion = tbl->version;
 }
 
 /* osql request io prefault, code stolen from prefault.c */
@@ -156,13 +168,13 @@ static void osqlpf_queue_keys(osqlpf_rq_t *k, int first_ix, const void *oldrec, 
 }
 
 /* The lookahead, from the osql reader thread: queue the work of one row op of
- * table db. genid != -1: read the old row, then look up its keys; rec: look
- * up the keys of the new row (unless equal to the old). */
-static void osqlpf_queue_op(int type, struct dbtable *db, unsigned long long genid, const void *rec, int reclen, int i,
-                            unsigned long long rqid, uuid_t uuid, unsigned long long seq)
+ * the table the replica named. genid != -1: read the old row, then look up
+ * its keys; rec: look up the keys of the new row (unless equal to the old). */
+static void osqlpf_queue_op(int type, const struct osqlpf_tbl *tbl, unsigned long long genid, const void *rec,
+                            int reclen, int i, unsigned long long rqid, uuid_t uuid, unsigned long long seq)
 {
     osqlpf_rq_t t = {.type = type, .genid = genid, .index = -1, .i = i, .rqid = rqid, .seq = seq};
-    osqlpf_set_table(&t, db);
+    osqlpf_set_table_name(&t, tbl);
     comdb2uuidcpy(t.uuid, uuid);
     osqlpf_submit(&t, rec, reclen);
 }
@@ -201,7 +213,8 @@ static void osqlpfault_do_work(struct thdpool *pool, void *work, void *thddata)
         goto done;
     schema_locked = 1;
     struct dbtable *db = get_dbtable_by_name(req->tablename);
-    if (db != req->db || db->handle != req->handle || db->tableversion != req->tableversion)
+    if (db == NULL || db->tableversion != req->tableversion ||
+        (req->db && (db != req->db || db->handle != req->handle)))
         goto done;
     iq.usedb = db;
 
@@ -227,6 +240,7 @@ static void osqlpfault_do_work(struct thdpool *pool, void *work, void *thddata)
     if (req->record && req->len < getdatsize(db))
         goto done;
     osqlpf_rq_t k = *req;
+    osqlpf_set_table(&k, db);
     osqlpf_queue_keys(&k, 0, oldrow, req->record);
 
 done:
@@ -250,9 +264,8 @@ static void osqlpfault_do_work_pp(struct thdpool *pool, void *work,
     free(req);
 }
 
-int osql_page_prefault(char *rpl, int rplen, struct dbtable **last_db,
-                       int **iq_step_ix, unsigned long long rqid, uuid_t uuid,
-                       unsigned long long seq)
+int osql_page_prefault(char *rpl, int rplen, struct osqlpf_tbl *tbl, int **iq_step_ix, unsigned long long rqid,
+                       uuid_t uuid, unsigned long long seq)
 {
     int last_step_idex;
     int *ii;
@@ -283,20 +296,14 @@ int osql_page_prefault(char *rpl, int rplen, struct dbtable **last_db,
 
     switch (rpl_op.type) {
     case OSQL_USEDB: {
-        osql_usedb_t dt = {0};
-        p_buf = p_dt;
-        const char *tablename;
-        struct dbtable *db;
+        int version = 0;
+        const char *tablename = get_tablename_from_rpl(rqid == OSQL_RQID_USE_UUID, (uint8_t *)rpl, rplen, &version);
 
-        tablename =
-            (const char *)osqlcomm_usedb_type_get(&dt, p_buf, p_buf_end);
-
-        db = get_dbtable_by_name(tablename);
-        if (db == NULL) {
-            logmsg(LOGMSG_ERROR, "%s: unable to get usedb for table %.*s\n",
-                   __func__, dt.tablenamelen, tablename);
-        } else {
-            *last_db = db;
+        /* the ops that follow are for this table; a queue or a bad name: none */
+        tbl->name[0] = '\0';
+        if (tablename && strlen(tablename) < sizeof(tbl->name) && !is_tablename_queue(tablename)) {
+            strcpy(tbl->name, tablename);
+            tbl->version = version;
         }
     } break;
     case OSQL_DELREC:
@@ -305,9 +312,9 @@ int osql_page_prefault(char *rpl, int rplen, struct dbtable **last_db,
         p_buf = p_dt;
         p_buf = (uint8_t *)osqlcomm_del_type_get(&dt, p_buf, p_buf_end,
                                                  rpl_op.type == OSQL_DELETE);
-        if (p_buf == NULL || *last_db == NULL)
+        if (p_buf == NULL || tbl->name[0] == '\0')
             break;
-        osqlpf_queue_op(OSQLPFRQ_OLDDATA_OLDKEYS, *last_db, dt.genid, NULL, 0, last_step_idex, rqid, uuid, seq);
+        osqlpf_queue_op(OSQLPFRQ_OLDDATA_OLDKEYS, tbl, dt.genid, NULL, 0, last_step_idex, rqid, uuid, seq);
     } break;
     case OSQL_INSREC:
     case OSQL_INSERT: {
@@ -316,9 +323,9 @@ int osql_page_prefault(char *rpl, int rplen, struct dbtable **last_db,
         uint8_t *p_buf = p_dt;
         pData = (uint8_t *)osqlcomm_ins_type_get(&dt, p_buf, p_buf_end,
                                                  rpl_op.type == OSQL_INSREC);
-        if (pData == NULL || *last_db == NULL || dt.nData <= 0 || dt.nData > p_buf_end - pData)
+        if (pData == NULL || tbl->name[0] == '\0' || dt.nData <= 0 || dt.nData > p_buf_end - pData)
             break;
-        osqlpf_queue_op(OSQLPFRQ_NEWDATA_NEWKEYS, *last_db, -1, pData, dt.nData, last_step_idex, rqid, uuid, seq);
+        osqlpf_queue_op(OSQLPFRQ_NEWDATA_NEWKEYS, tbl, -1, pData, dt.nData, last_step_idex, rqid, uuid, seq);
     } break;
     case OSQL_UPDREC:
     case OSQL_UPDATE: {
@@ -327,10 +334,10 @@ int osql_page_prefault(char *rpl, int rplen, struct dbtable **last_db,
         unsigned char *pData;
         pData = (uint8_t *)osqlcomm_upd_type_get(&dt, p_buf, p_buf_end,
                                                  rpl_op.type == OSQL_UPDATE);
-        if (pData == NULL || *last_db == NULL || dt.nData <= 0 || dt.nData > p_buf_end - pData)
+        if (pData == NULL || tbl->name[0] == '\0' || dt.nData <= 0 || dt.nData > p_buf_end - pData)
             break;
-        osqlpf_queue_op(OSQLPFRQ_OLDDATA_OLDKEYS_NEWKEYS, *last_db, dt.genid, pData, dt.nData, last_step_idex, rqid,
-                        uuid, seq);
+        osqlpf_queue_op(OSQLPFRQ_OLDDATA_OLDKEYS_NEWKEYS, tbl, dt.genid, pData, dt.nData, last_step_idex, rqid, uuid,
+                        seq);
     } break;
     default:
         return 0;
