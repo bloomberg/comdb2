@@ -60,6 +60,7 @@
 #include "memory_sync.h"
 
 extern int gbl_reorder_idx_writes;
+extern pthread_mutex_t osqlpf_mutex;
 extern uint32_t gbl_max_time_per_txn_ms;
 
 struct blocksql_tran {
@@ -88,6 +89,7 @@ struct blocksql_tran {
 
     /* prefetch */
     struct dbtable *last_db;
+    int *osql_step_ix; /* osql prefault step slot, returned in osql_bplog_close */
 };
 
 typedef struct oplog_key {
@@ -345,6 +347,8 @@ int osql_bplog_commit(struct ireq *iq, void *iq_trans, int *nops,
     ckgenid_state_t cgstate = {.iq = iq, .trans = iq_trans, .err = err};
     int rc;
 
+    iq->osql_step_ix = tran->osql_step_ix;
+
     /* Pre-process selectv's, getting a writelock on rows that are later updated
      */
     if ((rc = osql_process_selectv(tran, pselectv_callback, &cgstate)) != 0) {
@@ -411,6 +415,15 @@ void osql_bplog_close(blocksql_tran_t **ptran)
     }
 
     Pthread_mutex_destroy(&tran->store_mtx);
+
+    if (tran->osql_step_ix) {
+        gbl_osqlpf_step[*tran->osql_step_ix].rqid = 0;
+        gbl_osqlpf_step[*tran->osql_step_ix].applying = 0;
+        Pthread_mutex_lock(&osqlpf_mutex);
+        queue_add(gbl_osqlpf_stepq, tran->osql_step_ix);
+        Pthread_mutex_unlock(&osqlpf_mutex);
+        tran->osql_step_ix = NULL;
+    }
 
     rc = bdb_temp_table_close(thedb->bdb_env, tran->db, &bdberr);
     if (rc != 0) {
@@ -716,9 +729,7 @@ int osql_bplog_saveop(osql_sess_t *sess, blocksql_tran_t *tran, char *rpl,
     } else {
         tran->seq++;
         if (gbl_osqlpfault_threads) {
-            osql_page_prefault(rpl, rplen, &(tran->last_db),
-                               &sess->iq->osql_step_ix, sess->rqid, sess->uuid,
-                               tran->seq);
+            osql_page_prefault(rpl, rplen, &(tran->last_db), &tran->osql_step_ix, sess->rqid, sess->uuid, tran->seq);
         }
     }
 
@@ -1034,6 +1045,12 @@ static int process_this_session(
     }
 #endif
 
+    /* osql prefault work for this transaction is useless from now on: the
+       block processor reads the pages itself, and a prefault lookup would
+       wait for its page locks until the commit */
+    if (iq->osql_step_ix)
+        gbl_osqlpf_step[*(iq->osql_step_ix)].applying = 1;
+
     /* go through each record */
     rc = bdb_temp_table_first(thedb->bdb_env, dbc, bdberr);
     if (rc && rc != IX_EMPTY && rc != IX_NOTFND) {
@@ -1114,9 +1131,6 @@ static int process_this_session(
         rc = get_next_merge_tmps(dbc, dbc_ins, &opkey, &opkey_ins, &drain_adds,
                                  bdberr, add_stripe);
     }
-
-    if (iq->osql_step_ix)
-        gbl_osqlpf_step[*(iq->osql_step_ix)].step = opkey->seq << 7;
 
     /* if for some reason the session has not completed correctly,
        this will free the eventually allocated buffers */

@@ -1671,7 +1671,7 @@ enum convert_scan_mode {
 
 typedef struct {
     unsigned long long rqid;
-    unsigned step;
+    int applying; /* the block processor started: lookahead work is useless */
     uuid_t uuid;
 } osqlpf_step;
 
