@@ -40,6 +40,7 @@
 #include <uuid/uuid.h>
 
 #include "comdb2.h"
+#include "comdb2_atomic.h"
 #include "osqlblockproc.h"
 #include "block_internal.h"
 #include "osqlsession.h"
@@ -417,8 +418,8 @@ void osql_bplog_close(blocksql_tran_t **ptran)
     Pthread_mutex_destroy(&tran->store_mtx);
 
     if (tran->osql_step_ix) {
-        gbl_osqlpf_step[*tran->osql_step_ix].rqid = 0;
-        gbl_osqlpf_step[*tran->osql_step_ix].applying = 0;
+        XCHANGE64(gbl_osqlpf_step[*tran->osql_step_ix].rqid, 0);
+        XCHANGE32(gbl_osqlpf_step[*tran->osql_step_ix].applying, 0);
         Pthread_mutex_lock(&osqlpf_mutex);
         queue_add(gbl_osqlpf_stepq, tran->osql_step_ix);
         Pthread_mutex_unlock(&osqlpf_mutex);
@@ -1049,7 +1050,7 @@ static int process_this_session(
        block processor reads the pages itself, and a prefault lookup would
        wait for its page locks until the commit */
     if (iq->osql_step_ix)
-        gbl_osqlpf_step[*(iq->osql_step_ix)].applying = 1;
+        XCHANGE32(gbl_osqlpf_step[*(iq->osql_step_ix)].applying, 1);
 
     /* go through each record */
     rc = bdb_temp_table_first(thedb->bdb_env, dbc, bdberr);
