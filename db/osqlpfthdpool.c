@@ -48,6 +48,25 @@ typedef struct osqlpf_rq {
     unsigned long long tableversion;
 } osqlpf_rq_t;
 
+/* Totals since start, printed by `stat prefault`, to tell whether osql
+ * prefault does useful work or drops everything */
+static unsigned long long pf_slots, pf_noslot, pf_drop_txn, pf_drop_applied, pf_drop_sc, pf_lookups, pf_bpk_rows,
+    pf_bpk_busy, pf_bpk_lookahead, pf_bpk_pending;
+
+void osqlpf_stats(void)
+{
+    logmsg(LOGMSG_USER, "osqlpf transactions with a slot %llu, without (all slots in use) %llu\n",
+           ATOMIC_LOAD64(pf_slots), ATOMIC_LOAD64(pf_noslot));
+    logmsg(LOGMSG_USER, "osqlpf requests dropped: transaction gone %llu, already applied %llu, schema change %llu\n",
+           ATOMIC_LOAD64(pf_drop_txn), ATOMIC_LOAD64(pf_drop_applied), ATOMIC_LOAD64(pf_drop_sc));
+    logmsg(LOGMSG_USER, "osqlpf lookups done %llu\n", ATOMIC_LOAD64(pf_lookups));
+    logmsg(LOGMSG_USER,
+           "osqlpf block processor rows prefetched %llu, skipped: previous lookups running %llu, pool busy %llu, "
+           "lookahead done %llu\n",
+           ATOMIC_LOAD64(pf_bpk_rows), ATOMIC_LOAD64(pf_bpk_pending), ATOMIC_LOAD64(pf_bpk_busy),
+           ATOMIC_LOAD64(pf_bpk_lookahead));
+}
+
 static void osqlpf_set_table(osqlpf_rq_t *req, struct dbtable *db)
 {
     req->db = db;
@@ -288,28 +307,37 @@ static void osqlpfault_do_work(struct thdpool *pool, void *work, void *thddata)
     /* i < 0: issued by the block processor itself (osqlpf_bp_keys), no session checks */
     /* the slot fields are read without a lock while their owner writes them (atomics); a request
        that is stale by the time it runs only costs one lookup */
-    if (req->i >= 0 && !osqlpf_la_mine(req))
+    if (req->i >= 0 && !osqlpf_la_mine(req)) {
+        ATOMIC_ADD64(pf_drop_txn, 1);
         goto done;
+    }
     /* the block processor started applying the transaction: too late */
-    if (req->i >= 0 && ATOMIC_LOAD32(gbl_osqlpf_step[req->i].applying))
+    if (req->i >= 0 && ATOMIC_LOAD32(gbl_osqlpf_step[req->i].applying)) {
+        ATOMIC_ADD64(pf_drop_applied, 1);
         goto done;
+    }
 
     /* A schema change closes or replaces table handles under the schema
        write lock: skip the work while one runs, and use the table only if it
        is still the one the request was queued for */
-    if (get_schema_change_in_progress(__func__, __LINE__) || tryrdlock_schema_lk() != 0)
+    if (get_schema_change_in_progress(__func__, __LINE__) || tryrdlock_schema_lk() != 0) {
+        ATOMIC_ADD64(pf_drop_sc, 1);
         goto done;
+    }
     schema_locked = 1;
     struct dbtable *db = get_dbtable_by_name(req->tablename);
     if (db == NULL || db->tableversion != req->tableversion ||
-        (req->db && (db != req->db || db->handle != req->handle)))
+        (req->db && (db != req->db || db->handle != req->handle))) {
+        ATOMIC_ADD64(pf_drop_sc, 1);
         goto done;
+    }
     iq.usedb = db;
 
     if (req->type == OSQLPFRQ_KEY) {
         int fndrrn = 0;
         char fndkey[MAXKEYLEN + 1];
         unsigned long long genid = 0;
+        ATOMIC_ADD64(pf_lookups, 1);
         rc = ix_find_prefault(&iq, req->index, req->key, req->len, fndkey, &fndrrn, &genid, NULL, NULL, 0);
         done_ok = is_good_ix_find_rc(rc); /* a lookup that failed or gave up on a lock may have read nothing */
         goto done;
@@ -321,6 +349,7 @@ static void osqlpfault_do_work(struct thdpool *pool, void *work, void *thddata)
         int od_len = getdatsize(db);
         if (od_len <= 0 || (oldrow = malloc(od_len)) == NULL)
             goto done;
+        ATOMIC_ADD64(pf_lookups, 1);
         rc = ix_find_by_rrn_and_genid_prefault(&iq, 2, req->genid, oldrow, &fndlen, od_len);
         if (is_bad_rc(rc) || fndlen != od_len)
             goto done;
@@ -381,8 +410,11 @@ int osql_page_prefault(char *rpl, int rplen, struct osqlpf_tbl *tbl, int **iq_st
         Pthread_mutex_lock(&osqlpf_mutex);
         ii = queue_next(gbl_osqlpf_stepq);
         Pthread_mutex_unlock(&osqlpf_mutex);
-        if (ii == NULL) /* all slots in use: no prefault for this transaction */
+        if (ii == NULL) { /* all slots in use: no prefault for this transaction */
+            ATOMIC_ADD64(pf_noslot, 1);
             return 0;
+        }
+        ATOMIC_ADD64(pf_slots, 1);
         XCHANGE32(gbl_osqlpf_step[*ii].applying, 0);
         XCHANGE32(gbl_osqlpf_step[*ii].bp_pending, 0);
         gbl_osqlpf_step[*ii].bp_last = 0;
@@ -468,15 +500,22 @@ void osqlpf_bp_keys(struct ireq *iq, const void *oldrec, const void *newrec)
        commit. While lookups queued before the previous row still run, queue
        no more (in a large transaction they would hold every worker until the
        commit). */
-    if (ATOMIC_LOAD32(gbl_osqlpf_step[*slot].bp_pending) > gbl_osqlpf_step[*slot].bp_last)
+    if (ATOMIC_LOAD32(gbl_osqlpf_step[*slot].bp_pending) > gbl_osqlpf_step[*slot].bp_last) {
+        ATOMIC_ADD64(pf_bpk_pending, 1);
         return;
+    }
     /* the transaction's lookahead already read these keys (count first: see osqlpf_la_end) */
     if (ATOMIC_LOAD32(gbl_osqlpf_step[*slot].lookahead_pending) == 0 &&
-        ATOMIC_LOAD32(gbl_osqlpf_step[*slot].lookahead_state) == LA_STARTED)
+        ATOMIC_LOAD32(gbl_osqlpf_step[*slot].lookahead_state) == LA_STARTED) {
+        ATOMIC_ADD64(pf_bpk_lookahead, 1);
         return;
+    }
     /* only with spare capacity: behind a backlog the lookups would come after the block processor's own reads */
-    if (thdpool_get_queue_depth(gbl_osqlpfault_thdpool) > 0)
+    if (thdpool_get_queue_depth(gbl_osqlpfault_thdpool) > 0) {
+        ATOMIC_ADD64(pf_bpk_busy, 1);
         return;
+    }
+    ATOMIC_ADD64(pf_bpk_rows, 1);
     k.i = -2 - *slot; /* request index < 0: issued by the block processor */
     osqlpf_set_table(&k, db);
     nq = osqlpf_queue_keys(&k, 1, oldrec, newrec, &gbl_osqlpf_step[*slot].bp_pending);
