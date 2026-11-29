@@ -350,30 +350,27 @@ netinfo_type *osql_get_netinfo(void);
 int osql_comm_diffstat(struct reqlogger *statlogger, int *have_scon_header);
 
 enum osqlpfrq_type {
-    OSQLPFRQ_OLDDATA = 1, /* given a table, genid : fault the dta record */
-    OSQLPFRQ_OLDKEY = 5,  /* given a table, key   : fault the ix record  */
-    OSQLPFRQ_NEWKEY = 6,  /* given a table, key   : fault the ix record  */
+    OSQLPFRQ_KEY = 5, /* given a table, key   : fault the ix record  */
 
-    OSQLPFRQ_OLDDATA_OLDKEYS = 3, /* given a table, genid :
-                                         1) fault the dta record.
-                                         2) then form all keys, and
-                                            enque OSQLPRFQ_KEY for each
-                                  */
-    OSQLPFRQ_NEWDATA_NEWKEYS = 2, /* given a table, record:
-                                         1) fault the dta record.
-                                         2) then form all keys, and
-                                           enque OSQLPRFQ_KEY for each
-                                  */
-    OSQLPFRQ_OLDDATA_OLDKEYS_NEWKEYS =
-        4, /* given a table,genid :
-                  1) fault the dta record.
-                  2) then form all keys from found record
-                     and enque OSQLPRFQ_KEY for each
-                  3) form new record based on found
-                     record + input record and
-                  4) form all keys from new record and
-                     enque OSQLPRFQ_KEY for each
-           */
+    OSQLPFRQ_OLDDATA_OLDKEYS = 3,         /* given a table, genid :
+                                                 1) fault the dta record.
+                                                 2) then form all keys, and
+                                                    enque OSQLPRFQ_KEY for each
+                                          */
+    OSQLPFRQ_NEWDATA_NEWKEYS = 2,         /* given a table, record:
+                                                 1) fault the dta record.
+                                                 2) then form all keys, and
+                                                   enque OSQLPRFQ_KEY for each
+                                          */
+    OSQLPFRQ_OLDDATA_OLDKEYS_NEWKEYS = 4, /* given a table,genid :
+                                                 1) fault the dta record.
+                                                 2) then form all keys from found record
+                                                    and enque OSQLPRFQ_KEY for each
+                                                 3) form new record based on found
+                                                    record + input record and
+                                                 4) form all keys from new record and
+                                                    enque OSQLPRFQ_KEY for each
+                                          */
 
     OSQLPFRQ_EXITTHD = 7,
     OSQLPFRQ_OSQLREQ = 99

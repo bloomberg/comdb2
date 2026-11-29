@@ -84,193 +84,71 @@ static int is_bad_rc(int rc)
 static void osqlpfault_do_work_pp(struct thdpool *pool, void *work,
                                   void *thddata, int op);
 
-/* given a table, key   : enqueue a fault for the a single ix record */
-int enque_osqlpfault_oldkey(struct dbtable *db, void *key, int keylen,
-                            int ixnum, int i, unsigned long long rqid,
-                            unsigned long long seq)
+/* Queue a copy of *tmpl, with a copy of rec (reclen bytes) if not NULL.
+ * Advisory: a request that cannot be built or queued is dropped. */
+static int osqlpf_submit(const osqlpf_rq_t *tmpl, const void *rec, int reclen)
 {
-    osqlpf_rq_t *qdata = NULL;
-    int rc;
-
-    qdata = calloc(1, sizeof(osqlpf_rq_t));
-    if (qdata == NULL) {
-        logmsg(LOGMSG_FATAL, "failed to malloc osql prefault request\n");
-        exit(1);
+    osqlpf_rq_t *req;
+    if (rec && reclen > 0xffff) /* longer than any record: req->len cannot hold it */
+        return -1;
+    if ((req = malloc(sizeof(osqlpf_rq_t))) == NULL)
+        return -1;
+    *req = *tmpl;
+    req->record = NULL;
+    if (rec) {
+        if ((req->record = malloc(reclen)) == NULL) {
+            free(req);
+            return -1;
+        }
+        memcpy(req->record, rec, reclen);
+        req->len = reclen;
     }
-
-    qdata->type = OSQLPFRQ_OLDKEY;
-    qdata->len = keylen;
-    qdata->index = ixnum;
-    qdata->db = db;
-    qdata->genid = -1;
-    qdata->i = i;
-    qdata->seq = seq;
-    qdata->rqid = rqid;
-
-    if ((keylen > 0) && (keylen < MAXKEYLEN + 1))
-        memcpy(qdata->key, key, keylen);
-
-    rc = thdpool_enqueue(gbl_osqlpfault_thdpool, osqlpfault_do_work_pp, qdata,
-                         0, NULL, 0);
-
-    if (rc != 0) {
-        free(qdata);
-    }
-    return rc;
+    if (thdpool_enqueue(gbl_osqlpfault_thdpool, osqlpfault_do_work_pp, req, 0, NULL, 0) == 0)
+        return 0;
+    free(req->record);
+    free(req);
+    return -1;
 }
 
-/* given a table, key   : enqueue a fault for the a single ix record */
-int enque_osqlpfault_newkey(struct dbtable *db, void *key, int keylen,
-                            int ixnum, int i, unsigned long long rqid,
-                            unsigned long long seq)
+/* Queue a lookup of the old and the new key of each index, formed from the
+ * ondisk rows oldrec and newrec (either can be NULL); a new key equal to the
+ * old one is looked up once. *k gives the table, slot and session of the
+ * requests. */
+static void osqlpf_queue_keys(osqlpf_rq_t *k, const void *oldrec, const void *newrec)
 {
-    osqlpf_rq_t *qdata = NULL;
-    int rc;
+    char kn[MAXKEYLEN + 1];
+    struct dbtable *db = k->db;
+    int ix, ksz, o, n;
 
-    qdata = calloc(1, sizeof(osqlpf_rq_t));
-    if (qdata == NULL) {
-        logmsg(LOGMSG_FATAL, "failed to malloc osql prefault request\n");
-        exit(1);
+    k->type = OSQLPFRQ_KEY;
+    k->genid = -1;
+    k->record = NULL;
+    for (ix = 0; ix < db->nix; ix++) {
+        ksz = getkeysize(db, ix);
+        if (ksz <= 0 || ksz > MAXKEYLEN)
+            continue;
+        k->index = ix;
+        k->len = ksz;
+        o = oldrec && stag_ondisk_to_ix(db, ix, (char *)oldrec, (char *)k->key) != -1;
+        n = newrec && stag_ondisk_to_ix(db, ix, (char *)newrec, kn) != -1;
+        if (o)
+            osqlpf_submit(k, NULL, 0);
+        if (n && !(o && memcmp(k->key, kn, ksz) == 0)) {
+            memcpy(k->key, kn, ksz);
+            osqlpf_submit(k, NULL, 0);
+        }
     }
-
-    qdata->type = OSQLPFRQ_NEWKEY;
-    qdata->len = keylen;
-    qdata->index = ixnum;
-    qdata->db = db;
-    qdata->genid = -1;
-    qdata->i = i;
-    qdata->seq = seq;
-    qdata->rqid = rqid;
-
-    if ((keylen > 0) && (keylen < MAXKEYLEN + 1))
-        memcpy(qdata->key, key, keylen);
-
-    rc = thdpool_enqueue(gbl_osqlpfault_thdpool, osqlpfault_do_work_pp, qdata,
-                         0, NULL, 0);
-
-    if (rc != 0) {
-        free(qdata);
-    }
-    return rc;
 }
 
-/* given a table, genid   : enqueue an op that faults in the dta record by
-                            genid then forms all keys from that record and
-                            enqueues n ops to fault in each key.
-                            */
-int enque_osqlpfault_olddata_oldkeys(struct dbtable *db,
-                                     unsigned long long genid, int i,
-                                     unsigned long long rqid, uuid_t uuid,
-                                     unsigned long long seq)
+/* The lookahead, from the osql reader thread: queue the work of one row op of
+ * table db. genid != -1: read the old row, then look up its keys; rec: look
+ * up the keys of the new row (unless equal to the old). */
+static void osqlpf_queue_op(int type, struct dbtable *db, unsigned long long genid, const void *rec, int reclen, int i,
+                            unsigned long long rqid, uuid_t uuid, unsigned long long seq)
 {
-    osqlpf_rq_t *qdata = NULL;
-    int rc;
-
-    qdata = calloc(1, sizeof(osqlpf_rq_t));
-    if (qdata == NULL) {
-        logmsg(LOGMSG_FATAL, "failed to malloc osql prefault request\n");
-        exit(1);
-    }
-
-    qdata->type = OSQLPFRQ_OLDDATA_OLDKEYS;
-    qdata->index = -1;
-    qdata->db = db;
-    qdata->genid = genid;
-    qdata->i = i;
-    qdata->seq = seq;
-    qdata->rqid = rqid;
-    comdb2uuidcpy(qdata->uuid, uuid);
-
-    rc = thdpool_enqueue(gbl_osqlpfault_thdpool, osqlpfault_do_work_pp, qdata,
-                         0, NULL, 0);
-
-    if (rc != 0) {
-        free(qdata);
-    }
-    return rc;
-}
-
-/* given a table, record : enqueue an op that faults in the dta record by
-                            genid then forms all keys from that record and
-                            enqueues n ops to fault in each key.
-                            */
-int enque_osqlpfault_newdata_newkeys(struct dbtable *db, void *record,
-                                     int reclen, int i, unsigned long long rqid,
-                                     uuid_t uuid, unsigned long long seq)
-{
-    osqlpf_rq_t *qdata = NULL;
-    int rc;
-
-    qdata = calloc(1, sizeof(osqlpf_rq_t));
-    if (qdata == NULL) {
-        logmsg(LOGMSG_FATAL, "failed to malloc osql prefault request\n");
-        exit(1);
-    }
-
-    qdata->type = OSQLPFRQ_NEWDATA_NEWKEYS;
-    qdata->index = -1;
-    qdata->db = db;
-    qdata->genid = -1;
-    qdata->record = malloc(reclen);
-    memcpy(qdata->record, record, reclen);
-    qdata->len = reclen;
-    qdata->i = i;
-    qdata->seq = seq;
-    qdata->rqid = rqid;
-    comdb2uuidcpy(qdata->uuid, uuid);
-
-    rc = thdpool_enqueue(gbl_osqlpfault_thdpool, osqlpfault_do_work_pp, qdata,
-                         0, NULL, 0);
-
-    if (rc != 0) {
-        free(qdata->record);
-        free(qdata);
-    }
-    return rc;
-}
-
-/* given a                      : enqueue a an op that
-     table,genid,                 1) faults in dta by tbl/genid
-     tag,record,reclen            2) forms all keys
-                                  3) enqueues n ops to fault in each key
-                                  4) forms new record by taking found record +
-                                     tag/record/reclen
-                                  5) forms all keys from new record.
-                                  6) enqueues n ops to fault in each key.
-                                  */
-int enque_osqlpfault_olddata_oldkeys_newkeys(
-    struct dbtable *db, unsigned long long genid, void *record, int reclen,
-    int i, unsigned long long rqid, uuid_t uuid, unsigned long long seq)
-{
-    osqlpf_rq_t *qdata = NULL;
-    int rc;
-
-    qdata = calloc(1, sizeof(osqlpf_rq_t));
-    if (qdata == NULL) {
-        logmsg(LOGMSG_FATAL, "failed to malloc osql prefault request\n");
-        exit(1);
-    }
-
-    qdata->type = OSQLPFRQ_OLDDATA_OLDKEYS_NEWKEYS;
-    qdata->index = -1;
-    qdata->db = db;
-    qdata->genid = genid;
-    qdata->record = malloc(reclen);
-    memcpy(qdata->record, record, reclen);
-    qdata->len = reclen;
-    qdata->i = i;
-    qdata->seq = seq;
-    qdata->rqid = rqid;
-    comdb2uuidcpy(qdata->uuid, uuid);
-
-    rc = thdpool_enqueue(gbl_osqlpfault_thdpool, osqlpfault_do_work_pp, qdata,
-                         0, NULL, 0);
-
-    if (rc != 0) {
-        free(qdata->record);
-        free(qdata);
-    }
-    return rc;
+    osqlpf_rq_t t = {.type = type, .db = db, .genid = genid, .index = -1, .i = i, .rqid = rqid, .seq = seq};
+    comdb2uuidcpy(t.uuid, uuid);
+    osqlpf_submit(&t, rec, reclen);
 }
 
 static void osqlpfault_do_work(struct thdpool *pool, void *work, void *thddata)
@@ -278,6 +156,7 @@ static void osqlpfault_do_work(struct thdpool *pool, void *work, void *thddata)
     int rc = 0;
     struct ireq iq;
     osqlpf_rq_t *req = (osqlpf_rq_t *)work;
+    unsigned char *oldrow = NULL;
     init_fake_ireq(thedb, &iq);
     bdb_thread_event(thedb->bdb_env, BDBTHR_EVENT_START);
     if (gbl_prefault_udp)
@@ -295,226 +174,35 @@ static void osqlpfault_do_work(struct thdpool *pool, void *work, void *thddata)
     /* the block processor started applying the transaction: too late */
     if (gbl_osqlpf_step[req->i].applying)
         goto done;
+    struct dbtable *db = req->db;
+    iq.usedb = db;
 
-    switch (req->type) {
-    case OSQLPFRQ_OLDDATA: {
-        int fndlen;
-        int od_len;
-        unsigned char *fnddta = malloc(32768 * sizeof(unsigned char));
-        iq.usedb = req->db;
-
-        od_len = getdatsize(iq.usedb);
-        if (fnddta == NULL) {
-            logmsg(LOGMSG_FATAL, "osqlpfault_do_work: malloc %u failed\n",
-                   od_len);
-            exit(1);
-        }
-        rc = ix_find_by_rrn_and_genid_prefault(&iq, 2, req->genid, fnddta,
-                                               &fndlen, od_len);
-        if (fnddta)
-            free(fnddta);
-    } break;
-    case OSQLPFRQ_OLDKEY: {
+    if (req->type == OSQLPFRQ_KEY) {
         int fndrrn = 0;
         char fndkey[MAXKEYLEN + 1];
         unsigned long long genid = 0;
-        if ((req->index < 0) || (req->index > 49)) {
-            logmsg(LOGMSG_ERROR, "PFRQ_OLDKEY ix %d out of bounds\n",
-                   req->index);
-            break;
-        }
-
-        iq.usedb = req->db;
-        rc = ix_find_prefault(&iq, req->index, req->key, req->len, fndkey,
-                              &fndrrn, &genid, NULL, NULL, 0);
-    } break;
-    case OSQLPFRQ_NEWKEY: {
-        int fndrrn = 0;
-        char fndkey[MAXKEYLEN + 1];
-        unsigned long long genid = 0;
-
-        if ((req->index < 0) || (req->index > 49)) {
-            logmsg(LOGMSG_ERROR, "PFRQ_OLDKEY ix %d out of bounds\n",
-                   req->index);
-            break;
-        }
-
-        iq.usedb = req->db;
-        rc = ix_find_prefault(&iq, req->index, req->key, req->len, fndkey,
-                              &fndrrn, &genid, NULL, NULL, 0);
-    } break;
-    case OSQLPFRQ_OLDDATA_OLDKEYS: {
-        size_t od_len;
-        int od_len_int;
-        int fndlen = 0;
-        int ixnum = 0;
-        unsigned char *fnddta = malloc(32768 * sizeof(unsigned char));
-
-        iq.usedb = req->db;
-
-        od_len_int = getdatsize(iq.usedb);
-        if (od_len_int <= 0) {
-            if (fnddta)
-                free(fnddta);
-            break;
-        }
-        od_len = (size_t)od_len_int;
-
-        if (fnddta == NULL) {
-            logmsg(LOGMSG_FATAL, "osqlpfault_do_work: malloc %zu failed\n",
-                   od_len);
-            exit(1);
-        }
-
-        rc = ix_find_by_rrn_and_genid_prefault(&iq, 2, req->genid, fnddta,
-                                               &fndlen, od_len);
-
-        if ((is_bad_rc(rc)) || (od_len != fndlen)) {
-            if (fnddta)
-                free(fnddta);
-            break;
-        }
-
-        for (ixnum = 0; ixnum < iq.usedb->nix; ixnum++) {
-            char key[MAXKEYLEN + 1];
-            int keysz = 0;
-            keysz = getkeysize(iq.usedb, ixnum);
-            if (keysz < 0) {
-                logmsg(LOGMSG_ERROR,
-                       "osqlpfault_do_work:cannot get key size"
-                       " tbl %s. idx %d\n",
-                       iq.usedb->tablename, ixnum);
-                break;
-            }
-            rc = stag_ondisk_to_ix(iq.usedb, ixnum, (char *)fnddta, key);
-            if (rc == -1) {
-                logmsg(LOGMSG_ERROR,
-                       "osqlpfault_do_work:cannot convert .ONDISK to IDX"
-                       " %d of TBL %s\n",
-                       ixnum, iq.usedb->tablename);
-                break;
-            }
-
-            rc = enque_osqlpfault_oldkey(iq.usedb, key, keysz, ixnum, req->i,
-                                         req->rqid, req->seq);
-        }
-        if (fnddta)
-            free(fnddta);
-    } break;
-    case OSQLPFRQ_NEWDATA_NEWKEYS: {
-        int ixnum = 0;
-
-        iq.usedb = req->db;
-
-        /* enqueue faults for new keys */
-        for (ixnum = 0; ixnum < iq.usedb->nix; ixnum++) {
-            char key[MAXKEYLEN + 1];
-            int keysz = 0;
-            keysz = getkeysize(iq.usedb, ixnum);
-            if (keysz < 0) {
-                logmsg(LOGMSG_ERROR,
-                       "osqlpfault_do_work:cannot get key size"
-                       " tbl %s. idx %d\n",
-                       iq.usedb->tablename, ixnum);
-                continue;
-            }
-            rc = stag_ondisk_to_ix(iq.usedb, ixnum, (char *)req->record, key);
-            if (rc == -1) {
-                logmsg(LOGMSG_ERROR,
-                       "osqlpfault_do_work:cannot convert .ONDISK to IDX"
-                       " %d of TBL %s\n",
-                       ixnum, iq.usedb->tablename);
-                continue;
-            }
-
-            rc = enque_osqlpfault_newkey(iq.usedb, key, keysz, ixnum, req->i,
-                                         req->rqid, req->seq);
-        }
-    } break;
-    case OSQLPFRQ_OLDDATA_OLDKEYS_NEWKEYS: {
-        size_t od_len = 0;
-        int od_len_int;
-        int fndlen = 0;
-        int ixnum = 0;
-        unsigned char *fnddta = malloc(32768 * sizeof(unsigned char));
-
-        if (fnddta == NULL) {
-            logmsg(LOGMSG_FATAL, "osqlpfault_do_work: malloc %zu failed\n",
-                   od_len);
-            exit(1);
-        }
-        iq.usedb = req->db;
-
-        od_len_int = getdatsize(iq.usedb);
-        if (od_len_int <= 0) {
-            free(fnddta);
-            break;
-        }
-        od_len = (size_t)od_len_int;
-
-        rc = ix_find_by_rrn_and_genid_prefault(&iq, 2, req->genid, fnddta,
-                                               &fndlen, od_len);
-
-        if ((is_bad_rc(rc)) || (od_len != fndlen)) {
-            free(fnddta);
-            break;
-        }
-
-        /* enqueue faults for old keys */
-        for (ixnum = 0; ixnum < iq.usedb->nix; ixnum++) {
-            char key[MAXKEYLEN + 1];
-            int keysz = 0;
-            keysz = getkeysize(iq.usedb, ixnum);
-            if (keysz < 0) {
-                logmsg(LOGMSG_ERROR,
-                       "osqlpfault_do_work:cannot get key size"
-                       " tbl %s. idx %d\n",
-                       iq.usedb->tablename, ixnum);
-                continue;
-            }
-            rc = stag_ondisk_to_ix(iq.usedb, ixnum, (char *)fnddta, key);
-            if (rc == -1) {
-                logmsg(LOGMSG_ERROR,
-                       "osqlpfault_do_work:cannot convert .ONDISK to IDX"
-                       " %d of TBL %s\n",
-                       ixnum, iq.usedb->tablename);
-                continue;
-            }
-
-            rc = enque_osqlpfault_oldkey(iq.usedb, key, keysz, ixnum, req->i,
-                                         req->rqid, req->seq);
-        }
-
-        free(fnddta);
-
-        /* enqueue faults for new keys */
-        for (ixnum = 0; ixnum < iq.usedb->nix; ixnum++) {
-            char key[MAXKEYLEN + 1];
-            int keysz = 0;
-            keysz = getkeysize(iq.usedb, ixnum);
-            if (keysz < 0) {
-                logmsg(LOGMSG_ERROR,
-                       "osqlpfault_do_work:cannot get key size"
-                       " tbl %s. idx %d\n",
-                       iq.usedb->tablename, ixnum);
-                continue;
-            }
-            rc = stag_ondisk_to_ix(iq.usedb, ixnum, (char *)req->record, key);
-            if (rc == -1) {
-                logmsg(LOGMSG_ERROR,
-                       "osqlpfault_do_work:cannot convert .ONDISK to IDX"
-                       " %d of TBL %s\n",
-                       ixnum, iq.usedb->tablename);
-                continue;
-            }
-
-            rc = enque_osqlpfault_newkey(iq.usedb, key, keysz, ixnum, req->i,
-                                         req->rqid, req->seq);
-        }
-    } break;
+        rc = ix_find_prefault(&iq, req->index, req->key, req->len, fndkey, &fndrrn, &genid, NULL, NULL, 0);
+        goto done;
     }
 
+    /* a row op: read the old row (update, delete), then queue its keys */
+    if (req->genid != -1) {
+        int fndlen = 0;
+        int od_len = getdatsize(db);
+        if (od_len <= 0 || (oldrow = malloc(od_len)) == NULL)
+            goto done;
+        rc = ix_find_by_rrn_and_genid_prefault(&iq, 2, req->genid, oldrow, &fndlen, od_len);
+        if (is_bad_rc(rc) || fndlen != od_len)
+            goto done;
+    }
+    /* the new row is read with the table's layout: it must be that long */
+    if (req->record && req->len < getdatsize(db))
+        goto done;
+    osqlpf_rq_t k = *req;
+    osqlpf_queue_keys(&k, oldrow, req->record);
+
 done:
+    free(oldrow);
     bdb_thread_event(thedb->bdb_env, BDBTHR_EVENT_DONE);
     send_prefault_udp = 0;
 }
@@ -585,8 +273,7 @@ int osql_page_prefault(char *rpl, int rplen, struct dbtable **last_db,
                                                  rpl_op.type == OSQL_DELETE);
         if (p_buf == NULL || *last_db == NULL)
             break;
-        enque_osqlpfault_olddata_oldkeys(*last_db, dt.genid, last_step_idex,
-                                         rqid, uuid, seq);
+        osqlpf_queue_op(OSQLPFRQ_OLDDATA_OLDKEYS, *last_db, dt.genid, NULL, 0, last_step_idex, rqid, uuid, seq);
     } break;
     case OSQL_INSREC:
     case OSQL_INSERT: {
@@ -597,8 +284,7 @@ int osql_page_prefault(char *rpl, int rplen, struct dbtable **last_db,
                                                  rpl_op.type == OSQL_INSREC);
         if (pData == NULL || *last_db == NULL || dt.nData <= 0 || dt.nData > p_buf_end - pData)
             break;
-        enque_osqlpfault_newdata_newkeys(*last_db, pData, dt.nData,
-                                         last_step_idex, rqid, uuid, seq);
+        osqlpf_queue_op(OSQLPFRQ_NEWDATA_NEWKEYS, *last_db, -1, pData, dt.nData, last_step_idex, rqid, uuid, seq);
     } break;
     case OSQL_UPDREC:
     case OSQL_UPDATE: {
@@ -609,9 +295,8 @@ int osql_page_prefault(char *rpl, int rplen, struct dbtable **last_db,
                                                  rpl_op.type == OSQL_UPDATE);
         if (pData == NULL || *last_db == NULL || dt.nData <= 0 || dt.nData > p_buf_end - pData)
             break;
-        enque_osqlpfault_olddata_oldkeys_newkeys(*last_db, dt.genid, pData,
-                                                 dt.nData, last_step_idex, rqid,
-                                                 uuid, seq);
+        osqlpf_queue_op(OSQLPFRQ_OLDDATA_OLDKEYS_NEWKEYS, *last_db, dt.genid, pData, dt.nData, last_step_idex, rqid,
+                        uuid, seq);
     } break;
     default:
         return 0;
