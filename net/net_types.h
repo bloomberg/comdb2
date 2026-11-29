@@ -100,7 +100,7 @@ enum {
     USER_TYPE_REQ_START_LSN,
     USER_TYPE_TRUNCATE_LOG,
     USER_TYPE_COMMITDELAYTIMED = 43,
-    USER_TYPE_UDP_PREFAULT_UFID = 44, /* master to replicas: (UFID, pgno) pairs to prefault */
+    USER_TYPE_UDP_PREFAULT_UFID = 44, /* master or writing replica to replicas: (UFID, pgno) pairs to prefault */
     USER_TYPE_REP_WRITE_HINTS = 45,   /* replica to master: (UFID, pgno) pairs a write statement read */
 
     NET_QUIESCE_THREADS = 100,
