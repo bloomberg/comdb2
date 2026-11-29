@@ -110,11 +110,11 @@ static int osqlpf_submit(const osqlpf_rq_t *tmpl, const void *rec, int reclen)
     return -1;
 }
 
-/* Queue a lookup of the old and the new key of each index, formed from the
- * ondisk rows oldrec and newrec (either can be NULL); a new key equal to the
- * old one is looked up once. *k gives the table, slot and session of the
- * requests. */
-static void osqlpf_queue_keys(osqlpf_rq_t *k, const void *oldrec, const void *newrec)
+/* Queue a lookup of the old and the new key of each index from first_ix on,
+ * formed from the ondisk rows oldrec and newrec (either can be NULL); a new
+ * key equal to the old one is looked up once. *k gives the table, slot and
+ * session of the requests. */
+static void osqlpf_queue_keys(osqlpf_rq_t *k, int first_ix, const void *oldrec, const void *newrec)
 {
     char kn[MAXKEYLEN + 1];
     struct dbtable *db = k->db;
@@ -123,7 +123,7 @@ static void osqlpf_queue_keys(osqlpf_rq_t *k, const void *oldrec, const void *ne
     k->type = OSQLPFRQ_KEY;
     k->genid = -1;
     k->record = NULL;
-    for (ix = 0; ix < db->nix; ix++) {
+    for (ix = first_ix; ix < db->nix; ix++) {
         ksz = getkeysize(db, ix);
         if (ksz <= 0 || ksz > MAXKEYLEN)
             continue;
@@ -165,14 +165,14 @@ static void osqlpfault_do_work(struct thdpool *pool, void *work, void *thddata)
     if (!gbl_osqlpfault_threads)
         goto done;
 
-    if (req->rqid != gbl_osqlpf_step[req->i].rqid) {
+    /* i < 0: issued by the block processor itself (osqlpf_bp_keys), no session checks */
+    if (req->i >= 0 && req->rqid != gbl_osqlpf_step[req->i].rqid) {
         goto done;
     }
-    if (req->rqid == OSQL_RQID_USE_UUID &&
-        comdb2uuidcmp(req->uuid, gbl_osqlpf_step[req->i].uuid))
+    if (req->i >= 0 && req->rqid == OSQL_RQID_USE_UUID && comdb2uuidcmp(req->uuid, gbl_osqlpf_step[req->i].uuid))
         goto done;
     /* the block processor started applying the transaction: too late */
-    if (gbl_osqlpf_step[req->i].applying)
+    if (req->i >= 0 && gbl_osqlpf_step[req->i].applying)
         goto done;
     struct dbtable *db = req->db;
     iq.usedb = db;
@@ -199,7 +199,7 @@ static void osqlpfault_do_work(struct thdpool *pool, void *work, void *thddata)
     if (req->record && req->len < getdatsize(db))
         goto done;
     osqlpf_rq_t k = *req;
-    osqlpf_queue_keys(&k, oldrow, req->record);
+    osqlpf_queue_keys(&k, 0, oldrow, req->record);
 
 done:
     free(oldrow);
@@ -302,4 +302,23 @@ int osql_page_prefault(char *rpl, int rplen, struct dbtable **last_db,
         return 0;
     }
     return 0;
+}
+
+/* Block processor (tunable osqlpf_bp_keys): before it changes a row's index
+ * entries one after another, look up its old and new keys in the prefault pool
+ * so that their leaf pages are read in parallel.  Index 0 is left out: the
+ * block processor works on it first. */
+int gbl_osqlpf_bp_keys = 0;
+void osqlpf_bp_keys(struct dbtable *db, const void *oldrec, const void *newrec)
+{
+    osqlpf_rq_t k = {0};
+
+    if (!gbl_osqlpf_bp_keys || !gbl_osqlpfault_thdpool || !db)
+        return;
+    /* only with spare capacity: behind a backlog the lookups would come after the block processor's own reads */
+    if (thdpool_get_queue_depth(gbl_osqlpfault_thdpool) > 0)
+        return;
+    k.i = -1; /* request index < 0: issued by the block processor */
+    k.db = db;
+    osqlpf_queue_keys(&k, 1, oldrec, newrec);
 }
