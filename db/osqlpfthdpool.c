@@ -68,6 +68,21 @@ static void osqlpf_set_table_name(osqlpf_rq_t *req, const struct osqlpf_tbl *tbl
 
 /* osql request io prefault, code stolen from prefault.c */
 
+/* The key of an index on expressions is computed by an internal SQL query
+ * (indexes_expressions_data): far too costly for a prefetch, skip it */
+static int ix_has_expr(struct dbtable *db, int ix)
+{
+    struct schema *sc;
+    int i;
+
+    if (!db->ix_expr || !db->ixschema || !(sc = db->ixschema[ix]))
+        return 0;
+    for (i = 0; i < sc->nmembers; i++)
+        if (sc->member[i].isExpr)
+            return 1;
+    return 0;
+}
+
 int osqlpfthdpool_init(void)
 {
     int i = 0;
@@ -151,6 +166,8 @@ static void osqlpf_queue_keys(osqlpf_rq_t *k, int first_ix, const void *oldrec, 
     k->genid = -1;
     k->record = NULL;
     for (ix = first_ix; ix < db->nix; ix++) {
+        if (ix_has_expr(db, ix))
+            continue;
         ksz = getkeysize(db, ix);
         if (ksz <= 0 || ksz > MAXKEYLEN)
             continue;
