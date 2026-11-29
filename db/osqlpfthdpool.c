@@ -65,7 +65,7 @@ int osqlpfthdpool_init(void)
         int *ii = (int *)malloc(sizeof(int));
         *ii = i;
         gbl_osqlpf_step[i].rqid = 0;
-        gbl_osqlpf_step[i].step = 0;
+        gbl_osqlpf_step[i].applying = 0;
         queue_add(gbl_osqlpf_stepq, ii);
     }
     return 0;
@@ -277,7 +277,6 @@ static void osqlpfault_do_work(struct thdpool *pool, void *work, void *thddata)
 {
     int rc = 0;
     struct ireq iq;
-    unsigned long long step;
     osqlpf_rq_t *req = (osqlpf_rq_t *)work;
     init_fake_ireq(thedb, &iq);
     bdb_thread_event(thedb->bdb_env, BDBTHR_EVENT_START);
@@ -293,8 +292,9 @@ static void osqlpfault_do_work(struct thdpool *pool, void *work, void *thddata)
     if (req->rqid == OSQL_RQID_USE_UUID &&
         comdb2uuidcmp(req->uuid, gbl_osqlpf_step[req->i].uuid))
         goto done;
-
-    step = req->seq << 7;
+    /* the block processor started applying the transaction: too late */
+    if (gbl_osqlpf_step[req->i].applying)
+        goto done;
 
     switch (req->type) {
     case OSQLPFRQ_OLDDATA: {
@@ -302,13 +302,6 @@ static void osqlpfault_do_work(struct thdpool *pool, void *work, void *thddata)
         int od_len;
         unsigned char *fnddta = malloc(32768 * sizeof(unsigned char));
         iq.usedb = req->db;
-
-        step += 1;
-        if (step <= gbl_osqlpf_step[req->i].step) {
-            if (fnddta)
-                free(fnddta);
-            break;
-        }
 
         od_len = getdatsize(iq.usedb);
         if (fnddta == NULL) {
@@ -331,11 +324,6 @@ static void osqlpfault_do_work(struct thdpool *pool, void *work, void *thddata)
             break;
         }
 
-        step += ((1 + (unsigned long long)req->index) << 1);
-        if (step <= gbl_osqlpf_step[req->i].step) {
-            break;
-        }
-
         iq.usedb = req->db;
         rc = ix_find_prefault(&iq, req->index, req->key, req->len, fndkey,
                               &fndrrn, &genid, NULL, NULL, 0);
@@ -348,11 +336,6 @@ static void osqlpfault_do_work(struct thdpool *pool, void *work, void *thddata)
         if ((req->index < 0) || (req->index > 49)) {
             logmsg(LOGMSG_ERROR, "PFRQ_OLDKEY ix %d out of bounds\n",
                    req->index);
-            break;
-        }
-
-        step += 1 + ((1 + (unsigned long long)req->index) << 1);
-        if (step <= gbl_osqlpf_step[req->i].step) {
             break;
         }
 
@@ -376,13 +359,6 @@ static void osqlpfault_do_work(struct thdpool *pool, void *work, void *thddata)
             break;
         }
         od_len = (size_t)od_len_int;
-
-        step += 1;
-        if (step <= gbl_osqlpf_step[req->i].step) {
-            if (fnddta)
-                free(fnddta);
-            break;
-        }
 
         if (fnddta == NULL) {
             logmsg(LOGMSG_FATAL, "osqlpfault_do_work: malloc %zu failed\n",
@@ -476,12 +452,6 @@ static void osqlpfault_do_work(struct thdpool *pool, void *work, void *thddata)
         }
         od_len = (size_t)od_len_int;
 
-        step += 1;
-        if (step <= gbl_osqlpf_step[req->i].step) {
-            free(fnddta);
-            break;
-        }
-
         rc = ix_find_by_rrn_and_genid_prefault(&iq, 2, req->genid, fnddta,
                                                &fndlen, od_len);
 
@@ -566,26 +536,25 @@ int osql_page_prefault(char *rpl, int rplen, struct dbtable **last_db,
                        int **iq_step_ix, unsigned long long rqid, uuid_t uuid,
                        unsigned long long seq)
 {
-    static int last_step_idex = 0;
+    int last_step_idex;
     int *ii;
     osql_rpl_t rpl_op;
     uint8_t *p_buf = (uint8_t *)rpl;
     uint8_t *p_buf_end = p_buf + rplen;
     osqlcomm_rpl_type_get(&rpl_op, p_buf, p_buf_end);
 
-    if (seq == 0) {
+    if (*iq_step_ix == NULL) {
         Pthread_mutex_lock(&osqlpf_mutex);
         ii = queue_next(gbl_osqlpf_stepq);
         Pthread_mutex_unlock(&osqlpf_mutex);
-        if (ii == NULL) {
-            logmsg(LOGMSG_ERROR, "osql io prefault got a BUG!\n");
-            exit(1);
-        }
-        last_step_idex = *ii;
+        if (ii == NULL) /* all slots in use: no prefault for this transaction */
+            return 0;
+        gbl_osqlpf_step[*ii].applying = 0;
+        gbl_osqlpf_step[*ii].rqid = rqid;
+        comdb2uuidcpy(gbl_osqlpf_step[*ii].uuid, uuid);
         *iq_step_ix = ii;
-        gbl_osqlpf_step[last_step_idex].rqid = rqid;
-        comdb2uuidcpy(gbl_osqlpf_step[last_step_idex].uuid, uuid);
     }
+    last_step_idex = **iq_step_ix;
 
     /* payload follows the rqid or the (larger) uuid header, as in the block processor */
     uint8_t *p_dt = (uint8_t *)rpl + (rqid == OSQL_RQID_USE_UUID ? sizeof(osql_uuid_rpl_t) : sizeof(osql_rpl_t));
