@@ -126,26 +126,85 @@ static int is_bad_rc(int rc)
 static void osqlpfault_do_work_pp(struct thdpool *pool, void *work,
                                   void *thddata, int op);
 
+/* Lookahead progress of a transaction, in its slot: lookahead_pending counts
+ * its requests queued or running; lookahead_state is LA_STARTED once one was
+ * queued, plus LA_INCOMPLETE once one was dropped before doing its work.
+ * Started, complete and nothing pending: the lookahead has read every key of
+ * the transaction, so the block processor need not prefetch them again. */
+enum { LA_STARTED = 1, LA_INCOMPLETE = 2 };
+
+/* the request belongs to the slot's current transaction: a stale request must
+ * not touch the count of the slot's next owner */
+static int osqlpf_la_mine(osqlpf_rq_t *req)
+{
+    osqlpf_step *s = &gbl_osqlpf_step[req->i];
+    return req->rqid == ATOMIC_LOAD64(s->rqid) &&
+           (req->rqid != OSQL_RQID_USE_UUID || !comdb2uuidcmp(req->uuid, s->uuid));
+}
+
+static void osqlpf_la_begin(osqlpf_rq_t *req)
+{
+    int zero = 0;
+    osqlpf_step *s = &gbl_osqlpf_step[req->i];
+    ATOMIC_ADD32(s->lookahead_pending, 1);
+    if (!osqlpf_la_mine(req)) { /* the transaction is gone: undo */
+        ATOMIC_ADD32(s->lookahead_pending, -1);
+        return;
+    }
+    if (ATOMIC_LOAD32(s->lookahead_state) == 0)
+        CAS32(s->lookahead_state, zero, LA_STARTED);
+}
+
+static void osqlpf_la_end(osqlpf_rq_t *req, int dropped)
+{
+    osqlpf_step *s;
+    if (req->i < 0 || !osqlpf_la_mine(req))
+        return;
+    s = &gbl_osqlpf_step[req->i];
+    if (dropped) /* before the decrement: whoever sees the count drop sees this */
+        XCHANGE32(s->lookahead_state, LA_STARTED | LA_INCOMPLETE);
+    ATOMIC_ADD32(s->lookahead_pending, -1);
+}
+
+/* a request that could not be built: the lookahead is incomplete */
+static int osqlpf_la_drop(int i)
+{
+    if (i >= 0)
+        XCHANGE32(gbl_osqlpf_step[i].lookahead_state, LA_STARTED | LA_INCOMPLETE);
+    return -1;
+}
+
+static int osqlpf_enqueue(osqlpf_rq_t *req)
+{
+    int rc;
+    if (req->i >= 0)
+        osqlpf_la_begin(req);
+    rc = thdpool_enqueue(gbl_osqlpfault_thdpool, osqlpfault_do_work_pp, req, 0, NULL, 0);
+    if (rc != 0)
+        osqlpf_la_end(req, 1);
+    return rc;
+}
+
 /* Queue a copy of *tmpl, with a copy of rec (reclen bytes) if not NULL.
  * Advisory: a request that cannot be built or queued is dropped. */
 static int osqlpf_submit(const osqlpf_rq_t *tmpl, const void *rec, int reclen)
 {
     osqlpf_rq_t *req;
     if (rec && reclen > 0xffff) /* longer than any record: req->len cannot hold it */
-        return -1;
+        return osqlpf_la_drop(tmpl->i);
     if ((req = malloc(sizeof(osqlpf_rq_t))) == NULL)
-        return -1;
+        return osqlpf_la_drop(tmpl->i);
     *req = *tmpl;
     req->record = NULL;
     if (rec) {
         if ((req->record = malloc(reclen)) == NULL) {
             free(req);
-            return -1;
+            return osqlpf_la_drop(tmpl->i);
         }
         memcpy(req->record, rec, reclen);
         req->len = reclen;
     }
-    if (thdpool_enqueue(gbl_osqlpfault_thdpool, osqlpfault_do_work_pp, req, 0, NULL, 0) == 0)
+    if (osqlpf_enqueue(req) == 0)
         return 0;
     free(req->record);
     free(req);
@@ -217,6 +276,7 @@ static void osqlpfault_do_work(struct thdpool *pool, void *work, void *thddata)
     osqlpf_rq_t *req = (osqlpf_rq_t *)work;
     unsigned char *oldrow = NULL;
     int schema_locked = 0;
+    int done_ok = 0; /* the request did its lookup (and queued its key requests) */
     init_fake_ireq(thedb, &iq);
     bdb_thread_event(thedb->bdb_env, BDBTHR_EVENT_START);
     if (gbl_prefault_udp)
@@ -228,10 +288,7 @@ static void osqlpfault_do_work(struct thdpool *pool, void *work, void *thddata)
     /* i < 0: issued by the block processor itself (osqlpf_bp_keys), no session checks */
     /* the slot fields are read without a lock while their owner writes them (atomics); a request
        that is stale by the time it runs only costs one lookup */
-    if (req->i >= 0 && req->rqid != ATOMIC_LOAD64(gbl_osqlpf_step[req->i].rqid)) {
-        goto done;
-    }
-    if (req->i >= 0 && req->rqid == OSQL_RQID_USE_UUID && comdb2uuidcmp(req->uuid, gbl_osqlpf_step[req->i].uuid))
+    if (req->i >= 0 && !osqlpf_la_mine(req))
         goto done;
     /* the block processor started applying the transaction: too late */
     if (req->i >= 0 && ATOMIC_LOAD32(gbl_osqlpf_step[req->i].applying))
@@ -254,6 +311,7 @@ static void osqlpfault_do_work(struct thdpool *pool, void *work, void *thddata)
         char fndkey[MAXKEYLEN + 1];
         unsigned long long genid = 0;
         rc = ix_find_prefault(&iq, req->index, req->key, req->len, fndkey, &fndrrn, &genid, NULL, NULL, 0);
+        done_ok = is_good_ix_find_rc(rc); /* a lookup that failed or gave up on a lock may have read nothing */
         goto done;
     }
 
@@ -273,8 +331,13 @@ static void osqlpfault_do_work(struct thdpool *pool, void *work, void *thddata)
     osqlpf_rq_t k = *req;
     osqlpf_set_table(&k, db);
     osqlpf_queue_keys(&k, 0, oldrow, req->record, NULL);
+    /* the master fills sequence columns of a new row: its keys may differ */
+    struct schema *ondisk = get_schema(db, -1);
+    done_ok = !(req->record && ondisk && ondisk->has_nextseq);
 
 done:
+    /* after the key requests were queued (they hold the count up) */
+    osqlpf_la_end(req, !done_ok);
     if (schema_locked)
         unlock_schema_lk();
     free(oldrow);
@@ -289,6 +352,9 @@ static void osqlpfault_do_work_pp(struct thdpool *pool, void *work,
     switch (op) {
     case THD_RUN:
         osqlpfault_do_work(pool, work, thddata);
+        break;
+    default:
+        osqlpf_la_end(req, 1); /* never ran */
         break;
     }
     if (req->i <= -2) /* a block processor request of slot -2 - i is done */
@@ -320,6 +386,8 @@ int osql_page_prefault(char *rpl, int rplen, struct osqlpf_tbl *tbl, int **iq_st
         XCHANGE32(gbl_osqlpf_step[*ii].applying, 0);
         XCHANGE32(gbl_osqlpf_step[*ii].bp_pending, 0);
         gbl_osqlpf_step[*ii].bp_last = 0;
+        XCHANGE32(gbl_osqlpf_step[*ii].lookahead_pending, 0);
+        XCHANGE32(gbl_osqlpf_step[*ii].lookahead_state, 0);
         comdb2uuidcpy(gbl_osqlpf_step[*ii].uuid, uuid);
         XCHANGE64(gbl_osqlpf_step[*ii].rqid, rqid); /* last: whoever sees this rqid sees this uuid */
         *iq_step_ix = ii;
@@ -401,6 +469,10 @@ void osqlpf_bp_keys(struct ireq *iq, const void *oldrec, const void *newrec)
        no more (in a large transaction they would hold every worker until the
        commit). */
     if (ATOMIC_LOAD32(gbl_osqlpf_step[*slot].bp_pending) > gbl_osqlpf_step[*slot].bp_last)
+        return;
+    /* the transaction's lookahead already read these keys (count first: see osqlpf_la_end) */
+    if (ATOMIC_LOAD32(gbl_osqlpf_step[*slot].lookahead_pending) == 0 &&
+        ATOMIC_LOAD32(gbl_osqlpf_step[*slot].lookahead_state) == LA_STARTED)
         return;
     /* only with spare capacity: behind a backlog the lookups would come after the block processor's own reads */
     if (thdpool_get_queue_depth(gbl_osqlpfault_thdpool) > 0)
