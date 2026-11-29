@@ -15,6 +15,7 @@
  */
 
 #include "comdb2.h"
+#include "sc_util.h"
 
 struct thdpool *gbl_osqlpfault_thdpool = NULL;
 
@@ -37,7 +38,20 @@ typedef struct osqlpf_rq {
     unsigned long long rqid;
     unsigned long long seq;
     uuid_t uuid;
+    /* the table as it was when the request was queued: a schema change can
+       drop it or replace its handle before a worker runs the request */
+    char tablename[MAXTABLELEN];
+    void *handle;
+    unsigned long long tableversion;
 } osqlpf_rq_t;
+
+static void osqlpf_set_table(osqlpf_rq_t *req, struct dbtable *db)
+{
+    req->db = db;
+    strncpy0(req->tablename, db->tablename, sizeof(req->tablename));
+    req->handle = db->handle;
+    req->tableversion = db->tableversion;
+}
 
 /* osql request io prefault, code stolen from prefault.c */
 
@@ -146,7 +160,8 @@ static void osqlpf_queue_keys(osqlpf_rq_t *k, int first_ix, const void *oldrec, 
 static void osqlpf_queue_op(int type, struct dbtable *db, unsigned long long genid, const void *rec, int reclen, int i,
                             unsigned long long rqid, uuid_t uuid, unsigned long long seq)
 {
-    osqlpf_rq_t t = {.type = type, .db = db, .genid = genid, .index = -1, .i = i, .rqid = rqid, .seq = seq};
+    osqlpf_rq_t t = {.type = type, .genid = genid, .index = -1, .i = i, .rqid = rqid, .seq = seq};
+    osqlpf_set_table(&t, db);
     comdb2uuidcpy(t.uuid, uuid);
     osqlpf_submit(&t, rec, reclen);
 }
@@ -157,6 +172,7 @@ static void osqlpfault_do_work(struct thdpool *pool, void *work, void *thddata)
     struct ireq iq;
     osqlpf_rq_t *req = (osqlpf_rq_t *)work;
     unsigned char *oldrow = NULL;
+    int schema_locked = 0;
     init_fake_ireq(thedb, &iq);
     bdb_thread_event(thedb->bdb_env, BDBTHR_EVENT_START);
     if (gbl_prefault_udp)
@@ -174,7 +190,16 @@ static void osqlpfault_do_work(struct thdpool *pool, void *work, void *thddata)
     /* the block processor started applying the transaction: too late */
     if (req->i >= 0 && gbl_osqlpf_step[req->i].applying)
         goto done;
-    struct dbtable *db = req->db;
+
+    /* A schema change closes or replaces table handles under the schema
+       write lock: skip the work while one runs, and use the table only if it
+       is still the one the request was queued for */
+    if (get_schema_change_in_progress(__func__, __LINE__) || tryrdlock_schema_lk() != 0)
+        goto done;
+    schema_locked = 1;
+    struct dbtable *db = get_dbtable_by_name(req->tablename);
+    if (db != req->db || db->handle != req->handle || db->tableversion != req->tableversion)
+        goto done;
     iq.usedb = db;
 
     if (req->type == OSQLPFRQ_KEY) {
@@ -202,6 +227,8 @@ static void osqlpfault_do_work(struct thdpool *pool, void *work, void *thddata)
     osqlpf_queue_keys(&k, 0, oldrow, req->record);
 
 done:
+    if (schema_locked)
+        unlock_schema_lk();
     free(oldrow);
     bdb_thread_event(thedb->bdb_env, BDBTHR_EVENT_DONE);
     send_prefault_udp = 0;
@@ -308,17 +335,17 @@ int osql_page_prefault(char *rpl, int rplen, struct dbtable **last_db,
  * entries one after another, look up its old and new keys in the prefault pool
  * so that their leaf pages are read in parallel.  Index 0 is left out: the
  * block processor works on it first. */
-int gbl_osqlpf_bp_keys = 0;
+int gbl_osqlpf_bp_keys = 1;
 void osqlpf_bp_keys(struct dbtable *db, const void *oldrec, const void *newrec)
 {
     osqlpf_rq_t k = {0};
 
-    if (!gbl_osqlpf_bp_keys || !gbl_osqlpfault_thdpool || !db)
+    if (!gbl_osqlpf_bp_keys || !gbl_osqlpfault_threads || !gbl_osqlpfault_thdpool || !db)
         return;
     /* only with spare capacity: behind a backlog the lookups would come after the block processor's own reads */
     if (thdpool_get_queue_depth(gbl_osqlpfault_thdpool) > 0)
         return;
     k.i = -1; /* request index < 0: issued by the block processor */
-    k.db = db;
+    osqlpf_set_table(&k, db);
     osqlpf_queue_keys(&k, 1, oldrec, newrec);
 }
