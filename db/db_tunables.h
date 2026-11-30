@@ -1872,6 +1872,11 @@ REGISTER_TUNABLE("client_heartbeat_ms",
                  TUNABLE_INTEGER, &gbl_client_heartbeat_ms,
                  EXPERIMENTAL | INTERNAL, NULL, NULL, NULL, NULL);
 
+REGISTER_TUNABLE(
+    "debug_sleep_before_osql_ops_ms",
+    "Sleep N ms in a replicant commit after starting the osql session, before sending ops (testing only).  "
+    "(Default: 0)",
+    TUNABLE_INTEGER, &gbl_debug_sleep_before_osql_ops_ms, EXPERIMENTAL | INTERNAL, NULL, NULL, NULL, NULL);
 REGISTER_TUNABLE("debug_sleep_in_cursor_move", "Sleep N ms on each cursor move (testing only).  (Default: 0)",
                  TUNABLE_INTEGER, &gbl_debug_sleep_in_cursor_move, EXPERIMENTAL | INTERNAL, NULL, NULL, NULL, NULL);
 REGISTER_TUNABLE("debug_sleep_in_cursor_description",

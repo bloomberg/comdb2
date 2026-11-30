@@ -1625,7 +1625,7 @@ int osql_shadtbl_process(struct sqlclntstate *clnt, int *nops, int *bdberr,
         rc = process_local_shadtbl_usedb(clnt, tbl->tablename,
                                          tbl->tableversion);
         if (rc)
-            return -1;
+            return rc == OSQL_SEND_ERROR_WRONGMASTER ? rc : -1;
 
         rc = process_local_shadtbl_skp(clnt, tbl, bdberr, *nops);
         if (rc == SQLITE_TOOBIG) {
