@@ -70,6 +70,7 @@ int scdone_abort_cleanup(struct ireq *iq);
 
 int gbl_master_swing_osql_verbose = 1;
 int gbl_debug_skip_sc_list_delete_on_abort = 0;
+int gbl_debug_sleep_before_osql_ops_ms = 0;
 
 int g_osql_ready = 0;
 int tran2netreq(int dbtran)
@@ -299,6 +300,12 @@ static int rese_commit(struct sqlclntstate *clnt, struct sql_thread *thd,
         goto goback;
     }
 
+    /* Release the bdb lock while sleeping, else this node can't upgrade or downgrade */
+    for (int ms = 0; ms < gbl_debug_sleep_before_osql_ops_ms; ms += 100) {
+        poll(NULL, 0, 100);
+        clnt_check_bdb_lock_desired(clnt);
+    }
+
     int sent_readsets = 0;
     if (!clnt->osql.is_reorder_on) {
         if (clnt->arr) {
@@ -316,15 +323,28 @@ static int rese_commit(struct sqlclntstate *clnt, struct sql_thread *thd,
     rc = osql_shadtbl_process(clnt, &sentops, &bdberr, 0);
 
     /* Preserve the sentops optimization */
-    if (!sent_readsets && (force_master || sentops)) {
+    if ((rc == 0 || rc == -2) && !sent_readsets && (force_master || sentops)) {
         if (clnt->arr) {
             rc = osql_serial_send_readset(clnt, NET_OSQL_SERIAL_RPL);
             sql_debug_logf(clnt, __func__, __LINE__, "returning rc=%d\n", rc);
         }
 
-        if (clnt->selectv_arr) {
+        if ((rc == 0 || rc == -2) && clnt->selectv_arr) {
             rc = osql_serial_send_readset(clnt, NET_OSQL_SOCK_RPL);
             sql_debug_logf(clnt, __func__, __LINE__, "returning rc=%d\n", rc);
+        }
+    }
+
+    if (rc == OSQL_SEND_ERROR_WRONGMASTER && clnt->dbtran.mode == TRANLEVEL_RECOM && !is_distrib_tran &&
+        !clnt->dist_txnid && !clnt->dbtran.dtran && !clnt->is_coordinator && !clnt->osql.running_ddl) {
+        logmsg(LOGMSG_INFO, "%s: retrying read committed dispatch after master change\n", __func__);
+        rc = osql_sock_retry_dispatch(clnt);
+        if (rc) {
+            /* Keep the retry's error if the abort overwrites xerr */
+            errstat_t err = clnt->osql.xerr;
+            osql_sock_abort(clnt, osqlreq_type);
+            clnt->osql.xerr = err;
+            goto goback;
         }
     }
 

@@ -1037,6 +1037,56 @@ static inline int sock_restart_retryable_rcode(int restart_rc)
     }
 }
 
+int osql_sock_retry_dispatch(struct sqlclntstate *clnt)
+{
+    int rc = -1;
+
+    /* Nothing was committed yet, so resending under the same rqid is safe */
+    for (int retries = 0; retries < gbl_allow_bplog_restarts; ++retries) {
+        poll(NULL, 0, gbl_master_retry_poll_ms);
+        /* This node may be the one upgrading to master: don't hold the bdb lock while waiting */
+        if (clnt_check_bdb_lock_desired(clnt)) {
+            rc = ERR_RECOVER_DEADLOCK;
+            break;
+        }
+        if (thedb->master == NULL || thedb->master == db_eid_invalid)
+            continue;
+        /* A new gen master may have truncated what this trans read, and the
+         * master would fail the resend on OSQL_STARTGEN anyway;
+         * return a verify error so read committed replays it */
+        uint32_t gen = bdb_get_rep_gen(thedb->bdb_env);
+        if (clnt->start_gen && gen != clnt->start_gen) {
+            logmsg(LOGMSG_INFO, "%s: generation changed from %u to %u, returning verify error\n", __func__,
+                   clnt->start_gen, gen);
+            errstat_set_rcstrf(&clnt->osql.xerr, ERR_BLOCK_FAILED + ERR_VERIFY, "verify error on master swing");
+            return SQLITE_ABORT;
+        }
+        rc = osql_sock_restart(clnt, 1, 1, 0);
+        if (!rc && clnt->arr)
+            rc = osql_serial_send_readset(clnt, NET_OSQL_SERIAL_RPL);
+        if (!rc && clnt->selectv_arr)
+            rc = osql_serial_send_readset(clnt, NET_OSQL_SOCK_RPL);
+        if (!rc)
+            return 0;
+        /* osql_sock_start already waited noleader_retry_duration_ms; don't repeat it per swing */
+        if (clnt->osql.xerr.errval == ERR_NOMASTER || !sock_restart_retryable_rcode(rc))
+            break;
+    }
+
+    if (rc == SQLITE_TOOBIG || rc == SQLITE_COMDB2SCHEMA || rc == SQLITE_CLIENT_CHANGENODE)
+        return rc;
+    if (rc == ERR_SC) {
+        errstat_set_rc(&clnt->osql.xerr, ERR_SC);
+        return SQLITE_ABORT;
+    }
+    if (rc == ERR_RECOVER_DEADLOCK)
+        return SQLITE_BUSY;
+
+    /* Not ERR_NOT_DURABLE: the master never saw a commit */
+    errstat_set_rcstrf(&clnt->osql.xerr, ERR_NOMASTER, "Unable to dispatch transaction after master change");
+    return SQLITE_ABORT;
+}
+
 /**
  * Terminates a sosql session
  * Block processor is informed that all the rows are sent

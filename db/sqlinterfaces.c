@@ -2175,6 +2175,9 @@ static int do_commitrollback(struct sqlthdstate *thd, struct sqlclntstate *clnt,
                                irc, bdberr);
                     }
                     clnt->dbtran.shadow_tran = NULL;
+                } else if (rc == SQLITE_ABORT) {
+                    /* osql_sock_abort() already freed the shadow tran */
+                    rc = blockproc2sql_error(clnt->osql.xerr.errval, __func__, __LINE__);
                 }
             } else {
                 reset_query_effects(clnt, 1, 0);
