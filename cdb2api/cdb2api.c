@@ -4079,7 +4079,9 @@ static int cdb2_random_int()
         uint32_t tmp[2];
         tmp[0] = tv.tv_sec;
         tmp[1] = tv.tv_usec;
-        uint64_t hash = val_combine(*(uint64_t *)tmp, (uint64_t)pthread_self());
+        uint64_t seed;
+        memcpy(&seed, tmp, sizeof(seed));
+        uint64_t hash = val_combine(seed, (uint64_t)pthread_self());
         rand_state[0] = hash;
         rand_state[1] = hash >> 16;
         rand_state[2] = hash >> 32;
