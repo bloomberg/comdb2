@@ -730,7 +730,7 @@ int osql_bplog_saveop(osql_sess_t *sess, blocksql_tran_t *tran, char *rpl,
     } else {
         tran->seq++;
         /* also when prefault is off: the lookahead records the ops it misses */
-        osql_page_prefault(rpl, rplen, &tran->pf_tbl, &tran->osql_step_ix, sess->rqid, sess->uuid, tran->seq);
+        osql_page_prefault(rpl, rplen, &tran->pf_tbl, &tran->osql_step_ix, sess->rqid, tran->seq);
     }
 
     Pthread_mutex_unlock(&tran->store_mtx);
