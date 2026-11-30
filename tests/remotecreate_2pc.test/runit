@@ -383,14 +383,25 @@ function setup_testcase
 
     # A participant an earlier testcase left resuming keeps t reserved until
     # it learns its coordinator's decision (a retry may be up to tens of
-    # seconds away): retry the drop until then
-    local out start=$SECONDS
-    while ! out=$($P_SQL "DROP TABLE IF EXISTS t" 2>&1); do
+    # seconds away): retry the drop until then.  partitiondb runs it on one
+    # shard, a no-op there if that shard already dropped t: check every shard
+    local out start=$SECONDS left
+    while :; do
+        if out=$($P_SQL "DROP TABLE IF EXISTS t" 2>&1); then
+            left=""
+            for pair in "$DBNAME|$CDB2_OPTIONS" "$SECONDARY_DBNAME|$SECONDARY_CDB2_OPTIONS" \
+                        "$TERTIARY_DBNAME|$TERTIARY_CDB2_OPTIONS" "$QUATERNARY_DBNAME|$QUATERNARY_CDB2_OPTIONS"; do
+                IFS='|' read -r db opts <<< "$pair"
+                [[ $(has_table $db "$opts" t) == 1 ]] && left+=" $db"
+            done
+            [[ -z "$left" ]] && break
+            out="t still exists on$left"
+        fi
         if (( SECONDS - start >= 90 )); then
             fail_exit "setup_testcase: could not drop t: $out"
             return
         fi
-        echo "setup_testcase: drop of t failed, retrying: $out"
+        echo "setup_testcase: drop of t not done, retrying: $out"
         sleep 2
     done
     # Give a moment for drop to propagate
@@ -1801,9 +1812,9 @@ function test_prepared_participant_yields_mastership
         return
     fi
     # it voted yes before it yielded: its new master must take the
-    # coordinator's decision, not abort on its own, so the shards agree
-    if ! wait_shards_agree t 60; then
-        fail_exit "test_prepared_participant_yields_mastership: shards disagree on t after ${QUATERNARY_DBNAME} yielded mastership while prepared"
+    # coordinator's decision (commit, once it resumes), not abort on its own
+    if ! verify_table_gone t; then
+        fail_exit "test_prepared_participant_yields_mastership: drop of t not committed on every shard after ${QUATERNARY_DBNAME} yielded mastership while prepared"
         return
     fi
     echo "test_prepared_participant_yields_mastership PASSED"
