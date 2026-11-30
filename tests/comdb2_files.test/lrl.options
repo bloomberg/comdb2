@@ -1,1 +1,3 @@
 nowatch
+setattr logfilesize 1048576
+setattr logmemsize 262144

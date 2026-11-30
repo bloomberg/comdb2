@@ -176,6 +176,10 @@ function runtest {
 
 function main() {
 	local dbname=$1
+	# Keep the comdb2_files cursor open across real log rollovers. This is the
+	# same streaming path used by bulk import; comdb2_filenames never reads chunks.
+	cdb2sql ${CDB2_OPTIONS} -m -f log_rollover.req "$dbname" default || return 1
+
 	if [ -z "$CLUSTER" ];
 	then
 		runtest $dbname $DBDIR

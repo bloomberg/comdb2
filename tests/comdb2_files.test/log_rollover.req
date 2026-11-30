@@ -1,0 +1,77 @@
+create table rollover_data(payload blob)$$
+
+create procedure log_rollover version 'test' {
+local function write_logs()
+    local stmt = db:prepare("insert into rollover_data values(randomblob(16384))")
+    for i = 1, 256 do
+        if stmt:exec() ~= 0 then
+            return -1, "failed to write rollover data"
+        end
+    end
+    return 0
+end
+
+local function main(requested_chunk_size)
+    db:setmaxinstructions(1000000)
+    local names = db:exec("select filename as name from comdb2_filenames where filename like 'log.%' order by filename desc limit 1")
+    local last_log = tostring(names:fetch().name)
+    names:close()
+    local query = "select filename, dir, offset, size, length(content) as bytes, chunk_size from comdb2_files where filename like 'log.%'"
+    if requested_chunk_size > 0 then
+        query = query .. " and chunk_size = " .. requested_chunk_size
+    end
+    local logs = db:exec(query)
+    local row = logs:fetch()
+    if row == nil then
+        return -1, "no initial log chunk"
+    end
+    local dir = tostring(row.dir)
+    local chunk_size = tonumber(row.chunk_size)
+    if chunk_size <= 0 or (requested_chunk_size > 0 and chunk_size ~= requested_chunk_size) then
+        return -1, "incorrect initial chunk size"
+    end
+
+    -- The cursor's initial file list is now frozen. Wait for a separate writer
+    -- to create multiple new logs before allowing the scan to continue.
+    local writer = db:create_thread(write_logs)
+    local rc = writer:join()
+    if rc ~= 0 then
+        return -1, "log writer failed"
+    end
+
+    local appended = 0
+    local filename = ""
+    local offset = 0
+    while row do
+        if tostring(row.filename) ~= filename then
+            filename = tostring(row.filename)
+            offset = 0
+            if filename > last_log then
+                appended = appended + 1
+            end
+        end
+        if tostring(row.dir) ~= dir then
+            return -1, "appended log has incorrect relative directory"
+        end
+        if row.chunk_size ~= chunk_size or row.size <= 0 or row.size > chunk_size or row.bytes ~= row.size then
+            return -1, "invalid log chunk size or content"
+        end
+        if row.offset ~= offset then
+            return -1, "gap or overlap in log chunks"
+        end
+        offset = offset + row.size
+        row = logs:fetch()
+    end
+    if appended < 2 then
+        return -1, "scan read " .. appended .. " new logs after " .. tostring(last_log) .. "; last was " .. tostring(filename)
+    end
+    db:emit("log rollover passed")
+end
+}$$
+
+set logdelete off
+exec procedure log_rollover(0)
+exec procedure log_rollover(8192)
+set logdelete on
+drop procedure log_rollover 'test'
+drop table rollover_data

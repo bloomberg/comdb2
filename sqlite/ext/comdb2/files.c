@@ -112,7 +112,7 @@ static int check_and_append_new_log_files(systbl_files_cursor *pCur)
         db_file_t *newFile = &pCur->files[pCur->nfiles - 1];
 
         newFile->name = strdup(nextLogFile);
-        newFile->dir = strdup(path);
+        newFile->dir = strdup(pCur->files[pCur->rowid].dir);
         newFile->current_chunk.buffer = NULL;
         newFile->current_chunk.size = 0; // To be determined at read time
         newFile->current_chunk.offset = 0;
@@ -121,6 +121,7 @@ static int check_and_append_new_log_files(systbl_files_cursor *pCur)
 
         newFile->info = os_calloc(1, sizeof(dbfile_info));
         newFile->info->filename = os_strdup(path);
+        dbfile_set_chunk_size(newFile->info, pCur->files[pCur->rowid].info->chunk_size);
 
         // Continue to check if there are more newer log files.
         ++nextLogNumber;
