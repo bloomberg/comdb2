@@ -182,13 +182,53 @@ static int ix_has_expr(struct dbtable *db, int ix)
     return 0;
 }
 
+/* Process exit closes the environment while workers may still run: stopping
+ * the pool does not wait for them, and queued requests still run. A worker
+ * uses the environment (its lookups, and the free of its locker) only while
+ * it counts in env_users; osqlpfthdpool_env_closing refuses new users and
+ * waits for the counted ones before the environment is closed */
+static pthread_mutex_t env_lk = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t env_cd = PTHREAD_COND_INITIALIZER;
+static int env_users;
+static int env_closing;
+
+static int osqlpf_env_enter(void)
+{
+    int ok;
+    Pthread_mutex_lock(&env_lk);
+    ok = !env_closing;
+    if (ok)
+        env_users++;
+    Pthread_mutex_unlock(&env_lk);
+    return ok;
+}
+
+static void osqlpf_env_leave(void)
+{
+    Pthread_mutex_lock(&env_lk);
+    if (--env_users == 0 && env_closing)
+        Pthread_cond_signal(&env_cd);
+    Pthread_mutex_unlock(&env_lk);
+}
+
+/* before the environment is closed */
+void osqlpfthdpool_env_closing(void)
+{
+    Pthread_mutex_lock(&env_lk);
+    env_closing = 1;
+    while (env_users > 0)
+        Pthread_cond_wait(&env_cd, &env_lk);
+    Pthread_mutex_unlock(&env_lk);
+}
+
 /* A worker keeps a locker for its lookups (see bdb_fetch_prefault_int):
- * free it when the thread ends, unless the process is exiting (the lock
- * region may be gone) */
+ * free it when the thread ends, unless the environment is closing */
 static void osqlpfault_thd_end(struct thdpool *pool, void *thddata)
 {
-    if (!db_is_exiting())
+    if (osqlpf_env_enter()) {
         bdb_prefault_locker_free();
+        osqlpf_env_leave();
+    }
 }
 
 int osqlpfthdpool_init(void)
@@ -451,6 +491,11 @@ static void osqlpfault_do_work(struct thdpool *pool, void *work, void *thddata)
     int schema_locked = 0;
     int done_ok = 0; /* the request did its lookup (and queued its key requests) */
     int slot = req->i >= 0 ? req->i : -2 - req->i; /* i <= -2: block processor (osqlpf_bp_keys) */
+    /* the process is exiting: the environment may be closed */
+    if (!osqlpf_env_enter()) {
+        osqlpf_la_end(req, 1);
+        return;
+    }
     init_fake_ireq(thedb, &iq);
     bdb_thread_event(thedb->bdb_env, BDBTHR_EVENT_START);
     if (gbl_prefault_udp)
@@ -545,6 +590,7 @@ done:
     free(oldrow);
     bdb_thread_event(thedb->bdb_env, BDBTHR_EVENT_DONE);
     send_prefault_udp = 0;
+    osqlpf_env_leave();
 }
 
 static void osqlpfault_do_work_pp(struct thdpool *pool, void *work,
