@@ -1,0 +1,94 @@
+#!/usr/bin/env bash
+bash -n "$0" || exit 1
+
+set -x
+
+. ${TESTSROOTDIR}/tools/runit_common.sh
+. ${TESTSROOTDIR}/tools/cluster_utils.sh
+
+export stopfile=./stopfile.txt
+NDOWNGRADES=${NDOWNGRADES:-8}
+
+if [[ -z "$CLUSTER" ]]; then
+    echo "Test requires a cluster"
+    exit 0
+fi
+
+function findmaster
+{
+    $CDB2SQL_EXE --admin --tabs $CDB2_OPTIONS $DBNAME default 'select host from comdb2_cluster where is_master="Y"'
+}
+
+function insert_thd
+{
+    typeset tbl=$1
+    while [[ ! -f $stopfile ]]; do
+        $CDB2SQL_EXE $CDB2_OPTIONS $DBNAME default "insert into $tbl select * from generate_series(1, 1000)" >/dev/null 2>&1
+        $CDB2SQL_EXE $CDB2_OPTIONS $DBNAME default "delete from $tbl limit 500" >/dev/null 2>&1
+    done
+}
+
+function check_nodes_alive
+{
+    typeset node
+    for node in $CLUSTER; do
+        $CDB2SQL_EXE --admin $CDB2_OPTIONS --host $node $DBNAME "select 1" >/dev/null 2>&1 ||
+            failexit "node $node is down"
+    done
+}
+
+function run_test
+{
+    typeset i master
+
+    rm -f $stopfile
+    for i in 1 2 3 4; do
+        $CDB2SQL_EXE $CDB2_OPTIONS $DBNAME default "create table t$i (a int, b int, c cstring(64) default 'xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx')" ||
+            failexit "create t$i failed"
+        $CDB2SQL_EXE $CDB2_OPTIONS $DBNAME default "create index t${i}_a on t$i(a)" || failexit "index t$i failed"
+    done
+
+    typeset -a pids
+    for i in 1 2 3 4; do
+        insert_thd t$i &
+        pids+=($!)
+        insert_thd t$i &
+        pids+=($!)
+    done
+
+    for ((i = 0; i < NDOWNGRADES; i++)); do
+        sleep 5
+        master=$(findmaster)
+        [[ -z "$master" ]] && continue
+        echo "downgrade $i: master $master"
+        $CDB2SQL_EXE --admin $CDB2_OPTIONS --host $master $DBNAME "exec procedure sys.cmd.send('downgrade')"
+    done
+
+    # Restart replicants under the same master: its dbreg ids predate the replicant's truncate point
+    master=$(findmaster)
+    for node in $CLUSTER; do
+        [[ "$node" == "$master" ]] && continue
+        echo "restarting replicant $node (master $master)"
+        kill_restart_node $node 0 0
+        sleep 15
+    done
+
+    sleep 10
+    touch $stopfile
+    wait "${pids[@]}"
+
+    check_nodes_alive
+
+    if egrep "PANIC|Error processing txn|transaction failed at" ${TESTDIR}/logs/${DBNAME}*.db*; then
+        failexit "replicant panicked applying log records"
+    fi
+
+    # Replicants must have reached the skip-recovery decision and taken full recovery
+    egrep "skip-recovery cannot skip" ${TESTDIR}/logs/${DBNAME}*.db* || failexit "skip-recovery decision never reached"
+    if egrep "skip-recovery truncate" ${TESTDIR}/logs/${DBNAME}*.db*; then
+        failexit "skip-recovery truncate ran with ufid_log off"
+    fi
+}
+
+run_test
+echo "Success!"

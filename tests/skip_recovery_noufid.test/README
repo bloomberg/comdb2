@@ -1,0 +1,4 @@
+Repeated master downgrades under write load with rep_skip_recovery on and
+ufid_log off.  The skip-recovery truncate path closes all dbreg files, so a
+replicant applying dbreg-id (non-ufid) log records afterwards cannot resolve
+them and panics.  Replicants must fall back to full recovery instead.
