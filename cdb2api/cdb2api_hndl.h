@@ -155,6 +155,7 @@ struct cdb2_hndl {
     int clear_snap_line;
     int debug_trace;
     int max_retries;
+    int direct_connect_retries; /* -1: use CDB2_DIRECT_CONNECT_RETRIES */
 
     /* SSL variables */
 

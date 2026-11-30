@@ -139,6 +139,8 @@ int main(int argc, char *argv[])
     signal(SIGPIPE, SIG_IGN);
 
     cdb2_set_max_retries(100);
+    /* Connects can fail while the db is short of file descriptors */
+    cdb2_set_direct_connect_retries(100);
 
     char *conf = getenv("CDB2_CONFIG");
     if (conf) { cdb2_set_comdb2db_config(conf); }

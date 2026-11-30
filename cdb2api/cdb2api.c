@@ -115,6 +115,12 @@ static int MAX_RETRIES = 20; /* We are looping each node twice. */
 static int CDB2_CONNECT_TIMEOUT = 100;
 static int cdb2_connect_timeout_set_from_env = 0;
 
+/* Extra connect attempts for a CDB2_DIRECT_CPU handle to a single host. It has
+   nowhere else to go, so a momentary failure to reach it would otherwise fail
+   the statement. */
+static int CDB2_DIRECT_CONNECT_RETRIES = 3;
+static int cdb2_direct_connect_retries_set_from_env = 0;
+
 #ifdef CDB2API_SERVER
 static int CDB2_MAX_AUTO_CONSUME_ROWS = 10;
 #endif
@@ -1479,6 +1485,13 @@ void cdb2_set_max_retries(int max_retries)
         MAX_RETRIES = max_retries;
     }
 }
+
+void cdb2_set_direct_connect_retries(int retries)
+{
+    if (retries >= 0) {
+        CDB2_DIRECT_CONNECT_RETRIES = retries;
+    }
+}
 #endif
 
 #ifdef CDB2API_SERVER
@@ -1486,6 +1499,13 @@ void cdb2_hndl_set_max_retries(cdb2_hndl_tp *hndl, int max_retries)
 {
     if (max_retries > 0) {
         hndl->max_retries = max_retries;
+    }
+}
+
+void cdb2_hndl_set_direct_connect_retries(cdb2_hndl_tp *hndl, int retries)
+{
+    if (retries >= 0) {
+        hndl->direct_connect_retries = retries;
     }
 }
 #endif
@@ -1691,6 +1711,8 @@ static void read_comdb2db_environment_cfg(cdb2_hndl_tp *hndl, const char *comdb2
         process_env_var_str("COMDB2_CONFIG_DEFAULT_TYPE", (char *)&cdb2_default_cluster, sizeof(cdb2_default_cluster),
                             &cdb2_default_cluster_set_from_env);
         process_env_var_int("COMDB2_CONFIG_CONNECT_TIMEOUT", &CDB2_CONNECT_TIMEOUT, &cdb2_connect_timeout_set_from_env);
+        process_env_var_int("COMDB2_CONFIG_DIRECT_CONNECT_RETRIES", &CDB2_DIRECT_CONNECT_RETRIES,
+                            &cdb2_direct_connect_retries_set_from_env);
         process_env_var_int("COMDB2_CONFIG_SOCKPOOL_SEND_TIMEOUTMS", &CDB2_SOCKPOOL_SEND_TIMEOUTMS,
                             &cdb2_sockpool_send_timeoutms_set_from_env);
         process_env_var_int("COMDB2_CONFIG_SOCKPOOL_RECV_TIMEOUTMS", &CDB2_SOCKPOOL_RECV_TIMEOUTMS,
@@ -2009,6 +2031,10 @@ static void read_comdb2db_cfg(cdb2_hndl_tp *hndl, COMDB2BUF *s, const char *comd
                     hndl->connect_timeout = atoi(tok);
                 else if (tok)
                     CDB2_CONNECT_TIMEOUT = atoi(tok);
+            } else if (!cdb2_direct_connect_retries_set_from_env && strcasecmp("direct_connect_retries", tok) == 0) {
+                tok = strtok_r(NULL, " :,", &last);
+                if (tok)
+                    CDB2_DIRECT_CONNECT_RETRIES = atoi(tok);
             } else if (!cdb2_api_call_timeout_set_from_env && strcasecmp("api_call_timeout", tok) == 0) {
                 tok = strtok_r(NULL, " :,", &last);
                 if (hndl && tok)
@@ -6057,6 +6083,7 @@ static void attach_to_handle(cdb2_hndl_tp *child, cdb2_hndl_tp *parent)
     }
 
     child->max_retries = parent->max_retries;
+    child->direct_connect_retries = parent->direct_connect_retries;
 
     child->debug_trace = parent->debug_trace;
 
@@ -6228,6 +6255,9 @@ static int cdb2_run_statement_typed_int(cdb2_hndl_tp *hndl, const char *sql, int
     }
     hndl->retry_all = 1;
     int run_last = 1;
+    int direct_connect_failures = 0;
+    int direct_connect_retries =
+        hndl->direct_connect_retries >= 0 ? hndl->direct_connect_retries : CDB2_DIRECT_CONNECT_RETRIES;
 
     set_max_call_time(hndl);
 
@@ -6313,6 +6343,15 @@ after_delay:
 
     if (!hndl->sb) {
         cdb2_connect_sqlhost(hndl);
+        if (hndl->sb == NULL && (hndl->flags & CDB2_DIRECT_CPU) && hndl->num_hosts == 1 && !hndl->sslerr &&
+            direct_connect_failures < direct_connect_retries) {
+            /* There's no other node to try, so try the same one again after
+               the sleep above. A literal list of hosts is direct too, but it
+               has the others to go to. */
+            direct_connect_failures++;
+            debugprint("direct connect failed %d time(s), goto retry_queries\n", direct_connect_failures);
+            goto retry_queries;
+        }
         if (hndl->sb == NULL) {
             debugprint("returning cannot-connect, retries_done=%d, "
                        "num_hosts=%d\n",
@@ -6323,6 +6362,7 @@ after_delay:
                 cleanup_query_list(hndl, &commit_query_list, __LINE__);
             PRINT_AND_RETURN(CDB2ERR_CONNECT_ERROR);
         }
+        direct_connect_failures = 0;
         if (!is_begin) {
             hndl->retry_all = 1;
             rc = retry_queries(hndl, (retries_done - 1), run_last);
@@ -9144,6 +9184,7 @@ int cdb2_open(cdb2_hndl_tp **handle, const char *dbname, const char *type,
     hndl->s_sslmode = PEER_SSL_ALLOW;
 
     hndl->max_retries = MAX_RETRIES;
+    hndl->direct_connect_retries = -1;
 
     if (cdb2_use_env_vars) {
         hndl->db_default_type_override_env = 0;
