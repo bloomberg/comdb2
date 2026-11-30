@@ -3391,7 +3391,7 @@ static
             }
         } else if (sockpool_fd != -1) {
             if (log_calls) {
-                fprintf(stderr, "%s: typestr too long to donate to sockpool, length %ld max %ld\n", __func__,
+                fprintf(stderr, "%s: typestr too long to donate to sockpool, length %zu max %zu\n", __func__,
                         strlen(typestr), sizeof(msg.typestr) - 1);
             }
         }
@@ -6116,7 +6116,7 @@ static void pb_alloc_heuristic(cdb2_hndl_tp *hndl)
     while (nextpow2 < nrepeated)
         nextpow2 <<= 1;
     int newsize = 32 * nextpow2 * 2;
-    LOG_CALL("%s: ncolumns %ld, current alloc size %d, new est alloc size %d\n", __func__, hndl->firstresponse->n_value,
+    LOG_CALL("%s: ncolumns %zu, current alloc size %d, new est alloc size %d\n", __func__, hndl->firstresponse->n_value,
              hndl->protobuf_size, newsize);
     if (newsize > hndl->protobuf_size) {
         hndl->protobuf_data = realloc(hndl->protobuf_data, newsize);
