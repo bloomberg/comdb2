@@ -40,9 +40,7 @@ typedef struct osqlpf_rq {
     unsigned short len; /* if its a key, the len of the key.  if its a dta rec,
                            the len of the record */
     int i;
-    unsigned long long rqid;
     unsigned long long seq;
-    uuid_t uuid;
     /* the table as it was when the request was queued: a schema change can
        drop it or replace its handle before a worker runs the request */
     char tablename[MAXTABLELEN];
@@ -296,13 +294,13 @@ enum { LA_ADD, LA_MIN, LA_MAX };
 #define LA_VAL(w) ((unsigned)(w))
 #define LA_WORD(g, v) ((uint64_t)(g) << 32 | (unsigned)(v))
 
-/* the request belongs to the current transaction of the slot: a stale request
- * must not touch the counts of the slot's next owner */
+/* the request belongs to the current transaction of the slot. rqid is read
+ * first: it is 0 once the slot is returned, and the next owner sets the
+ * generation before its rqid */
 static int osqlpf_slot_mine(osqlpf_rq_t *req, int slot)
 {
     osqlpf_step *s = &gbl_osqlpf_step[slot];
-    return req->rqid == ATOMIC_LOAD64(s->rqid) &&
-           (req->rqid != OSQL_RQID_USE_UUID || !comdb2uuidcmp(req->uuid, s->uuid));
+    return ATOMIC_LOAD64(s->rqid) != 0 && ATOMIC_LOAD32(s->lookahead_gen) == req->gen;
 }
 
 /* add v to, or lower (0 is none) or raise to v, the value of generation g:
@@ -459,12 +457,11 @@ static int osqlpf_queue_keys(osqlpf_rq_t *k, int first_ix, const void *oldrec, c
  * the table the replica named. genid != -1: read the old row, then look up
  * its keys; rec: look up the keys of the new row (unless equal to the old). */
 static void osqlpf_queue_op(int type, const struct osqlpf_tbl *tbl, unsigned long long genid, const void *rec,
-                            int reclen, int i, unsigned long long rqid, uuid_t uuid, unsigned long long seq)
+                            int reclen, int i, unsigned long long seq)
 {
-    osqlpf_rq_t t = {.type = type, .genid = genid, .index = -1, .i = i, .rqid = rqid, .seq = seq};
+    osqlpf_rq_t t = {.type = type, .genid = genid, .index = -1, .i = i, .seq = seq};
     t.gen = ATOMIC_LOAD32(gbl_osqlpf_step[i].lookahead_gen); /* the osql reader owns slot i */
     osqlpf_set_table_name(&t, tbl);
-    comdb2uuidcpy(t.uuid, uuid);
     osqlpf_submit(&t, rec, reclen);
 }
 
@@ -614,7 +611,7 @@ static void osqlpfault_do_work_pp(struct thdpool *pool, void *work,
 }
 
 int osql_page_prefault(char *rpl, int rplen, struct osqlpf_tbl *tbl, int **iq_step_ix, unsigned long long rqid,
-                       uuid_t uuid, unsigned long long seq)
+                       unsigned long long seq)
 {
     int last_step_idex;
     int *ii;
@@ -653,8 +650,7 @@ int osql_page_prefault(char *rpl, int rplen, struct osqlpf_tbl *tbl, int **iq_st
         /* ops before this one (seq 1) were missed: no slot was free, or prefault was off */
         XCHANGE64(gbl_osqlpf_step[*ii].lookahead_drop, LA_WORD(g, seq > 1 ? 1 : 0));
         XCHANGE32(gbl_osqlpf_step[*ii].lookahead_gen, g);
-        comdb2uuidcpy(gbl_osqlpf_step[*ii].uuid, uuid);
-        XCHANGE64(gbl_osqlpf_step[*ii].rqid, rqid); /* last: whoever sees this rqid sees this uuid */
+        XCHANGE64(gbl_osqlpf_step[*ii].rqid, rqid); /* last: the slot is owned once its rqid is set */
         *iq_step_ix = ii;
     }
     last_step_idex = **iq_step_ix;
@@ -684,7 +680,7 @@ int osql_page_prefault(char *rpl, int rplen, struct osqlpf_tbl *tbl, int **iq_st
             osqlpf_la_drop(last_step_idex, ATOMIC_LOAD32(gbl_osqlpf_step[last_step_idex].lookahead_gen), seq);
             break;
         }
-        osqlpf_queue_op(OSQLPFRQ_OLDDATA_OLDKEYS, tbl, dt.genid, NULL, 0, last_step_idex, rqid, uuid, seq);
+        osqlpf_queue_op(OSQLPFRQ_OLDDATA_OLDKEYS, tbl, dt.genid, NULL, 0, last_step_idex, seq);
     } break;
     case OSQL_INSREC:
     case OSQL_INSERT: {
@@ -697,7 +693,7 @@ int osql_page_prefault(char *rpl, int rplen, struct osqlpf_tbl *tbl, int **iq_st
             osqlpf_la_drop(last_step_idex, ATOMIC_LOAD32(gbl_osqlpf_step[last_step_idex].lookahead_gen), seq);
             break;
         }
-        osqlpf_queue_op(OSQLPFRQ_NEWDATA_NEWKEYS, tbl, -1, pData, dt.nData, last_step_idex, rqid, uuid, seq);
+        osqlpf_queue_op(OSQLPFRQ_NEWDATA_NEWKEYS, tbl, -1, pData, dt.nData, last_step_idex, seq);
     } break;
     case OSQL_UPDREC:
     case OSQL_UPDATE: {
@@ -710,8 +706,7 @@ int osql_page_prefault(char *rpl, int rplen, struct osqlpf_tbl *tbl, int **iq_st
             osqlpf_la_drop(last_step_idex, ATOMIC_LOAD32(gbl_osqlpf_step[last_step_idex].lookahead_gen), seq);
             break;
         }
-        osqlpf_queue_op(OSQLPFRQ_OLDDATA_OLDKEYS_NEWKEYS, tbl, dt.genid, pData, dt.nData, last_step_idex, rqid, uuid,
-                        seq);
+        osqlpf_queue_op(OSQLPFRQ_OLDDATA_OLDKEYS_NEWKEYS, tbl, dt.genid, pData, dt.nData, last_step_idex, seq);
     } break;
     default:
         return 0;
@@ -807,8 +802,6 @@ void osqlpf_bp_keys(struct ireq *iq, const void *oldrec, const void *newrec)
     /* the slot's transaction: its lookups count in bp_pending, in its
        generation; bp_last holds the row's number and its lookups, 1 until
        the worker queues its keys */
-    req->rqid = ATOMIC_LOAD64(s->rqid);
-    comdb2uuidcpy(req->uuid, s->uuid);
     req->gen = ATOMIC_LOAD32(s->lookahead_gen);
     req->bprow = (last >> 32) + 1;
     XCHANGE64(s->bp_last, req->bprow << 32 | 1);

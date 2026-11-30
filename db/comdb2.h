@@ -1671,9 +1671,8 @@ enum convert_scan_mode {
 };
 
 typedef struct {
-    uint64_t rqid;
-    uint32_t applying; /* the block processor started: lookahead work is useless */
-    uuid_t uuid;
+    uint64_t rqid;              /* the owner's session, 0: the slot is free */
+    uint32_t applying;          /* the block processor started: lookahead work is useless */
     uint64_t bp_pending;        /* generation << 32 | block processor key lookups queued or running */
     uint64_t bp_last;           /* the block processor's last row: its number << 32 | its lookups */
     unsigned lookahead_gen;     /* generation of the slot's transaction, set by the osql reader */
