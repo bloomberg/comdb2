@@ -1,0 +1,20 @@
+#!/usr/bin/env bash
+bash -n "$0" || exit 1
+
+source ${TESTSROOTDIR}/tools/runit_common.sh
+
+cfg=${DBDIR}/direct_connect_retry.cfg
+
+# A "local" handle needs the database on the machine it runs on. The config
+# also has to list the cluster, which a single node config doesn't.
+if [[ -n "$CLUSTER" ]]; then
+    node=$(echo "$CLUSTER" | awk '{print $1}')
+    scp -o StrictHostKeyChecking=no ${CDB2_CONFIG} $node:$cfg || failexit "Couldn't copy config to $node"
+    ssh -o StrictHostKeyChecking=no $node "${TESTSBUILDDIR}/cdb2api_direct_connect_retry ${DBNAME} $cfg" ||
+        failexit "cdb2api_direct_connect_retry failed on $node"
+else
+    { echo "${DBNAME} 0 $(hostname)"; cat ${CDB2_CONFIG}; } > $cfg
+    ${TESTSBUILDDIR}/cdb2api_direct_connect_retry ${DBNAME} $cfg || failexit "cdb2api_direct_connect_retry failed"
+fi
+
+echo "Success!"

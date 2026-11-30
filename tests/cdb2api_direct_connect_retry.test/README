@@ -1,0 +1,4 @@
+Verify that a CDB2_DIRECT_CPU handle to a single host ("local", or opened by
+host name) retries a failed connect up to direct_connect_retries times before
+failing the statement, and that a handle with the whole cluster or a literal
+list of hosts doesn't.

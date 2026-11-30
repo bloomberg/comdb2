@@ -89,6 +89,7 @@ const char *get_default_cluster(void);
 const char *get_default_cluster_hndl(struct cdb2_hndl *);
 
 void cdb2_set_max_retries(int max_retries);
+void cdb2_set_direct_connect_retries(int retries);
 
 void cdb2_cluster_info(struct cdb2_hndl *hndl, char **cluster, int *ports, int max, int *count);
 const char *cdb2_cnonce(struct cdb2_hndl *hndl);

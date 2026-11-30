@@ -52,8 +52,9 @@ A `local` handle:
   * Uses `localhost` as its only host, so the database does not need to be listed in any configuration file.
     The port is looked up from `pmux` on the local machine (see [pmuxport](#pmuxport)).
   * Behaves as if opened with `CDB2_DIRECT_CPU`: it never fails over to other nodes in the cluster.  If the local
-    instance is down or unreachable, the call fails instead of trying another machine.  Cluster information sent
-    back by the database is ignored, so the handle stays on the local node.
+    instance is down or unreachable, the connect is retried (see [direct_connect_retries](#direct_connect_retries))
+    and then the call fails instead of trying another machine.  Cluster information sent back by the database is
+    ignored, so the handle stays on the local node.
   * Allows queries to run on the master, so it works whether the local node is the master or a replicant.
   * Pools its connection like any other handle: when it is closed cleanly, later `local` handles for the same
     database can reuse the connection.
@@ -129,6 +130,14 @@ port (e.g. `host:port` or `@host:port=port`), `cdb2_open` connects to that port 
 This sets the timeout for connecting to databases.  The argument should be a number, in milliseconds. The default is 100ms.
 When an attempt to connect to a node takes longer than this, the API will abort the attempt, and try another machine
 in the cluster.
+
+#### direct_connect_retries
+
+Expects an integer.  A handle that connects to a single host, opened with `CDB2_DIRECT_CPU`, `"local"`, or a list of
+machines with only one entry, has no other machine to try.  When connecting to it fails, the API retries the connect
+this many more times before the statement fails with `CDB2ERR_CONNECT_ERROR`.  Each statement gets its own retries.
+The default is 3, and 0 turns the retries off.  Handles with more than one host are not affected.  Can also be set
+with the `COMDB2_CONFIG_DIRECT_CONNECT_RETRIES` environment variable.
 
 #### comdb2db_timeout
 

@@ -93,6 +93,39 @@ void test_cdb2_hndl_set_max_retries()
     assert(hndl.max_retries == 1);
 }
 
+void test_cdb2_set_direct_connect_retries()
+{
+    cdb2_set_direct_connect_retries(20);
+    assert(CDB2_DIRECT_CONNECT_RETRIES == 20);
+
+    cdb2_set_direct_connect_retries(-30);
+    assert(CDB2_DIRECT_CONNECT_RETRIES == 20);
+
+    /* 0 turns the retries off */
+    cdb2_set_direct_connect_retries(0);
+    assert(CDB2_DIRECT_CONNECT_RETRIES == 0);
+
+    cdb2_set_direct_connect_retries(3);
+    assert(CDB2_DIRECT_CONNECT_RETRIES == 3);
+}
+
+void test_cdb2_hndl_set_direct_connect_retries()
+{
+    cdb2_hndl_tp hndl;
+    cdb2_hndl_set_direct_connect_retries(&hndl, 20);
+    assert(hndl.direct_connect_retries == 20);
+
+    cdb2_hndl_set_direct_connect_retries(&hndl, -30);
+    assert(hndl.direct_connect_retries == 20);
+
+    /* 0 turns the retries off */
+    cdb2_hndl_set_direct_connect_retries(&hndl, 0);
+    assert(hndl.direct_connect_retries == 0);
+
+    cdb2_hndl_set_direct_connect_retries(&hndl, 1);
+    assert(hndl.direct_connect_retries == 1);
+}
+
 
 void test_cdb2_set_comdb2db_config()
 {
@@ -148,6 +181,7 @@ void test_read_comdb2db_cfg()
   partition mydb:mydb1,mydb2,mydb3,mydb4    \n\
   comdb2_config:default_type:testsuite  \n\
   comdb2_config:portmuxport=12345   \n\
+  comdb2_config:direct_connect_retries=7   \n\
   comdb2_config:allow_pmux_route:true   \
 ";
 
@@ -176,6 +210,8 @@ void test_read_comdb2db_cfg()
 
     assert(dbnum == 0);
     assert(12345 == CDB2_PORTMUXPORT);
+    assert(7 == CDB2_DIRECT_CONNECT_RETRIES);
+    CDB2_DIRECT_CONNECT_RETRIES = 3;
 
     assert(num_shards == 4);
     assert(strcmp(shards[0], "mydb1") == 0);
@@ -654,6 +690,9 @@ int main(int argc, char *argv[])
     test_cdb2_set_max_retries();
 
     test_cdb2_hndl_set_max_retries();
+
+    test_cdb2_set_direct_connect_retries();
+    test_cdb2_hndl_set_direct_connect_retries();
 
     test_cdb2_set_comdb2db_config();
 
