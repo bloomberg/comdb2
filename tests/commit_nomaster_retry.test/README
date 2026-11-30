@@ -1,0 +1,10 @@
+Replicant loses the master between osql_sock_start and sending ops
+(debug_sleep_before_osql_ops_ms holds it there).
+
+downgrade: new master, new gen -> verify error -> read committed replay
+           selectv txn: not replayed -> rc 2, nothing written
+cut:       debug_net_drop_from <master> -> same master, same gen -> resend
+           selectv txn: commits
+both:      non-idempotent update applies once
+snapshot + hasql: client replay
+no_retry (survive_n_master_swings 0): CDB2ERR_NOMASTER, nothing written

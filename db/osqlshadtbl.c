@@ -1601,7 +1601,7 @@ int osql_shadtbl_process(struct sqlclntstate *clnt, int *nops, int *bdberr,
 
     rc = process_local_shadtbl_recgenids(clnt, bdberr);
     if (rc)
-        return -1;
+        return rc == OSQL_SEND_ERROR_WRONGMASTER ? rc : -1;
 
     rc = process_local_shadtbl_sc(clnt, bdberr);
     if (rc == ERR_SC)
@@ -1625,7 +1625,7 @@ int osql_shadtbl_process(struct sqlclntstate *clnt, int *nops, int *bdberr,
         rc = process_local_shadtbl_usedb(clnt, tbl->tablename,
                                          tbl->tableversion);
         if (rc)
-            return -1;
+            return rc == OSQL_SEND_ERROR_WRONGMASTER ? rc : -1;
 
         rc = process_local_shadtbl_skp(clnt, tbl, bdberr, *nops);
         if (rc == SQLITE_TOOBIG) {
@@ -3025,7 +3025,7 @@ static int process_local_shadtbl_recgenids(struct sqlclntstate *clnt,
                 logmsg(LOGMSG_ERROR, 
                         "%s:%d: error writting usedb to master in offload mode rc %d!\n",
                         __func__, __LINE__, rc);
-                return SQLITE_INTERNAL;
+                return rc == OSQL_SEND_ERROR_WRONGMASTER ? rc : SQLITE_INTERNAL;
             }
             strncpy0(old_tablename, key.tablename, MAXTABLELEN);
         }
@@ -3041,7 +3041,7 @@ static int process_local_shadtbl_recgenids(struct sqlclntstate *clnt,
             logmsg(LOGMSG_ERROR, 
                     "%s: error writting record genid to master in offload mode rc %d!\n",
                     __func__, rc);
-            return SQLITE_INTERNAL;
+            return rc == OSQL_SEND_ERROR_WRONGMASTER ? rc : SQLITE_INTERNAL;
         }
         osql->replicant_numops++;
         DEBUG_PRINT_NUMOPS();

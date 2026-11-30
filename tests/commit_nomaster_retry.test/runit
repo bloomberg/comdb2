@@ -1,0 +1,154 @@
+#!/usr/bin/env bash
+bash -n "$0" || exit 1
+
+source "${TESTSROOTDIR}/tools/runit_common.sh"
+
+dbnm=$1
+[[ -z $dbnm ]] && failexit "need a DB name"
+[[ -z "$CLUSTER" ]] && failexit "This test requires a cluster"
+
+export DBNAME=$dbnm
+CDB2SQL_EXE=${CDB2SQL_EXE:-cdb2sql}
+
+function sql
+{
+    "$CDB2SQL_EXE" ${CDB2_OPTIONS} "$dbnm" "$@"
+}
+
+retry_cap=$(sql --tabs default "select value from comdb2_tunables where name = 'survive_n_master_swings'") ||
+    failexit "read survive_n_master_swings"
+
+sql default "create table t1 (i int primary key)" >/dev/null || failexit "create t1"
+sql default "create table counter (n int)" >/dev/null || failexit "create counter"
+sql default "insert into counter values(0)" >/dev/null || failexit "initialize counter"
+
+# While a replicant sleeps/stalled between starting its osql session and sending ops,
+# either downgrade the master or cut the replicant off from it, then check the
+# server log took the expected path.
+#   downgrade: a real master swing
+#   cut: the master stays, but the replicant drops it, as when a stalled net
+#        timer thread stops heartbeats and the peers close its connections
+# Usage: master_lost_during_commit <downgrade|cut> <statement> <output file> <log marker> <setup lines...>
+function master_lost_during_commit
+{
+    typeset how=$1 statement=$2 out=$3 marker=$4
+    shift 4
+    typeset master replicant replog before hostdowns genchanges
+
+    master=$(getmaster)
+    [[ -z $master ]] && failexit "could not find master"
+    for replicant in $CLUSTER ; do
+        [[ $replicant != $master ]] && break
+    done
+    replog=${TESTDIR}/logs/${dbnm}.${replicant}.db
+    before=$(grep -c "$marker" "$replog")
+    hostdowns=$(grep -c "HOSTDOWN was the master" "$replog")
+    genchanges=$(grep -c "$genchange_marker" "$replog")
+
+    sql --host "$replicant" "put tunable 'debug_sleep_before_osql_ops_ms' 4000" >/dev/null || failexit "set sleep"
+    { printf '%s\n' "$@" "$statement" ; } | sql --host "$replicant" - > "$out" 2>&1 &
+    typeset pid=$!
+    sleep 1
+    if [[ $how == downgrade ]] ; then
+        sql --host "$master" "exec procedure sys.cmd.send('downgrade')" >/dev/null || failexit "downgrade failed"
+    else
+        # Outlast the sleep so the ops find no master, but end soon enough to reconnect before retries run out
+        sql --host "$replicant" "put tunable 'debug_net_drop_secs' 4" >/dev/null || failexit "set drop secs"
+        sql --host "$replicant" "put tunable 'debug_net_drop_from' '$master'" >/dev/null || failexit "cut master"
+    fi
+    wait "$pid"
+    sql --host "$replicant" "put tunable 'debug_sleep_before_osql_ops_ms' 0" >/dev/null || failexit "clear sleep"
+    cat "$out"
+
+    [[ $(grep -c "$marker" "$replog") -gt $before ]] || failexit "$how missed '$marker' on $replicant"
+    if [[ $how == cut ]] ; then
+        [[ $(grep -c "HOSTDOWN was the master" "$replog") -gt $hostdowns ]] ||
+            failexit "$replicant never dropped master $master"
+        [[ $(getmaster) == $master ]] || failexit "cut was not supposed to swing the master from $master"
+    fi
+    # A swing returns a verify error for read committed to replay; a cut resends
+    if [[ $marker == "$recom_marker" && $retry_cap != 0 ]] ; then
+        typeset now=$(grep -c "$genchange_marker" "$replog")
+        if [[ $how == downgrade ]] ; then
+            (( now > genchanges )) || failexit "downgrade: missing '$genchange_marker' on $replicant"
+        else
+            (( now == genchanges )) || failexit "cut: generation changed on $replicant, expected a resend"
+        fi
+    fi
+    sleep 5
+}
+
+function client_rc
+{
+    typeset rc
+    rc=$(sed -n 's/.*failed with rc \([-0-9][0-9]*\).*/\1/p' "$1" | head -1)
+    [[ -z $rc ]] && grep -Fqx "[$2] rc 0" "$1" && rc=0
+    echo "${rc:-unknown}"
+}
+
+recom_marker="retrying read committed dispatch after master change"
+genchange_marker="returning verify error"
+
+stmt="insert into t1 values(1)"
+master_lost_during_commit downgrade "$stmt" recom.out "$recom_marker" "set hasql off" "set transaction read committed"
+rc=$(client_rc recom.out "$stmt")
+rows=$(sql --tabs default "select count(*) from t1 where i = 1")
+if [[ $retry_cap == 0 ]] ; then
+    [[ $rc == -101 && $rows == 0 ]] || failexit "disabled retries: expected rc -101 and 0 rows, got $rc/$rows"
+    grep -q 'Unable to dispatch transaction after master change' recom.out || failexit "missing dispatch error text"
+else
+    [[ $rc == 0 && $rows == 1 ]] || failexit "read committed: expected rc 0 and 1 row, got $rc/$rows"
+fi
+
+# Snapshot + HASQL keeps using client replay
+stmt="insert into t1 values(2)"
+master_lost_during_commit downgrade "$stmt" snap.out "failed to abort sorese transaction" "set transaction snapshot" "set hasql on"
+rc=$(client_rc snap.out "$stmt")
+rows=$(sql --tabs default "select count(*) from t1 where i = 2")
+[[ $rc == 0 && $rows == 1 ]] || failexit "snapshot: expected rc 0 and 1 row, got $rc/$rows"
+
+# A replayed non-idempotent update must apply once
+stmt="update counter set n = n + 1"
+master_lost_during_commit downgrade "$stmt" update.out "$recom_marker" "set hasql off" "set transaction read committed"
+rc=$(client_rc update.out "$stmt")
+n=$(sql --tabs default "select n from counter")
+if [[ $retry_cap == 0 ]] ; then
+    [[ $rc == -101 && $n == 0 ]] || failexit "disabled retries: expected rc -101 and n=0, got $rc/$n"
+else
+    [[ $rc == 0 && $n == 1 ]] || failexit "update: expected rc 0 and n=1, got $rc/$n"
+fi
+
+# A transaction with selectv isn't replayed, so a swing fails it with the verify error
+master_lost_during_commit downgrade "commit" selectv.out "$recom_marker" "set hasql off" \
+    "set transaction read committed" "begin" "selectv n from counter" "update counter set n = n + 1"
+rc=$(client_rc selectv.out "commit")
+n=$(sql --tabs default "select n from counter")
+if [[ $retry_cap == 0 ]] ; then
+    [[ $rc == -101 && $n == 0 ]] || failexit "selectv, disabled retries: expected rc -101 and n=0, got $rc/$n"
+else
+    [[ $rc == 2 && $n == 1 ]] || failexit "selectv: expected verify error rc 2 and n=1, got $rc/$n"
+fi
+
+# The replicant loses the master without a swing: same master and generation
+stmt="insert into t1 values(3)"
+master_lost_during_commit cut "$stmt" cut.out "$recom_marker" "set hasql off" "set transaction read committed"
+rc=$(client_rc cut.out "$stmt")
+rows=$(sql --tabs default "select count(*) from t1 where i = 3")
+if [[ $retry_cap == 0 ]] ; then
+    [[ $rc == -101 && $rows == 0 ]] || failexit "cut, disabled retries: expected rc -101 and 0 rows, got $rc/$rows"
+else
+    [[ $rc == 0 && $rows == 1 ]] || failexit "cut: expected rc 0 and 1 row, got $rc/$rows"
+fi
+
+# Without a swing the resend keeps the selectv transaction, and applies it once
+master_lost_during_commit cut "commit" selectv_cut.out "$recom_marker" "set hasql off" \
+    "set transaction read committed" "begin" "selectv n from counter" "update counter set n = n + 1"
+rc=$(client_rc selectv_cut.out "commit")
+n=$(sql --tabs default "select n from counter")
+if [[ $retry_cap == 0 ]] ; then
+    [[ $rc == -101 && $n == 0 ]] || failexit "selectv cut, disabled retries: expected rc -101 and n=0, got $rc/$n"
+else
+    [[ $rc == 0 && $n == 2 ]] || failexit "selectv cut: expected rc 0 and n=2, got $rc/$n"
+fi
+
+echo "Success"
