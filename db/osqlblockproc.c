@@ -90,7 +90,7 @@ struct blocksql_tran {
 
     /* prefetch */
     struct osqlpf_tbl pf_tbl; /* osql prefault: table of the last USEDB */
-    int *osql_step_ix; /* osql prefault step slot, returned in osql_bplog_close */
+    int *osql_step_ix;        /* osql prefault step slot, returned in osql_bplog_close */
 };
 
 typedef struct oplog_key {

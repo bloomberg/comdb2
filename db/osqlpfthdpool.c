@@ -56,12 +56,12 @@ typedef struct osqlpf_rq {
     unsigned long long bprow;
 } osqlpf_rq_t;
 
-extern unsigned long long gbl_prefault_lock_giveups;
+extern uint64_t gbl_prefault_lock_giveups;
 
 /* Totals since start, printed by `stat prefault`, to tell whether osql
  * prefault does useful work or drops everything */
-static unsigned long long pf_slots, pf_noslot, pf_drop_txn, pf_drop_applied, pf_drop_sc, pf_lookups, pf_bpk_rows,
-    pf_bpk_busy, pf_bpk_lookahead, pf_bpk_pending, pf_bpk_lookahead_seq, pf_bpr_queued, pf_bpr_changed, pf_bpk_warm;
+static uint64_t pf_slots, pf_noslot, pf_drop_txn, pf_drop_applied, pf_drop_sc, pf_lookups, pf_bpk_rows, pf_bpk_busy,
+    pf_bpk_lookahead, pf_bpk_pending, pf_bpk_lookahead_seq, pf_bpr_queued, pf_bpr_changed, pf_bpk_warm;
 
 /* Key prefetch pays off only when its lookups read pages from disk. The
  * workers count their key lookups and those that read a page; every
@@ -79,10 +79,10 @@ double gbl_osqlpf_bp_keys_auto_on_pct = 3;
 extern int __berkdb_read_alarm_ms;
 #define OSQLPF_AUTO_BATCH 16 /* lookups a worker counts before it adds them to the window */
 #define OSQLPF_AUTO_PROBE 16
-static int auto_warm;                  /* 1: the cache is warm, key prefetch is off */
-static unsigned long long auto_window; /* lookups << 32 | of which read a page */
-static unsigned long long auto_flips;
-static int auto_last; /* the last window's share of lookups that read a page, in 1/100 % */
+static uint32_t auto_warm;   /* 1: the cache is warm, key prefetch is off */
+static uint64_t auto_window; /* lookups << 32 | of which read a page */
+static uint64_t auto_flips;
+static uint32_t auto_last; /* the last window's share of lookups that read a page, in 1/100 % */
 
 static int osqlpf_auto_armed(void)
 {
@@ -93,7 +93,7 @@ static int osqlpf_auto_armed(void)
 static void osqlpf_auto_count(int read)
 {
     static __thread unsigned n, r;
-    unsigned long long w, nw, win = gbl_osqlpf_bp_keys_auto_window > 0 ? gbl_osqlpf_bp_keys_auto_window : 1;
+    uint64_t w, nw, win = gbl_osqlpf_bp_keys_auto_window > 0 ? gbl_osqlpf_bp_keys_auto_window : 1;
     double pct;
     int warm;
 
@@ -101,7 +101,7 @@ static void osqlpf_auto_count(int read)
     r += read;
     if (n < OSQLPF_AUTO_BATCH)
         return;
-    w = ATOMIC_ADD64(auto_window, (unsigned long long)n << 32 | r);
+    w = ATOMIC_ADD64(auto_window, (uint64_t)n << 32 | r);
     n = r = 0;
     if ((w >> 32) < win)
         return;
@@ -113,38 +113,39 @@ static void osqlpf_auto_count(int read)
         return;
     }
     pct = 100.0 * (w & 0xffffffff) / nw;
-    XCHANGE32(auto_last, (int)(pct * 100));
+    XCHANGE32(auto_last, (uint32_t)(pct * 100));
     warm = ATOMIC_LOAD32(auto_warm);
     if (warm ? pct > gbl_osqlpf_bp_keys_auto_on_pct : pct < gbl_osqlpf_bp_keys_auto_off_pct) {
         XCHANGE32(auto_warm, !warm);
         ATOMIC_ADD64(auto_flips, 1);
         logmsg(LOGMSG_USER, "osqlpf key prefetch %s: %.2f%% of the last %llu key lookups read a page\n",
-               warm ? "on" : "off", pct, nw);
+               warm ? "on" : "off", pct, (unsigned long long)nw);
     }
 }
 
+#define PF_LOAD(x) ((unsigned long long)ATOMIC_LOAD64(x))
+
 void osqlpf_stats(void)
 {
-    logmsg(LOGMSG_USER, "osqlpf transactions with a slot %llu, without (all slots in use) %llu\n",
-           ATOMIC_LOAD64(pf_slots), ATOMIC_LOAD64(pf_noslot));
+    logmsg(LOGMSG_USER, "osqlpf transactions with a slot %llu, without (all slots in use) %llu\n", PF_LOAD(pf_slots),
+           PF_LOAD(pf_noslot));
     logmsg(LOGMSG_USER, "osqlpf requests dropped: transaction gone %llu, already applied %llu, schema change %llu\n",
-           ATOMIC_LOAD64(pf_drop_txn), ATOMIC_LOAD64(pf_drop_applied), ATOMIC_LOAD64(pf_drop_sc));
-    logmsg(LOGMSG_USER, "osqlpf lookups done %llu, given up on a lock in use %llu\n", ATOMIC_LOAD64(pf_lookups),
-           ATOMIC_LOAD64(gbl_prefault_lock_giveups));
+           PF_LOAD(pf_drop_txn), PF_LOAD(pf_drop_applied), PF_LOAD(pf_drop_sc));
+    logmsg(LOGMSG_USER, "osqlpf lookups done %llu, given up on a lock in use %llu\n", PF_LOAD(pf_lookups),
+           PF_LOAD(gbl_prefault_lock_giveups));
     logmsg(LOGMSG_USER,
            "osqlpf block processor rows prefetched %llu, skipped: previous lookups running %llu, pool busy %llu, "
            "lookahead done %llu\n",
-           ATOMIC_LOAD64(pf_bpk_rows), ATOMIC_LOAD64(pf_bpk_pending), ATOMIC_LOAD64(pf_bpk_busy),
-           ATOMIC_LOAD64(pf_bpk_lookahead));
+           PF_LOAD(pf_bpk_rows), PF_LOAD(pf_bpk_pending), PF_LOAD(pf_bpk_busy), PF_LOAD(pf_bpk_lookahead));
     logmsg(LOGMSG_USER, "osqlpf block processor rows skipped: lookahead done through their op %llu\n",
-           ATOMIC_LOAD64(pf_bpk_lookahead_seq));
+           PF_LOAD(pf_bpk_lookahead_seq));
     logmsg(LOGMSG_USER, "osqlpf block processor row requests queued %llu, dropped: table changed %llu\n",
-           ATOMIC_LOAD64(pf_bpr_queued), ATOMIC_LOAD64(pf_bpr_changed));
+           PF_LOAD(pf_bpr_queued), PF_LOAD(pf_bpr_changed));
     logmsg(LOGMSG_USER,
            "osqlpf key prefetch switch %s, key prefetch %s, last window %.2f%% of key lookups read a page, flips "
            "%llu, rows skipped: cache warm %llu\n",
            osqlpf_auto_armed() ? "armed" : "not armed", osqlpf_auto_armed() && ATOMIC_LOAD32(auto_warm) ? "off" : "on",
-           ATOMIC_LOAD32(auto_last) / 100.0, ATOMIC_LOAD64(auto_flips), ATOMIC_LOAD64(pf_bpk_warm));
+           ATOMIC_LOAD32(auto_last) / 100.0, PF_LOAD(auto_flips), PF_LOAD(pf_bpk_warm));
 }
 
 static void osqlpf_set_table(osqlpf_rq_t *req, struct dbtable *db)
@@ -489,7 +490,8 @@ static void osqlpfault_do_work(struct thdpool *pool, void *work, void *thddata)
     osqlpf_rq_t *req = (osqlpf_rq_t *)work;
     unsigned char *oldrow = NULL;
     int schema_locked = 0;
-    int done_ok = 0; /* the request did its lookup (and queued its key requests) */
+    /* the request did its lookup (and queued its key requests) */
+    int done_ok = 0;
     int slot = req->i >= 0 ? req->i : -2 - req->i; /* i <= -2: block processor (osqlpf_bp_keys) */
     /* the process is exiting: the environment may be closed */
     if (!osqlpf_env_enter()) {
@@ -546,7 +548,7 @@ static void osqlpfault_do_work(struct thdpool *pool, void *work, void *thddata)
 
     if (req->type == OSQLPFRQ_BPROW) {
         struct osqlpf_key own;
-        unsigned long long last;
+        uint64_t last;
         int nq;
 
         /* queue all keys but one, so that their leaves are read in parallel,
@@ -730,7 +732,7 @@ void osqlpf_bp_keys(struct ireq *iq, const void *oldrec, const void *newrec)
     struct dbtable *db = iq->usedb;
     int *slot = iq->osql_step_ix;
     osqlpf_step *s;
-    unsigned long long last;
+    uint64_t last;
     unsigned seq = iq->osqlpf_seq, drop;
     osqlpf_rq_t *req;
     char *p;

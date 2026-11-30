@@ -2141,7 +2141,7 @@ static unsigned long long genid_from_dbt(int ixnum, DBT *dkey, DBT *ddta)
 
 /* Prefault lookups that gave up on a lock another locker held, for
  * `stat prefault` */
-unsigned long long gbl_prefault_lock_giveups;
+uint64_t gbl_prefault_lock_giveups;
 
 /* Each prefault worker thread keeps one locker for all its lookups:
  * allocating and freeing one per lookup takes the lock region's lockers
