@@ -9282,8 +9282,11 @@ __rep_verify_match(dbenv, rp, savetime, online)
 		MUTEX_UNLOCK(dbenv, db_rep->rep_mutexp);
 	}
 
+	extern int gbl_ufid_log;
 	int i_am_master = F_ISSET(rep, REP_F_MASTER);
-	if (gbl_rep_skip_recovery && !i_am_master && dbenv->prev_commit_lsn.file > 0 && log_compare(&dbenv->prev_commit_lsn, &rp->lsn) <= 0) {
+	/* skip-recovery empties dbreg; dbreg-id (non-ufid) records then can't resolve files */
+	if (gbl_rep_skip_recovery && gbl_ufid_log && !i_am_master && dbenv->prev_commit_lsn.file > 0 &&
+	    log_compare(&dbenv->prev_commit_lsn, &rp->lsn) <= 0) {
 		DB_TXNREGION *region;
 		region = ((DB_TXNMGR *)dbenv->tx_handle)->reginfo.primary;
 		dbenv->wrlock_recovery_lock(dbenv, __func__, __LINE__);
