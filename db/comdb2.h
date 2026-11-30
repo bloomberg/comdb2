@@ -2041,6 +2041,7 @@ void sqlnet_init(void);
 int sqlpool_init(void);
 int schema_init(void);
 int osqlpfthdpool_init(void);
+void osqlpfthdpool_env_closing(void);
 int init_opcode_handlers();
 void toblock_init(void);
 int mach_class_cluster_init(void);
