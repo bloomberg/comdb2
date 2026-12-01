@@ -184,6 +184,35 @@ int validate_ix_names(struct dbtable *db)
     return rc;
 }
 
+int gbl_debug_sc_allow_oversized_index = 0;
+
+/* Key buffers are sized for MAXKEYLEN + 1 bytes (plus a genid for dup keys).
+ * The csc2 parser only estimates key sizes (an expression piece counts as 1
+ * byte); ix_keylen is the exact on-disk length. Existing oversized indexes are
+ * grandfathered (reported at load, see report_oversized_index), but a schema
+ * change must never create one. */
+int sc_check_index_sizes(struct schema_change_type *s, struct dbtable *newdb)
+{
+    /* no schema change: a replicant applying a table the master committed */
+    if (!s)
+        return 0;
+    for (int ix = 0; ix < newdb->nix; ix++) {
+        if (newdb->ix_keylen[ix] <= MAXKEYLEN + 1)
+            continue;
+        struct schema *index = newdb->ixschema ? newdb->ixschema[ix] : NULL;
+        const char *name = (index && index->csctag) ? index->csctag + get_offset_of_keyname(index->csctag) : "?";
+        if (gbl_debug_sc_allow_oversized_index) {
+            logmsg(LOGMSG_WARN, "%s: allowing oversized index %s of table %s (debug tunable)\n", __func__, name,
+                   s->tablename);
+            continue;
+        }
+        sc_client_error(s, "Index %s of table %s is too large (%d bytes, max %d)", name, s->tablename,
+                        newdb->ix_keylen[ix], MAXKEYLEN + 1);
+        return -1;
+    }
+    return 0;
+}
+
 int validate_table_name(const char *const name, size_t len,
                         int check_for_illegal_chars, const char **error) {
   if (len == 0) {

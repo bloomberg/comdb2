@@ -2941,6 +2941,52 @@ int lua_func_list_free(void * list) {
 
 extern pthread_key_t DBG_FREE_CURSOR;
 
+/* Report an index whose key is larger than MAXKEYLEN + 1 bytes, once per run
+ * per table and index: schemas are reloaded (comdb2_reload_schemas) many times. */
+static void report_oversized_index(const struct dbtable *db, int ix)
+{
+    static pthread_mutex_t lk = PTHREAD_MUTEX_INITIALIZER;
+    static char **reported = NULL;
+    static int nreported = 0;
+    const struct schema *s = db->ixschema ? db->ixschema[ix] : NULL;
+    const char *name = (s && s->csctag) ? s->csctag : "?";
+    char *id = comdb2_asprintf("%s.%s", db->tablename, name);
+    int found = 0;
+
+    if (!id)
+        return;
+    Pthread_mutex_lock(&lk);
+    for (int i = 0; i < nreported && !found; i++)
+        found = (strcasecmp(reported[i], id) == 0);
+    if (!found) {
+        char **n = realloc(reported, (nreported + 1) * sizeof(*reported));
+        if (n) {
+            reported = n;
+            reported[nreported++] = id;
+            id = NULL;
+        }
+    }
+    Pthread_mutex_unlock(&lk);
+    free(id);
+    if (found)
+        return;
+
+    logmsg(LOGMSG_ERROR,
+           "OVERSIZED INDEX: table %s index %d \"%s\" key is %d bytes, max %d. "
+           "Schema changes that keep it will fail; drop or shrink it with an ALTER.\n",
+           db->tablename, ix, name, db->ix_keylen[ix], MAXKEYLEN + 1);
+    if (!s)
+        return;
+    for (int i = 0; i < s->nmembers; i++) {
+        const struct field *m = &s->member[i];
+        logmsg(LOGMSG_ERROR, "OVERSIZED INDEX:   %s piece %d: %s %s type %d offset %u len %u%s\n", db->tablename, i,
+               m->isExpr ? "expression" : "column", m->name ? m->name : "?", m->type, m->offset, m->len,
+               (m->flags & INDEX_DESCEND) ? " desc" : "");
+    }
+    if (s->where)
+        logmsg(LOGMSG_ERROR, "OVERSIZED INDEX:   %s %s\n", db->tablename, s->where);
+}
+
 /* check that we don't have name clashes, and other sanity checks, this also
  * populates some values like reverse constraints and db->dtastripe */
 static int db_finalize_and_sanity_checks(struct dbenv *dbenv)
@@ -2992,14 +3038,12 @@ static int db_finalize_and_sanity_checks(struct dbenv *dbenv)
                    db->tablename, db->nix);
         }
 
-        /* last ditch effort to stop invalid schemas getting through */
+        /* Indexes whose keys are too large are grandfathered: schema changes
+         * refuse to create them (sc_check_index_sizes), but an existing one
+         * still loads and is used. Report it. */
         for (jj = 0; jj < db->nix && jj < MAXINDEX; jj++)
-            if (db->ix_keylen[jj] > MAXKEYLEN + 1) {
-                have_bad_schema = 1;
-                logmsg(LOGMSG_FATAL, "Database %s index %d too large (%d)\n",
-                       db->tablename, jj,
-                       db->ix_keylen[jj]);
-            }
+            if (db->ix_keylen[jj] > MAXKEYLEN + 1)
+                report_oversized_index(db, jj);
 
         /* verify constraint names and add reverse constraints here */
         if (populate_reverse_constraints(db))

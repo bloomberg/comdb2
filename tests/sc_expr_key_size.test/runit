@@ -1,0 +1,176 @@
+#!/usr/bin/env bash
+bash -n "$0" || exit 1
+
+source ${TESTSROOTDIR}/tools/runit_common.sh
+source ${TESTSROOTDIR}/tools/cluster_utils.sh
+
+function sql
+{
+    cdb2sql ${CDB2_OPTIONS} --tabs ${DBNAME} default "$@"
+}
+
+function must_succeed
+{
+    local what=$1
+    shift
+    if ! sql "$@" ; then
+        failexit "$what: expected success"
+    fi
+}
+
+function must_fail
+{
+    local what=$1
+    shift
+    local out
+    out=$(sql "$@" 2>&1)
+    if [[ $? -eq 0 ]] ; then
+        failexit "$what: expected failure, got success"
+    fi
+    echo "$what: rejected as expected: $out"
+}
+
+function cluster_up
+{
+    local node
+    for node in ${CLUSTER:-$(hostname)} ; do
+        if ! cdb2sql ${CDB2_OPTIONS} --tabs ${DBNAME} --host $node "select 1" > /dev/null ; then
+            failexit "node $node is not answering"
+        fi
+    done
+}
+
+SCHEMA='schema
+{
+    longlong event_id
+    cstring  subject[512] null=yes
+    cstring  agent[64]    null=yes
+}'
+
+must_succeed "drop t" "drop table if exists t"
+must_succeed "create t" "create table t { $SCHEMA keys { \"evt\" = event_id } }"
+
+# Rows to convert, so an accepted oversized key would be exercised by the
+# alter's conversion threads.
+must_succeed "insert" "insert into t(event_id, subject, agent) select value, printf('subject %d %.400c', value, 'x'), 'agent' || value from generate_series(1, 2000)"
+
+# 1. csc2 CREATE TABLE: 512 + 9 = 521 bytes.
+must_fail "create oversized expr+col key" "create table bad1 { $SCHEMA keys { dup \"k\" = (cstring[512])\"upper(subject)\" + event_id } }"
+
+# 2. csc2 ALTER on the populated table (the original crash).
+must_fail "alter oversized expr+col key" "alter table t { $SCHEMA keys { \"evt\" = event_id dup \"k\" = (cstring[512])\"upper(subject)\" + event_id } }"
+cluster_up
+
+# 3. One byte over: 505 + 9 = 514 bytes.
+must_fail "alter 514-byte key" "alter table t { $SCHEMA keys { \"evt\" = event_id dup \"k\" = (cstring[505])\"upper(subject)\" + event_id } }"
+cluster_up
+
+# 4. Column first, expression last: 9 + 512 = 521 bytes.
+must_fail "alter col+expr key" "alter table t { $SCHEMA keys { \"evt\" = event_id dup \"k\" = event_id + (cstring[512])\"upper(subject)\" } }"
+cluster_up
+
+# 5. SQL DDL.
+must_fail "sql create index" "create index k on t(cast(upper(subject) as cstring(512)), event_id)"
+cluster_up
+
+# The table is unchanged and writable.
+must_succeed "insert after failures" "insert into t(event_id, subject) values(5000, 'still writable')"
+cnt=$(sql "select count(*) from t")
+[[ "$cnt" == "2001" ]] || failexit "expected 2001 rows, got $cnt"
+
+# 6. Keys at the limit are accepted: 512 bytes (expression only) and
+#    504 + 9 = 513 bytes (expression + column).
+must_succeed "alter keys at limit" "alter table t { $SCHEMA keys { \"evt\" = event_id dup \"k512\" = (cstring[512])\"upper(subject)\" dup \"k513\" = (cstring[504])\"upper(subject)\" + event_id dup \"kag\" = (cstring[64])\"upper(agent)\" + event_id } }"
+cluster_up
+
+must_succeed "insert into new keys" "insert into t(event_id, subject, agent) values(6000, 'Mixed Case Subject', 'Agent6000')"
+cnt=$(sql "select count(*) from t where upper(subject) = 'MIXED CASE SUBJECT'")
+[[ "$cnt" == "1" ]] || failexit "expected 1 row via upper(subject), got $cnt"
+cnt=$(sql "select count(*) from t where upper(agent) = 'AGENT6000' and event_id = 6000")
+[[ "$cnt" == "1" ]] || failexit "expected 1 row via upper(agent), got $cnt"
+cnt=$(sql "select count(*) from t where upper(subject) >= 'SUBJECT 1 ' and upper(subject) < 'SUBJECT 2'")
+[[ "$cnt" -gt 0 ]] || failexit "expected rows via upper(subject) range, got $cnt"
+
+must_succeed "verify" "exec procedure sys.cmd.verify('t')"
+cluster_up
+
+# 7. An existing table with an oversized index (created by an older build) is
+#    grandfathered: it loads, its index is used as before, and the load reports
+#    it once per run. Build such a table with a test-only tunable. The table
+#    stays empty: writing keys for the oversized index would overrun the key
+#    buffers, which is why schema changes refuse to create one.
+function set_allow_oversized
+{
+    local node
+    for node in ${CLUSTER:-$(hostname)} ; do
+        cdb2sql ${CDB2_OPTIONS} ${DBNAME} --host $node "put tunable debug_sc_allow_oversized_index $1" > /dev/null
+    done
+}
+
+BIGKEYS='"evt" = event_id dup "kag" = (cstring[64])"upper(agent)" + event_id'
+BIGKEY='dup "kbig" = (cstring[512])"upper(subject)" + event_id'
+must_succeed "drop t2" "drop table if exists t2"
+set_allow_oversized 1
+must_succeed "create t2 with oversized key (debug)" "create table t2 { $SCHEMA keys { $BIGKEYS $BIGKEY } }"
+set_allow_oversized 0
+cluster_up
+
+function check_grandfathered
+{
+    local what=$1
+    cnt=$(sql "select count(*) from t2")
+    [[ "$cnt" == "0" ]] || failexit "$what: expected empty t2, got $cnt"
+    # still advertised to sqlite, as before
+    cnt=$(sql "select count(*) from sqlite_master where tbl_name = 't2' and type = 'index' and name like '\$KBIG%'")
+    [[ "$cnt" == "1" ]] || failexit "$what: oversized index is not visible to sqlite"
+    cnt=$(sql "select count(*) from t2 where upper(subject) = 'X' and event_id = 1")
+    [[ "$cnt" == "0" ]] || failexit "$what: expected no rows, got $cnt"
+}
+
+function count_reports
+{
+    local log=$1
+    grep -ci "OVERSIZED INDEX: table t2 index 2 \"KBIG\"" $log
+}
+
+check_grandfathered "after create"
+
+# the table loads after a restart; each node reports the index exactly once,
+# although schemas can be reloaded more than once
+# in a subshell: a redirect on the function call itself makes bash keep copies of
+# the original stdout/stderr, which the restarted nodes inherit and hold open
+( bounce_database ) > /dev/null 2>&1 < /dev/null
+sleep 2
+wait_for_db ${DBNAME} || failexit "database did not come back"
+cluster_up
+check_grandfathered "after restart"
+
+checked=0
+if [[ -n "$CLUSTER" ]] ; then
+    logs=$(for node in $CLUSTER ; do echo ${TESTDIR}/logs/${DBNAME}.${node}.db ; done)
+else
+    logs=${TESTDIR}/logs/${DBNAME}.db
+fi
+for log in $logs ; do
+    [[ -f $log ]] || continue
+    n=$(count_reports $log)
+    [[ "$n" == "1" ]] || failexit "expected 1 oversized index report in $log, got $n"
+    checked=$((checked + 1))
+done
+[[ $checked -gt 0 ]] || failexit "no node log found to check the oversized index report"
+
+# a schema change that keeps the oversized index is refused...
+must_fail "alter keeping oversized key" "alter table t2 { $SCHEMA keys { $BIGKEYS $BIGKEY dup \"kag2\" = agent } }"
+must_fail "rebuild keeping oversized key" "rebuild t2"
+cluster_up
+check_grandfathered "after refused alters"
+# ...and one that drops it fixes the table
+must_succeed "alter dropping oversized key" "alter table t2 { $SCHEMA keys { $BIGKEYS } }"
+must_succeed "insert t2" "insert into t2(event_id, subject, agent) select value, printf('subject %d %.400c', value, 'y'), 'agent' || value from generate_series(1, 2000)"
+out=$(sql "exec procedure sys.cmd.verify('t2')")
+echo "$out" | grep -q "Verify succeeded" || failexit "verify failed after drop"
+cnt=$(sql "select count(*) from t2")
+[[ "$cnt" == "2000" ]] || failexit "expected 2000 rows in t2, got $cnt"
+cluster_up
+
+echo "Success"

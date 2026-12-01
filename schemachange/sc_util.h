@@ -38,6 +38,10 @@ int sc_via_ddl_only();
 // check table for index name length
 int validate_ix_names(struct dbtable *db);
 
+struct schema_change_type;
+// fail a schema change whose new schema has an index whose key is too large
+int sc_check_index_sizes(struct schema_change_type *s, struct dbtable *newdb);
+
 /// Check that the name can be used as a valid table name.
 ///
 /// \param name The name of the table as a null-terminated string.

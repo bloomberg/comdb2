@@ -414,6 +414,12 @@ struct dbtable *do_alter_table_newdb(const char *tablename, const char *csc2, in
         return NULL;
     }
 
+    if (sc_check_index_sizes(s, newdb)) {
+        backout(newdb);
+        cleanup_newdb(newdb);
+        return NULL;
+    }
+
     newdb->odh = s->headers;
     /* don't lose precious flags like this */
     newdb->instant_schema_change = s->headers && s->instant_sc;
