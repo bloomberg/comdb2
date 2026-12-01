@@ -1,0 +1,22 @@
+Index keys built from an expression piece followed by a column must respect
+the key size limit. A key such as
+
+    dup "k" = (cstring[512])"upper(subject)" + event_id
+
+is 512 + 9 = 521 bytes on disk. The csc2 size check counted the expression
+piece as 1 byte and nothing checked the total, so the schema was accepted and
+the conversion threads of the ALTER overran the fixed key buffers
+(bdb_maybe_use_genid_for_key), corrupting the heap and aborting the master on
+every resume.
+
+The test checks that schema changes creating an oversized key are rejected
+(csc2 CREATE, csc2 ALTER on a populated table, SQL CREATE INDEX), that the
+cluster stays up, and that keys at the limit are still accepted and usable.
+
+It then builds a table that already has an oversized index (using the
+test-only tunable debug_sc_allow_oversized_index, which stands in for a table
+created by an older build) and checks that it is grandfathered: it loads, also
+after a restart, the index is still visible to sqlite, each node reports it
+exactly once per run, a schema change keeping it is refused, and dropping it
+fixes the table. The table is kept empty while it has the oversized index:
+writing its keys would overrun the key buffers.

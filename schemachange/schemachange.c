@@ -612,6 +612,11 @@ int do_dryrun(struct schema_change_type *s)
         goto done;
     }
 
+    if (sc_check_index_sizes(s, newdb)) {
+        rc = SQLITE_ABORT;
+        goto done;
+    }
+
     if (db == NULL && newdb) {
         cdb2buf_printf(s->sb, ">Table %s will be added.\n", s->tablename);
         goto done;
