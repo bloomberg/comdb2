@@ -2946,6 +2946,14 @@ REGISTER_TUNABLE("debug_retro_resume_fail_shard",
                  "Test only: fail reopening a shard while resuming a retroactively time partitioning, to exercise the "
                  "schema change unwind (Default: OFF)",
                  TUNABLE_BOOLEAN, &gbl_debug_retro_resume_fail_shard, EXPERIMENTAL | INTERNAL, NULL, NULL, NULL, NULL);
+REGISTER_TUNABLE("debug_sc_seed_read_error",
+                 "Test only: fail reading the schema change seed when cancelling an interrupted schema change "
+                 "(Default: OFF)",
+                 TUNABLE_BOOLEAN, &gbl_debug_sc_seed_read_error, EXPERIMENTAL | INTERNAL, NULL, NULL, NULL, NULL);
+REGISTER_TUNABLE(
+    "debug_scabort_cancel_delay_ms",
+    "Test only: delay the cancelling of the schema changes interrupted with a .scabort marker (Default: 0)",
+    TUNABLE_INTEGER, &gbl_debug_scabort_cancel_delay_ms, EXPERIMENTAL | INTERNAL, NULL, NULL, NULL, NULL);
 REGISTER_TUNABLE("debug_skip_sc_list_delete_on_abort",
                  "Test only: leave the sc list in llmeta when aborting a failed schema change, as if the master "
                  "crashed before removing it (Default: OFF)",

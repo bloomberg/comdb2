@@ -25,6 +25,7 @@
 #include "views.h"
 #include "logmsg.h"
 #include "comdb2_atomic.h"
+#include "macc_glue.h"
 
 extern int gbl_partial_indexes;
 extern uint64_t gbl_sc_headroom;
@@ -440,14 +441,81 @@ int mark_schemachange_over(const char *table)
     return rc;
 }
 
+/* A cancelled CREATE TABLE never made it into thedb->dbs, and its btrees
+ * have no table version for the old file scanner to find them by.  Rebuild
+ * the table from the newcsc2 in its schema change record and open the btrees
+ * bdb_create() made, so that they can be dropped.  Returns NULL if this is
+ * not a CREATE TABLE, or if it never got to create its btrees */
+static struct dbtable *open_cancelled_add_table(const char *table, void *packed_sc_data, size_t packed_sc_data_len)
+{
+    struct dbtable *newdb = NULL;
+    unsigned long long version = 0;
+    int bdberr = 0;
+    struct errstat err = {0};
+
+    struct schema_change_type *s = new_schemachange_type();
+    if (!s)
+        return NULL;
+    if (unpack_schema_change_type(s, packed_sc_data, packed_sc_data_len) || s->kind != SC_ADDTABLE || !s->newcsc2)
+        goto out;
+
+    /* bdb_create() gives the new files versions under the table name */
+    if (bdb_get_file_version_data_by_name(NULL, table, 0, &version, &bdberr) || bdberr != BDBERR_NOERROR)
+        goto out;
+
+    Pthread_mutex_lock(&csc2_subsystem_mtx);
+    newdb = create_new_dbtable(thedb, table, s->newcsc2, 0 /*dbnum*/, 0 /*no altname*/,
+                               s->timepartition_name ? 1 : 0 /*allow null if tpt rollout*/, 0 /*side effects*/, &err);
+    Pthread_mutex_unlock(&csc2_subsystem_mtx);
+    if (!newdb) {
+        logmsg(LOGMSG_ERROR, "%s: cannot rebuild cancelled table %s: %s\n", __func__, table, err.errstr);
+        goto out;
+    }
+
+    newdb->handle = open_temp_db_resume_early(newdb, newdb->tablename);
+    if (!newdb->handle) {
+        logmsg(LOGMSG_ERROR, "%s: cannot open the btrees of cancelled table %s\n", __func__, table);
+        delete_schema(newdb->tablename);
+        freedb(newdb);
+        newdb = NULL;
+    }
+out:
+    free_schema_change_type(s);
+    return newdb;
+}
+
+/* opening and dropping a table needs the schema lock; wait for it, unless a
+ * downgrade or an upgrade wants the bdb lock this thread may hold */
+static int cancel_wrlock_schema(void)
+{
+    while (wrlock_schema_timed_lk(100)) {
+        if (thedb->master != gbl_myhostname || bdb_lock_desired(thedb->bdb_env))
+            return -1;
+    }
+    return 0;
+}
+
+static void free_cancelled_add_table(struct dbtable *newdb, int closed)
+{
+    int bdberr;
+    if (!closed)
+        bdb_close_only(newdb->handle, &bdberr);
+    bdb_free(newdb->handle, &bdberr);
+    delete_schema(newdb->tablename);
+    freedb(newdb);
+}
+
 /* Cancel an interrupted schema change instead of resuming it (scabort marker
  * file, or a schema change that cannot be resumed).  Does what an abort does:
  * clears the in-progress llmeta state (in-schema-change record, seed, start
- * lsn), drops the btrees the schema change created and records the
- * cancellation in the sc status and history.  Master only.
- * No-op if the table is not marked in schema change, so it is safe to call
- * more than once for the same table, or for names that are not tables.
- * Returns 1 if a schema change was cancelled, 0 if none, -1 on error */
+ * lsn) and records the cancellation in the sc status, in one transaction,
+ * then drops the btrees the schema change created; those of a CREATE TABLE
+ * are dropped in the same transaction, under the schema lock.  Master only.
+ * No-op if the table has neither an in-schema-change record nor a seed, so it
+ * is safe to call more than once for the same table, or for names that are
+ * not tables.
+ * Returns 1 if a schema change was cancelled, 0 if none, -1 on error, in
+ * which case nothing changed and the caller can retry */
 int cancel_resume_schemachange(const char *table, const char *reason)
 {
     void *packed_sc_data = NULL;
@@ -455,6 +523,9 @@ int cancel_resume_schemachange(const char *table, const char *reason)
     unsigned long long seed = 0;
     unsigned int host = 0;
     int bdberr = 0;
+    tran_type *tran = NULL;
+    struct ireq iq;
+    int rc;
 
     if (bdb_get_in_schema_change(NULL, table, &packed_sc_data, &packed_sc_data_len, &bdberr) ||
         bdberr != BDBERR_NOERROR) {
@@ -462,33 +533,98 @@ int cancel_resume_schemachange(const char *table, const char *reason)
                bdberr);
         return -1;
     }
-    if (!packed_sc_data)
+    int have_record = packed_sc_data != NULL;
+
+    /* fetch the seed before mark_schemachange_over_tran() deletes it; only a
+     * missing seed means there is no status to update */
+    rc = bdb_get_sc_seed(thedb->bdb_env, NULL, table, &seed, &host, &bdberr);
+    if (gbl_debug_sc_seed_read_error && !rc) {
+        rc = -1;
+        bdberr = BDBERR_MISC;
+    }
+    if (rc && bdberr != BDBERR_FETCH_DTA) {
+        logmsg(LOGMSG_ERROR, "%s: failed to read schema change seed of %s, bdberr %d\n", __func__, table, bdberr);
+        free(packed_sc_data);
+        return -1;
+    }
+    int have_seed = !rc;
+    if (!have_record && !have_seed)
         return 0;
+
+    struct dbtable *db = is_tablename_queue(table) ? getqueuebyname(table) : get_dbtable_by_name(table);
+    struct dbtable *newdb = NULL;
+    int newdb_closed = 0, schema_locked = 0;
+    if (!db && have_record) {
+        if (have_schema_lock()) {
+            logmsg(LOGMSG_WARN, "%s: holding the schema lock, leaving the btrees of %s\n", __func__, table);
+        } else if (cancel_wrlock_schema()) {
+            logmsg(LOGMSG_WARN, "%s: giving up on the schema lock for %s\n", __func__, table);
+            free(packed_sc_data);
+            return -1;
+        } else {
+            /* like a finalize, it commits, and waits for the replicants, holding it */
+            set_sc_finalize_schema_lk();
+            schema_locked = 1;
+            newdb = open_cancelled_add_table(table, packed_sc_data, packed_sc_data_len);
+        }
+    }
     free(packed_sc_data);
 
-    /* fetch the seed before mark_schemachange_over() deletes it */
-    if (bdb_get_sc_seed(thedb->bdb_env, NULL, table, &seed, &host, &bdberr))
-        seed = 0;
-
-    if (mark_schemachange_over(table)) {
-        logmsg(LOGMSG_ERROR, "%s: failed to cancel schema change for %s\n", __func__, table);
+    init_fake_ireq(thedb, &iq);
+    iq.usedb = db;
+    if ((rc = trans_start_sc(&iq, NULL, &tran))) {
+        logmsg(LOGMSG_ERROR, "%s: failed to start a txn for %s rc %d\n", __func__, table, rc);
+        if (newdb)
+            free_cancelled_add_table(newdb, 0);
+        if (schema_locked)
+            unlock_schema_lk();
+        return -1;
+    }
+    if (newdb) {
+        newdb_closed = 1;
+        if (bdb_close_only_sc(newdb->handle, tran, &bdberr) || bdb_del(newdb->handle, tran, &bdberr) ||
+            bdberr != BDBERR_NOERROR || bdb_del_file_versions(newdb->handle, tran, &bdberr) ||
+            bdberr != BDBERR_NOERROR) {
+            logmsg(LOGMSG_ERROR, "%s: failed to drop the btrees of %s, bdberr %d\n", __func__, table, bdberr);
+            goto abort;
+        }
+    }
+    if ((rc = mark_schemachange_over_tran(table, tran))) {
+        logmsg(LOGMSG_ERROR, "%s: failed to mark schema change over for %s rc %d\n", __func__, table, rc);
+        goto abort;
+    }
+    if (have_seed && (bdb_set_schema_change_status(tran, table, seed, 0, NULL, 0, BDB_SC_ABORTED, reason, &bdberr) ||
+                      bdberr != BDBERR_NOERROR)) {
+        logmsg(LOGMSG_ERROR, "%s: failed to set schema change status for %s, bdberr %d\n", __func__, table, bdberr);
+        goto abort;
+    }
+    rc = trans_commit(&iq, tran, gbl_myhostname);
+    if (newdb)
+        free_cancelled_add_table(newdb, newdb_closed);
+    if (schema_locked)
+        unlock_schema_lk();
+    if (rc) {
+        logmsg(LOGMSG_ERROR, "%s: failed to commit cancelling schema change for %s rc %d\n", __func__, table, rc);
         return -1;
     }
 
-    /* this has to follow mark_schemachange_over(): while the table is
-     * marked in schema change, the new.<table> file versions in llmeta keep
-     * the new btrees in use (see bdb_is_new_sc_file()) */
-    struct dbtable *db = is_tablename_queue(table) ? getqueuebyname(table) : get_dbtable_by_name(table);
+    /* this has to follow the commit: while the table is marked in schema
+     * change, the new.<table> file versions in llmeta keep the new btrees in
+     * use (see bdb_is_new_sc_file()); a failure here only leaks files */
     if (db)
         sc_del_unused_files(db);
 
-    if (bdb_set_schema_change_status(NULL, table, seed, 0, NULL, 0, BDB_SC_ABORTED, reason, &bdberr) ||
-        bdberr != BDBERR_NOERROR) {
-        logmsg(LOGMSG_ERROR, "%s: failed to set schema change status for %s, bdberr %d\n", __func__, table, bdberr);
-    }
-
     logmsg(LOGMSG_WARN, "%s: cancelled schema change for %s: %s\n", __func__, table, reason);
     return 1;
+
+abort:
+    if (trans_abort(&iq, tran))
+        logmsg(LOGMSG_ERROR, "%s: failed to abort txn for %s\n", __func__, table);
+    if (newdb)
+        free_cancelled_add_table(newdb, newdb_closed);
+    if (schema_locked)
+        unlock_schema_lk();
+    return -1;
 }
 
 int prepare_table_version_one(tran_type *tran, struct dbtable *db,

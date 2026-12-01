@@ -1761,6 +1761,12 @@ int bplog_schemachange(struct ireq *iq)
     iq->sc_locked = 0;
     iq->sc_should_abort = 0;
 
+    extern volatile int gbl_scabort_cancelling;
+    if (gbl_scabort_cancelling) {
+        reqerrstr(iq, ERR_SC, "schema changes are blocked while .scabort cancels the interrupted ones, retry later");
+        return ERR_SC;
+    }
+
     /* save the SCHEMA_CHANGES object in LLMETA to be able to resume */
     rc = osql_sess_save_sc_list(iq->sorese);
     if (rc) {
@@ -2125,19 +2131,18 @@ void *resume_sc_multiddl_txn_finalize_thd(void *arg)
     return NULL;
 }
 
-/* Clear sc's table's schema change record and seed if uuid's, and record it as aborted */
-static void _sc_mark_over_if_ours(struct schema_change_type *sc, uuid_t uuid, const char *us)
+/* Cancel sc's table's schema change if uuid's; returns -1 if it failed, so the sc_list must be kept */
+static int _sc_mark_over_if_ours(struct schema_change_type *sc, uuid_t uuid, const char *us, const char *reason)
 {
     void *packed = NULL;
     size_t packed_len = 0;
-    unsigned long long seed = 0;
-    unsigned int host = 0;
     int bdberr = 0;
+    int rc = -1;
 
     if (sc_set_running(NULL, sc, sc->tablename, 1, gbl_myhostname, time(NULL), __func__, __LINE__)) {
         logmsg(LOGMSG_WARN, "%s uuid %s: table %s has a schema change running, leaving it\n", __func__, us,
                sc->tablename);
-        return;
+        return 0;
     }
     if (bdb_get_in_schema_change(NULL, sc->tablename, &packed, &packed_len, &bdberr) || bdberr != BDBERR_NOERROR) {
         logmsg(LOGMSG_ERROR, "%s uuid %s: failed to read schema change record of %s, bdberr %d\n", __func__, us,
@@ -2152,24 +2157,26 @@ static void _sc_mark_over_if_ours(struct schema_change_type *sc, uuid_t uuid, co
         if (!ours) {
             logmsg(LOGMSG_WARN, "%s uuid %s: schema change record of %s is another schema change's, leaving it\n",
                    __func__, us, sc->tablename);
+            rc = 0;
             goto done;
         }
     }
-    int have_seed = !bdb_get_sc_seed(thedb->bdb_env, NULL, sc->tablename, &seed, &host, &bdberr);
-    if (mark_schemachange_over(sc->tablename))
-        logmsg(LOGMSG_ERROR, "%s uuid %s: failed to mark schema change over for %s\n", __func__, us, sc->tablename);
-    else if (have_seed && bdb_set_schema_change_status(NULL, sc->tablename, seed, 0, NULL, 0, BDB_SC_ABORTED,
-                                                       "distributed schema change aborted", &bdberr))
-        logmsg(LOGMSG_ERROR, "%s uuid %s: failed to set schema change status for %s, bdberr %d\n", __func__, us,
-               sc->tablename, bdberr);
+    if (cancel_resume_schemachange(sc->tablename, reason) < 0) {
+        logmsg(LOGMSG_ERROR, "%s uuid %s: failed to cancel schema change for %s\n", __func__, us, sc->tablename);
+        goto done;
+    }
+    rc = 0;
 done:
     sc_set_running(NULL, sc, sc->tablename, 0, gbl_myhostname, time(NULL), __func__, __LINE__);
+    return rc;
 }
 
-/* Clear what do_ddl persisted for an aborted 2pc schema change, so no per-table resume redoes it */
-void _sc_list_mark_over(sc_list_t *scl)
+/* Clear what do_ddl persisted for a cancelled sc_list, so no per-table resume
+ * redoes it; returns -1 if any table failed, so the sc_list must be kept */
+int _sc_list_mark_over(sc_list_t *scl, const char *reason)
 {
     uuidstr_t us;
+    int rc = 0;
     comdb2uuidstr(scl->uuid, us);
     for (int i = 0; i < scl->count; i++) {
         int size = (i < scl->count - 1) ? scl->offsets[i + 1] - scl->offsets[i]
@@ -2178,15 +2185,17 @@ void _sc_list_mark_over(sc_list_t *scl)
         struct schema_change_type *sc = new_schemachange_type();
         if (!sc) {
             logmsg(LOGMSG_ERROR, "%s oom %d\n", __func__, __LINE__);
-            return;
+            return -1;
         }
         if (!buf_get_schemachange(sc, p_buf, p_buf + size)) {
             logmsg(LOGMSG_ERROR, "%s uuid %s failed to retrieve sc %d\n", __func__, us, i);
-        } else if (sc_kind_runs_do_ddl(sc->kind)) {
-            _sc_mark_over_if_ours(sc, scl->uuid, us);
+            rc = -1;
+        } else if (sc_kind_runs_do_ddl(sc->kind) && _sc_mark_over_if_ours(sc, scl->uuid, us, reason)) {
+            rc = -1;
         }
         free_schema_change_type(sc);
     }
+    return rc;
 }
 
 /* Resumed participant: drop the sc_list or redo it, per the coordinator */
@@ -2238,7 +2247,7 @@ static void *resume_2pc_participant_thd(void *arg)
     } else if (rc == HAS_ABORTED) {
         logmsg(LOGMSG_WARN, "%s: aborting resumed 2pc schema change %s as participant\n", __func__, dist->dist_txnid);
         /* before deleting the sc_list, so a crash asks again */
-        _sc_list_mark_over(scl);
+        _sc_list_mark_over(scl, SC_DIST_ABORT_REASON);
         if (osql_delete_sc_list(scl->uuid, NULL))
             logmsg(LOGMSG_ERROR, "%s uuid %s failed to remove sc list\n", __func__, us);
         sc_2pc_resume_done(scl->uuid);
@@ -2326,7 +2335,7 @@ int resume_sc_multiddl_txn(sc_list_t *scl, hash_t *tables)
         logmsg(LOGMSG_WARN, "%s uuid %s: aborting resumed 2pc schema change %s as coordinator\n", __func__, us,
                scl->dist->dist_txnid);
         /* in this order: a crash in between repeats the abort */
-        _sc_list_mark_over(scl);
+        _sc_list_mark_over(scl, SC_DIST_ABORT_REASON);
         if (osql_delete_sc_list(scl->uuid, NULL))
             logmsg(LOGMSG_ERROR, "%s uuid %s failed to remove sc list\n", __func__, us);
         disttxn_ddl_resume_aborted(scl->dist);
