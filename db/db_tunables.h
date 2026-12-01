@@ -1037,21 +1037,6 @@ REGISTER_TUNABLE("osqlpf_bp_keys",
                  "With osqlprefaultthreads, the block processor looks up the old and new keys of each row it changes "
                  "in the prefault pool, so that their leaf pages are read in parallel. (Default: on)",
                  TUNABLE_BOOLEAN, &gbl_osqlpf_bp_keys, EXPERIMENTAL, NULL, NULL, NULL, NULL);
-REGISTER_TUNABLE("osqlpf_bp_keys_auto",
-                 "Turn osqlpf_bp_keys off while its key lookups find their pages in the cache, and back on when "
-                 "they read them from disk. Needs berkdb thread stats and a read alarm. (Default: on)",
-                 TUNABLE_BOOLEAN, &gbl_osqlpf_bp_keys_auto, EXPERIMENTAL, NULL, NULL, NULL, NULL);
-REGISTER_TUNABLE("osqlpf_bp_keys_auto_off_pct",
-                 "osqlpf_bp_keys_auto turns key prefetch off when fewer than this percentage of the key lookups of "
-                 "a window read a page from disk. (Default: 1)",
-                 TUNABLE_DOUBLE, &gbl_osqlpf_bp_keys_auto_off_pct, EXPERIMENTAL, NULL, NULL, NULL, NULL);
-REGISTER_TUNABLE("osqlpf_bp_keys_auto_on_pct",
-                 "osqlpf_bp_keys_auto turns key prefetch back on when more than this percentage of the key lookups "
-                 "of a window read a page from disk. (Default: 3)",
-                 TUNABLE_DOUBLE, &gbl_osqlpf_bp_keys_auto_on_pct, EXPERIMENTAL, NULL, NULL, NULL, NULL);
-REGISTER_TUNABLE("osqlpf_bp_keys_auto_window",
-                 "Number of key lookups osqlpf_bp_keys_auto counts before each decision. (Default: 1024)",
-                 TUNABLE_INTEGER, &gbl_osqlpf_bp_keys_auto_window, EXPERIMENTAL, NULL, NULL, NULL, NULL);
 REGISTER_TUNABLE("osqlpf_nolock_walk",
                  "Key lookups of the osql prefault threads only bring the leaf page of the key into the cache, "
                  "through the btree without page locks; a lookup that gives up on a page it reads is done with locks. "
@@ -1059,7 +1044,8 @@ REGISTER_TUNABLE("osqlpf_nolock_walk",
                  TUNABLE_BOOLEAN, &gbl_osqlpf_nolock_walk, EXPERIMENTAL, NULL, NULL, NULL, NULL);
 REGISTER_TUNABLE("osqlpf_skip_cached_ix",
                  "Skip the prefault lookups of an index while its recent ones all found their pages in the cache, "
-                 "but for one in 16. Needs berkdb thread stats and a read alarm. (Default: off)",
+                 "but for one row in 16, and the block processor key prefetch of a row whose indexes are all "
+                 "skipped. Needs berkdb thread stats and a read alarm. (Default: off)",
                  TUNABLE_BOOLEAN, &gbl_osqlpf_skip_cached_ix, EXPERIMENTAL, NULL, NULL, NULL, NULL);
 REGISTER_TUNABLE("osql_verify_ext_chk",
                  "For block transaction mode only - after this many verify "
