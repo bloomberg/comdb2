@@ -24,11 +24,11 @@ extern const char *get_tablename_from_rpl(int is_uuid, const uint8_t *rpl, int r
 
 struct thdpool *gbl_osqlpfault_thdpool = NULL;
 
-osqlpf_step *gbl_osqlpf_step = NULL;
+static osqlpf_step *gbl_osqlpf_step = NULL;
 
-queue_type *gbl_osqlpf_stepq = NULL;
+static queue_type *gbl_osqlpf_stepq = NULL;
 
-pthread_mutex_t osqlpf_mutex = PTHREAD_MUTEX_INITIALIZER;
+static pthread_mutex_t osqlpf_mutex = PTHREAD_MUTEX_INITIALIZER;
 
 typedef struct osqlpf_rq {
     short type;
@@ -46,6 +46,7 @@ typedef struct osqlpf_rq {
     void *handle;
     unsigned long long tableversion;
     unsigned gen; /* the slot's generation when the request was queued */
+    int probe;    /* a block processor row of a table whose indexes all count as cached: skip none */
     /* the old and the new row, in the request's allocation */
     char *oldrec;
     char *newrec;
@@ -67,17 +68,38 @@ static uint64_t pf_slots, pf_noslot, pf_drop_txn, pf_drop_applied, pf_drop_sc, p
  * the schema lock and checked the table's version, and block processors,
  * use it; a schema change that changes the table replaces its content, with
  * counts at 0. berkdb counts the page reads of a thread only with thread
- * stats and a read alarm (on by default): without them nothing is skipped. */
+ * stats and a read alarm (on by default): without them nothing is skipped.
+ * The counts of a table start again from 0 when the counting turns back on
+ * (ix_epoch): the cache may have changed while nothing was counted. */
 int gbl_osqlpf_skip_cached_ix = 1;
 #define OSQLPF_IX_CACHED 64
 #define OSQLPF_IX_PROBE 16
 static uint64_t pf_ix_skipped, pf_ix_probes, pf_ix_cold;
+static uint32_t ix_on, ix_epoch; /* ix_epoch: times the counting turned on */
 
 extern int __berkdb_read_alarm_ms;
 
 static int osqlpf_ix_counted(void)
 {
-    return gbl_osqlpf_skip_cached_ix && gbl_bb_berkdb_enable_thread_stats && __berkdb_read_alarm_ms;
+    uint32_t on = gbl_osqlpf_skip_cached_ix && gbl_bb_berkdb_enable_thread_stats && __berkdb_read_alarm_ms;
+
+    if (on != ATOMIC_LOAD32(ix_on) && XCHANGE32(ix_on, on) != on && on)
+        ATOMIC_ADD32(ix_epoch, 1);
+    return on;
+}
+
+/* db's counts, at 0 if they were counted before the counting last turned on */
+static uint32_t *osqlpf_ix_counts(struct dbtable *db)
+{
+    uint32_t e = ATOMIC_LOAD32(ix_epoch);
+    int ix;
+
+    if (ATOMIC_LOAD32(db->osqlpf_ix_epoch) != e) {
+        for (ix = 0; ix < MAXINDEX; ix++)
+            XCHANGE32(db->osqlpf_ix_cached[ix], 0);
+        XCHANGE32(db->osqlpf_ix_epoch, e);
+    }
+    return db->osqlpf_ix_cached;
 }
 
 /* a lookup of index ix was done: count it, and whether it read a page */
@@ -97,14 +119,17 @@ static void osqlpf_ix_count(struct dbtable *db, int ix, int read)
 }
 
 /* skip the nlookups lookups of a row in index ix: its pages were cached the
-   last times */
-static int osqlpf_ix_skip(struct dbtable *db, int ix, int nlookups)
+   last times; with probe, the row is a probe already */
+static int osqlpf_ix_skip(struct dbtable *db, int ix, int nlookups, int probe)
 {
-    uint32_t *c = &db->osqlpf_ix_cached[ix];
+    uint32_t *c;
 
-    if (!osqlpf_ix_counted() || ATOMIC_LOAD32(*c) < OSQLPF_IX_CACHED)
+    if (!osqlpf_ix_counted())
         return 0;
-    if (ATOMIC_ADD32(*c, 1) % OSQLPF_IX_PROBE == 0) { /* a probe */
+    c = &osqlpf_ix_counts(db)[ix];
+    if (ATOMIC_LOAD32(*c) < OSQLPF_IX_CACHED)
+        return 0;
+    if (probe || ATOMIC_ADD32(*c, 1) % OSQLPF_IX_PROBE == 0) { /* a probe */
         ATOMIC_ADD64(pf_ix_probes, 1);
         return 0;
     }
@@ -365,14 +390,17 @@ static int osqlpf_submit(const osqlpf_rq_t *tmpl, const void *oldrec, const void
 {
     osqlpf_rq_t *req;
     char *p;
-    if (len > 0xffff || /* longer than any record: req->len cannot hold it */
+    /* a lookahead row: its worker checks its length (req->len); a block
+       processor row needs none */
+    int rowlen = (oldrec || newrec) && tmpl->type != OSQLPFRQ_BPROW;
+    if ((rowlen && len > 0xffff) || /* longer than any record: req->len cannot hold it */
         (req = malloc(sizeof(osqlpf_rq_t) + (oldrec ? len : 0) + (newrec ? len : 0))) == NULL)
         return osqlpf_la_drop(tmpl->i, tmpl->gen, tmpl->seq);
     *req = *tmpl;
     p = (char *)(req + 1);
     req->oldrec = oldrec ? memcpy(p, oldrec, len) : NULL;
     req->newrec = newrec ? memcpy(p + (oldrec ? len : 0), newrec, len) : NULL;
-    if (oldrec || newrec)
+    if (rowlen)
         req->len = len;
     if (osqlpf_enqueue(req) == 0)
         return 0;
@@ -422,7 +450,7 @@ static void osqlpf_queue_keys(osqlpf_rq_t *k, int first_ix, const void *oldrec, 
         n = newrec && stag_ondisk_to_ix(db, ix, (char *)newrec, kn) != -1;
         if (n && o && memcmp(k->key, kn, ksz) == 0)
             n = 0; /* looked up once */
-        if ((o || n) && osqlpf_ix_skip(db, ix, o + n))
+        if ((o || n) && osqlpf_ix_skip(db, ix, o + n, k->probe))
             continue;
         if (o)
             osqlpf_submit_key(k, keep);
@@ -607,6 +635,12 @@ static int *osqlpf_slot_get(unsigned long long rqid, unsigned long long seq)
     return ii;
 }
 
+/* the block processor started applying the slot's transaction */
+void osqlpf_slot_applying(int *slot)
+{
+    XCHANGE32(gbl_osqlpf_step[*slot].applying, 1);
+}
+
 /* the transaction is gone (osql_bplog_close): return its slot; the requests
    still queued for it see it is no longer theirs */
 void osqlpf_slot_put(int *slot)
@@ -708,7 +742,7 @@ void osqlpf_bp_keys(struct ireq *iq, const void *oldrec, const void *newrec)
     int *slot = iq->osql_step_ix;
     osqlpf_step *s;
     unsigned seq = iq->osqlpf_seq, drop;
-    int ix;
+    int ix, all_cached = 0;
 
     iq->osqlpf_seq = 0; /* the lookahead covered the op's first row only (not an upsert's update) */
 
@@ -732,14 +766,15 @@ void osqlpf_bp_keys(struct ireq *iq, const void *oldrec, const void *newrec)
         ATOMIC_ADD64(pf_bpk_busy, 1);
         return;
     }
-    /* the lookups of every index would be skipped (osqlpf_skip_cached_ix):
-       skip the row without a copy or a worker, but for one in
-       OSQLPF_IX_PROBE, whose lookups tell when an index turns cold */
+    /* every index counts as cached (osqlpf_skip_cached_ix): skip the row
+       without a copy or a worker, but for one in OSQLPF_IX_PROBE, a probe
+       whose worker looks up every index, to tell when one turns cold */
     if (osqlpf_ix_counted()) {
+        uint32_t *c = osqlpf_ix_counts(db);
         for (ix = 1; ix < db->nix; ix++)
-            if (ix_prefault_keysize(db, ix) && ATOMIC_LOAD32(db->osqlpf_ix_cached[ix]) < OSQLPF_IX_CACHED)
+            if (ix_prefault_keysize(db, ix) && ATOMIC_LOAD32(c[ix]) < OSQLPF_IX_CACHED)
                 break;
-        if (ix == db->nix && ++probe % OSQLPF_IX_PROBE != 0) {
+        if ((all_cached = ix == db->nix) && ++probe % OSQLPF_IX_PROBE != 0) {
             ATOMIC_ADD64(pf_bpk_warm, 1);
             return;
         }
@@ -749,8 +784,12 @@ void osqlpf_bp_keys(struct ireq *iq, const void *oldrec, const void *newrec)
     /* one request with a copy of the records, for the slot's transaction
        (request index < 0: issued by the block processor); advisory: give up
        on any failure */
-    osqlpf_rq_t t = {
-        .type = OSQLPFRQ_BPROW, .genid = -1, .index = -1, .i = -2 - *slot, .gen = ATOMIC_LOAD32(s->lookahead_gen)};
+    osqlpf_rq_t t = {.type = OSQLPFRQ_BPROW,
+                     .genid = -1,
+                     .index = -1,
+                     .i = -2 - *slot,
+                     .gen = ATOMIC_LOAD32(s->lookahead_gen),
+                     .probe = all_cached};
     osqlpf_set_table(&t, db);
     if (osqlpf_submit(&t, oldrec, newrec, getdatsize(db)) == 0)
         ATOMIC_ADD64(pf_bpr_queued, 1);

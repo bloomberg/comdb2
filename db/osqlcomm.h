@@ -388,6 +388,7 @@ struct osqlpf_tbl {
 int osql_page_prefault(char *rpl, int rplen, struct osqlpf_tbl *tbl, int **iq_step_ix, unsigned long long rqid,
                        unsigned long long seq);
 void osqlpf_bp_keys(struct ireq *iq, const void *oldrec, const void *newrec);
+void osqlpf_slot_applying(int *slot);
 void osqlpf_slot_put(int *slot);
 
 int osql_set_usedb(struct ireq *iq, const char *tablename, int tableversion,

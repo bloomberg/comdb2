@@ -1041,10 +1041,10 @@ static int process_this_session(
 #endif
 
     /* osql prefault work for this transaction is useless from now on: the
-       block processor reads the pages itself, and a prefault lookup would
-       wait for its page locks until the commit */
+       block processor reads the pages itself, so a lookahead request that
+       runs now would come too late */
     if (iq->osql_step_ix)
-        XCHANGE32(gbl_osqlpf_step[*(iq->osql_step_ix)].applying, 1);
+        osqlpf_slot_applying(iq->osql_step_ix);
 
     /* go through each record */
     rc = bdb_temp_table_first(thedb->bdb_env, dbc, bdberr);

@@ -827,6 +827,7 @@ typedef struct dbtable {
     /* osqlpf_skip_cached_ix: per index, prefault lookups in a row that found
        their pages cached (see osqlpfthdpool.c) */
     uint32_t osqlpf_ix_cached[MAXINDEX];
+    uint32_t osqlpf_ix_epoch; /* the counting's epoch the counts are from */
 } dbtable;
 
 struct dbview {
@@ -1771,8 +1772,6 @@ extern int gbl_ioqueue;
 extern int gbl_prefaulthelperthreads;
 
 extern int gbl_osqlpfault_threads;
-extern osqlpf_step *gbl_osqlpf_step;
-extern queue_type *gbl_osqlpf_stepq;
 
 extern int gbl_starttime;
 extern int gbl_early_blkseq_check;
