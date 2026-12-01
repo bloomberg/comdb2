@@ -82,9 +82,15 @@ static uint64_t auto_window; /* lookups << 32 | of which read a page */
 static uint64_t auto_flips;
 static uint32_t auto_last; /* the last window's share of lookups that read a page, in 1/100 % */
 
+/* berkdb counts the page reads of a thread (on by default) */
+static int osqlpf_reads_counted(void)
+{
+    return gbl_bb_berkdb_enable_thread_stats && __berkdb_read_alarm_ms;
+}
+
 static int osqlpf_auto_armed(void)
 {
-    return gbl_osqlpf_bp_keys_auto && gbl_bb_berkdb_enable_thread_stats && __berkdb_read_alarm_ms;
+    return gbl_osqlpf_bp_keys_auto && osqlpf_reads_counted();
 }
 
 /* a worker's key lookup is done: count it, and whether it read a page */
@@ -121,6 +127,56 @@ static void osqlpf_auto_count(int read)
     }
 }
 
+/* osqlpf_skip_cached_ix: an index whose last OSQLPF_IX_CACHED prefault
+ * lookups all found their pages cached gains nothing from them: its lookups
+ * are skipped, but for one in OSQLPF_IX_PROBE, until one reads a page. The
+ * count is per index of the table (db->osqlpf_ix_cached): below
+ * OSQLPF_IX_CACHED, the lookups in a row that read no page; from there on it
+ * also counts the skips, to pick the probes. Only workers that hold the
+ * schema lock and checked the table's version use it; a schema change that
+ * changes the table replaces it with a new one, counts at 0. Without the
+ * page read counts nothing is skipped. */
+int gbl_osqlpf_skip_cached_ix = 0;
+#define OSQLPF_IX_CACHED 64
+#define OSQLPF_IX_PROBE 16
+static uint64_t pf_ix_skipped, pf_ix_probes, pf_ix_cold;
+
+static int osqlpf_ix_counted(void)
+{
+    return gbl_osqlpf_skip_cached_ix && osqlpf_reads_counted();
+}
+
+/* a lookup of index ix was done: count it, and whether it read a page */
+static void osqlpf_ix_count(struct dbtable *db, int ix, int read)
+{
+    uint32_t *c = &db->osqlpf_ix_cached[ix];
+    uint32_t n = ATOMIC_LOAD32(*c);
+
+    if (read) {
+        if (n >= OSQLPF_IX_CACHED)
+            ATOMIC_ADD64(pf_ix_cold, 1);
+        if (n)
+            XCHANGE32(*c, 0);
+    } else if (n < OSQLPF_IX_CACHED) {
+        ATOMIC_ADD32(*c, 1);
+    }
+}
+
+/* skip a lookup of index ix: its pages were cached the last times */
+static int osqlpf_ix_skip(struct dbtable *db, int ix)
+{
+    uint32_t *c = &db->osqlpf_ix_cached[ix];
+
+    if (!osqlpf_ix_counted() || ATOMIC_LOAD32(*c) < OSQLPF_IX_CACHED)
+        return 0;
+    if (ATOMIC_ADD32(*c, 1) % OSQLPF_IX_PROBE == 0) { /* a probe */
+        ATOMIC_ADD64(pf_ix_probes, 1);
+        return 0;
+    }
+    ATOMIC_ADD64(pf_ix_skipped, 1);
+    return 1;
+}
+
 #define PF_LOAD(x) ((unsigned long long)ATOMIC_LOAD64(x))
 
 void osqlpf_stats(void)
@@ -144,6 +200,10 @@ void osqlpf_stats(void)
            "%llu, rows skipped: cache warm %llu\n",
            osqlpf_auto_armed() ? "armed" : "not armed", osqlpf_auto_armed() && ATOMIC_LOAD32(auto_warm) ? "off" : "on",
            ATOMIC_LOAD32(auto_last) / 100.0, PF_LOAD(auto_flips), PF_LOAD(pf_bpk_warm));
+    logmsg(LOGMSG_USER,
+           "osqlpf skip cached indexes %s, lookups skipped: index cached %llu, probes of a cached index %llu, "
+           "cached indexes that read a page again %llu\n",
+           osqlpf_ix_counted() ? "on" : "off", PF_LOAD(pf_ix_skipped), PF_LOAD(pf_ix_probes), PF_LOAD(pf_ix_cold));
     bdb_prefault_nolock_stats();
 }
 
@@ -444,9 +504,11 @@ static int osqlpf_queue_keys(osqlpf_rq_t *k, int first_ix, const void *oldrec, c
         k->len = ksz;
         o = oldrec && stag_ondisk_to_ix(db, ix, (char *)oldrec, (char *)k->key) != -1;
         n = newrec && stag_ondisk_to_ix(db, ix, (char *)newrec, kn) != -1;
-        if (o)
+        if (n && o && memcmp(k->key, kn, ksz) == 0)
+            n = 0; /* looked up once */
+        if (o && !osqlpf_ix_skip(db, ix))
             nq += osqlpf_submit_key(k, keep);
-        if (n && !(o && memcmp(k->key, kn, ksz) == 0)) {
+        if (n && !osqlpf_ix_skip(db, ix)) {
             memcpy(k->key, kn, ksz);
             nq += osqlpf_submit_key(k, keep);
         }
@@ -470,13 +532,14 @@ static void osqlpf_queue_op(int type, const struct osqlpf_tbl *tbl, unsigned lon
  * locks; a lookup that gives up on a page it reads is done with locks */
 int gbl_osqlpf_nolock_walk = 0;
 
-/* a worker's key lookup; with the switch armed, count whether it read a page */
+/* a worker's key lookup; with the switch armed or osqlpf_skip_cached_ix,
+   count whether it read a page */
 static int osqlpf_key_lookup(struct ireq *iq, int ix, void *key, int len)
 {
-    int fndrrn = 0, armed = osqlpf_auto_armed(), rc;
+    int fndrrn = 0, armed = osqlpf_auto_armed(), ixc = osqlpf_ix_counted(), rc, read;
     char fndkey[MAXKEYLEN + 1];
     unsigned long long genid = 0;
-    unsigned reads = armed ? bdb_get_thread_stats()->n_preads : 0;
+    unsigned reads = armed || ixc ? bdb_get_thread_stats()->n_preads : 0;
 
     ATOMIC_ADD64(pf_lookups, 1);
     rc = gbl_osqlpf_nolock_walk ? bdb_prefault_nolock_ix(iq->usedb->handle, ix, key, len) : 1;
@@ -484,8 +547,13 @@ static int osqlpf_key_lookup(struct ireq *iq, int ix, void *key, int len)
         rc = ix_find_prefault(iq, ix, key, len, fndkey, &fndrrn, &genid, NULL, NULL, 0);
     else /* the leaf was read, or the table lock was refused */
         rc = rc == 0 ? IX_FND : ERR_INTERNAL;
-    if (armed && is_good_ix_find_rc(rc)) /* not a lookup that gave up on a lock */
-        osqlpf_auto_count(bdb_get_thread_stats()->n_preads != reads);
+    if ((armed || ixc) && is_good_ix_find_rc(rc)) { /* not a lookup that gave up on a lock */
+        read = bdb_get_thread_stats()->n_preads != reads;
+        if (armed)
+            osqlpf_auto_count(read);
+        if (ixc)
+            osqlpf_ix_count(iq->usedb, ix, read);
+    }
     return rc;
 }
 
