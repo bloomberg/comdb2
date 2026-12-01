@@ -106,6 +106,10 @@ int main(int argc, char **argv)
 
     setvbuf(stdout, NULL, _IOLBF, 0);
 
+    /* After the 20s sleep the server's backed-off retransmit can take >5s to arrive;
+       a dropped connection still fails fast, so a longer read timeout keeps the test valid. */
+    setenv("COMDB2_CONFIG_SOCKET_TIMEOUT", "60000", 1);
+
     if (conf != NULL) {
         cdb2_set_comdb2db_config(conf);
         tier = "default";
