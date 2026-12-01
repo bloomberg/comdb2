@@ -59,6 +59,7 @@
 #include "genid.h"
 #include "bdb_fetch.h"
 #include "logmsg.h"
+#include <dbinc/bt_nolock.h>
 
 extern int gbl_rowlocks;
 extern int gbl_test_blob_race;
@@ -2159,6 +2160,28 @@ void bdb_prefault_locker_free(void)
     prefault_locker_env = NULL;
 }
 
+/* Make the thread's prefault locker if it has none: 0, or -1 */
+static int prefault_locker_get(DB_ENV *dbenv)
+{
+    /* The kept id belongs to prefault_locker_env.  All tables share one
+       environment for the life of the process, so this only guards against
+       a change that is not expected; the old id is dropped rather than
+       freed because its environment may already be closed */
+    if (prefault_locker_env != dbenv)
+        prefault_lockerid = 0;
+    /* A prefault lookup is advisory: it gives up on a lock it would wait
+       for (the page is in use, so likely cached already) rather than join a
+       deadlock cycle with the block processors */
+    if (!prefault_lockerid) {
+        if (dbenv->lock_id_flags(dbenv, &prefault_lockerid, DB_LOCK_ID_LOWPRI | DB_LOCK_ID_NOWAIT) != 0) {
+            prefault_lockerid = 0;
+            return -1;
+        }
+        prefault_locker_env = dbenv;
+    }
+    return 0;
+}
+
 static int bdb_fetch_prefault_int(
     int return_dta, int direction, int lookahead, bdb_state_type *bdb_state,
     void *ix, int ixnum, int ixlen, void *lastix, int lastrrn,
@@ -2173,23 +2196,9 @@ static int bdb_fetch_prefault_int(
     int llrc;
     int gaveup;
 
-    /* The kept id belongs to prefault_locker_env.  All tables share one
-       environment for the life of the process, so this only guards against
-       a change that is not expected; the old id is dropped rather than
-       freed because its environment may already be closed */
-    if (prefault_locker_env != dbenv)
-        prefault_lockerid = 0;
-    /* A prefault lookup is advisory: it gives up on a lock it would wait
-       for (the page is in use, so likely cached already) rather than join a
-       deadlock cycle with the block processors */
-    if (!prefault_lockerid) {
-        rc = dbenv->lock_id_flags(dbenv, &prefault_lockerid, DB_LOCK_ID_LOWPRI | DB_LOCK_ID_NOWAIT);
-        if (rc != 0) {
-            prefault_lockerid = 0;
-            *bdberr = BDBERR_MISC;
-            return -1;
-        }
-        prefault_locker_env = dbenv;
+    if (prefault_locker_get(dbenv) != 0) {
+        *bdberr = BDBERR_MISC;
+        return -1;
     }
 
     rc = bdb_lock_table_read_fromlid(bdb_state, prefault_lockerid);
@@ -2219,6 +2228,86 @@ static int bdb_fetch_prefault_int(
 
     return llrc;
 }
+
+/* Results of bdb_prefault_nolock_ix, by BT_NOLOCK_*, for `stat prefault` */
+static uint64_t prefault_nolock[BT_NOLOCK_NRESULTS];
+
+/* The prefetch of a key of index ixnum (ixlen bytes of ix): bring the leaf
+ * where it is, or would be, into the buffer pool, without page locks
+ * (__bam_nolock_touch).  Under the table lock, which it gives up on as the
+ * prefault lookups do.  0 if it did, -1 if it gave up on the table lock,
+ * else the reason the descent gave up (BT_NOLOCK_*): the caller then looks
+ * the key up with page locks. */
+int bdb_prefault_nolock_ix(bdb_state_type *bdb_state, int ixnum, const void *ix, int ixlen)
+{
+    DB_ENV *dbenv = bdb_state->dbenv;
+    DB_LOCKREQ request;
+    DBT key;
+    int rc;
+
+    if (ixnum < 0 || ixnum >= bdb_state->numix || ixlen < 0 || ixlen > bdb_state->ixlen[ixnum])
+        return BT_NOLOCK_UNSUPPORTED;
+
+    BDB_READLOCK("bdb_prefault_nolock_ix");
+    if (prefault_locker_get(dbenv) != 0) {
+        BDB_RELLOCK();
+        return -1;
+    }
+    rc = -1;
+    if (bdb_lock_table_read_fromlid(bdb_state, prefault_lockerid) == 0) {
+        memset(&key, 0, sizeof(key));
+        key.data = (void *)ix;
+        key.size = ixlen;
+        rc = __bam_nolock_touch(bdb_state->dbp_ix[ixnum], &key);
+        ATOMIC_ADD64(prefault_nolock[rc], 1);
+    }
+    memset(&request, 0, sizeof(request));
+    request.op = DB_LOCK_PUT_ALL;
+    dbenv->lock_vec(dbenv, prefault_lockerid, 0, &request, 1, NULL);
+    /* as in bdb_fetch_prefault_int */
+    if (rc < 0) {
+        ATOMIC_ADD64(gbl_prefault_lock_giveups, 1);
+        bdb_prefault_locker_free();
+    }
+    BDB_RELLOCK();
+    return rc;
+}
+
+void bdb_prefault_nolock_stats(void)
+{
+    logmsg(LOGMSG_USER,
+           "osqlpf key lookups without page locks %llu, given up for a lookup with locks: page not found %llu, "
+           "unexpected page %llu, bad entry %llu, not supported %llu\n",
+           (unsigned long long)ATOMIC_LOAD64(prefault_nolock[BT_NOLOCK_OK]),
+           (unsigned long long)ATOMIC_LOAD64(prefault_nolock[BT_NOLOCK_NOPAGE]),
+           (unsigned long long)ATOMIC_LOAD64(prefault_nolock[BT_NOLOCK_BADPAGE]),
+           (unsigned long long)ATOMIC_LOAD64(prefault_nolock[BT_NOLOCK_BADENTRY]),
+           (unsigned long long)ATOMIC_LOAD64(prefault_nolock[BT_NOLOCK_UNSUPPORTED]));
+}
+
+#ifdef COMDB2_TEST
+/* Test only: __bam_nolock_fuzz on each index and data file of the table */
+void bdb_prefault_nolock_fuzz(bdb_state_type *bdb_state, int iters, unsigned seed)
+{
+    uint64_t res[BT_NOLOCK_NRESULTS] = {0};
+    int i, nfiles = 0;
+
+    BDB_READLOCK("bdb_prefault_nolock_fuzz");
+    for (i = 0; i < bdb_state->numix + bdb_state->attr->dtastripe; i++) {
+        DB *dbp = i < bdb_state->numix ? bdb_state->dbp_ix[i] : bdb_state->dbp_data[0][i - bdb_state->numix];
+        if (__bam_nolock_fuzz(dbp, iters, seed + i, res) == 0)
+            nfiles++;
+    }
+    BDB_RELLOCK();
+    logmsg(LOGMSG_USER,
+           "nolock fuzz %s: files %d, pages %llu: child followed %llu (not found %llu), unexpected page %llu, bad "
+           "entry %llu, not supported %llu\n",
+           bdb_state->name, nfiles, (unsigned long long)(res[0] + res[2] + res[3] + res[4]),
+           (unsigned long long)res[BT_NOLOCK_OK], (unsigned long long)res[BT_NOLOCK_NOPAGE],
+           (unsigned long long)res[BT_NOLOCK_BADPAGE], (unsigned long long)res[BT_NOLOCK_BADENTRY],
+           (unsigned long long)res[BT_NOLOCK_UNSUPPORTED]);
+}
+#endif
 
 /* wrapper that handles making a temp transaction when needed */
 static int bdb_fetch_int(int return_dta, int direction, int lookahead,

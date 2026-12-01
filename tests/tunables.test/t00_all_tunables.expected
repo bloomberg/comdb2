@@ -701,6 +701,7 @@
 (name='osqlpf_bp_keys_auto_off_pct', description='osqlpf_bp_keys_auto turns key prefetch off when fewer than this percentage of the key lookups of a window read a page from disk. (Default: 1)', type='DOUBLE', value='1', read_only='N')
 (name='osqlpf_bp_keys_auto_on_pct', description='osqlpf_bp_keys_auto turns key prefetch back on when more than this percentage of the key lookups of a window read a page from disk. (Default: 3)', type='DOUBLE', value='3', read_only='N')
 (name='osqlpf_bp_keys_auto_window', description='Number of key lookups osqlpf_bp_keys_auto counts before each decision. (Default: 1024)', type='INTEGER', value='1024', read_only='N')
+(name='osqlpf_nolock_walk', description='Key lookups of the osql prefault threads only bring the leaf page of the key into the cache, through the btree without page locks; a lookup that gives up on a page it reads is done with locks. (Default: off)', type='BOOLEAN', value='OFF', read_only='N')
 (name='osqlpfaultpool.dump_on_full', description='Dump status on full queue.', type='BOOLEAN', value='OFF', read_only='N')
 (name='osqlpfaultpool.exit_on_error', description='Exit on pthread error.', type='BOOLEAN', value='ON', read_only='N')
 (name='osqlpfaultpool.linger', description='Thread linger time (in seconds).', type='INTEGER', value='10', read_only='N')

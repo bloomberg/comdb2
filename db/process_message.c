@@ -65,6 +65,7 @@ extern int __berkdb_read_alarm_ms;
 #include "reverse_conn.h"
 #include "phys_rep.h"
 #include "disttxn.h"
+#include "bdb_fetch.h"
 #include "fdb_fend.h"
 #include "rtcpu.h"
 #include "machcache.h"
@@ -1036,6 +1037,34 @@ clipper_usage:
             }
             tok = segtok(line, lline, &st, &ltok);
         }
+#ifdef COMDB2_TEST
+    } else if (tokcmp(tok, ltok, "osqlpf_nolock_fuzz") == 0) {
+        /* osqlpf_nolock_fuzz <table> [iterations [seed]]: run the page step
+           of the osql prefault descent without page locks on damaged copies
+           of the interior pages of the table */
+        char table[MAXTABLELEN];
+        struct dbtable *db;
+        int iters = 100000, seed = 1;
+
+        tok = segtok(line, lline, &st, &ltok);
+        if (ltok == 0) {
+            logmsg(LOGMSG_ERROR, "expected table name\n");
+            return -1;
+        }
+        tokcpy0(tok, ltok, table, sizeof(table));
+        tok = segtok(line, lline, &st, &ltok);
+        if (ltok > 0)
+            iters = toknum(tok, ltok);
+        tok = segtok(line, lline, &st, &ltok);
+        if (ltok > 0)
+            seed = toknum(tok, ltok);
+        rdlock_schema_lk();
+        if ((db = get_dbtable_by_name(table)) == NULL)
+            logmsg(LOGMSG_ERROR, "unknown table '%s'\n", table);
+        else
+            bdb_prefault_nolock_fuzz(db->handle, iters, seed);
+        unlock_schema_lk();
+#endif
     } else if (tokcmp(tok, ltok, "pfrmtof") == 0) {
         if (!gbl_pfaultrmt) {
            logmsg(LOGMSG_USER, "remote pfault already switched off for dtastripe\n");
