@@ -524,7 +524,6 @@ static int prepare_timepart_retention(bpfunc_t *tp)
 static int exec_set_skipscan(void *tran, bpfunc_t *func, struct errstat *err)
 {
     BpfuncAnalyzeCoverage *cov_f = func->arg->an_cov;
-    int bdberr;
     int rc;
 
     if (cov_f->newvalue == 1) //enable skipscan means clear llmeta entry
@@ -533,10 +532,19 @@ static int exec_set_skipscan(void *tran, bpfunc_t *func, struct errstat *err)
         const char *value = "true";
         rc = bdb_set_table_parameter(tran, cov_f->tablename, "disableskipscan", value);
     }
-    if (!rc)
-        bdb_llog_analyze(thedb->bdb_env, 1, &bdberr);
     if (rc)
         errstat_set_rcstrf(err, rc, "%s failed", __func__);
+    return rc;
+}
+
+/* Replicants reload disableskipscan on the scdone; logging it before the
+ * llmeta write commits lets them read the stale value. */
+static int success_set_skipscan(void *tran, bpfunc_t *func, struct errstat *err)
+{
+    int bdberr = 0;
+    int rc = bdb_llog_analyze(thedb->bdb_env, 1, &bdberr);
+    if (rc)
+        errstat_set_rcstrf(err, rc, "%s -- bdb_llog_analyze rc:%d bdberr:%d", __func__, rc, bdberr);
     return rc;
 }
 
@@ -658,6 +666,7 @@ static int prepare_methods(bpfunc_t *func, bpfunc_info *info)
 
     case BPFUNC_SET_SKIPSCAN:
         func->exec = exec_set_skipscan;
+        func->success = success_set_skipscan;
         break;
 
     case BPFUNC_DELETE_FROM_SC_HISTORY:
