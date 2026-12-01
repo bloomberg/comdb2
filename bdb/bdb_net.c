@@ -707,14 +707,14 @@ void bdb_rwh_mark_blobs(bdb_state_type *bdb_state, unsigned long long genid, uns
             __memp_rwh_mark_op(dbp->fileid, rwh_blob[i].pgno);
 }
 
-/* Send n (UFID, pgno) pairs (wire format) to another replica as one UDP prefault packet */
-static int send_write_hints_peer(bdb_state_type *bdb_state, const char *host, const uint8_t *buf, int n)
+/* Send n (UFID, pgno) pairs (wire format) to host as one packet of the given type */
+static int send_ufid_pairs(bdb_state_type *bdb_state, const char *host, int type, const uint8_t *buf, int n)
 {
     ack_info *info;
 
     new_ack_info(info, n * UDP_PREFAULT_UFID_LEN, bdb_state->repinfo->myhost);
     memcpy(ack_info_data(info), buf, n * UDP_PREFAULT_UFID_LEN);
-    info->type = USER_TYPE_UDP_PREFAULT_UFID;
+    info->type = type;
     return udp_send(bdb_state, info, host);
 }
 
@@ -726,36 +726,29 @@ static int send_write_hints(bdb_state_type *bdb_state, const uint8_t *buf, int n
     repinfo_type *repinfo = bdb_state->repinfo;
     const char *master = repinfo->master_host;
     const char *hosts[REPMAX];
-    ack_info *info;
     int i, nhosts, npeers;
 
     if (!gbl_rep_write_hints || master == repinfo->myhost || master == db_eid_invalid || master == NULL)
         return -1;
-    npeers = 0;
-    nhosts = net_get_all_nodes_connected(repinfo->netinfo, hosts);
-    for (i = 0; i < nhosts; i++) {
-        if (hosts[i] != master)
-            hosts[npeers++] = hosts[i];
-    }
-    new_ack_info(info, n * UDP_PREFAULT_UFID_LEN, repinfo->myhost);
-    memcpy(ack_info_data(info), buf, n * UDP_PREFAULT_UFID_LEN);
-    info->type = USER_TYPE_REP_WRITE_HINTS;
-    if (udp_send(bdb_state, info, master) > 0)
+    if (send_ufid_pairs(bdb_state, master, USER_TYPE_REP_WRITE_HINTS, buf, n) > 0)
         ATOMIC_ADD64(rwh_sent, 1);
     else
         ATOMIC_ADD64(rwh_notsent, 1);
-    if (npeers == 0)
-        return 0;
 
-    ATOMIC_ADD64(rwh_peer_stmts, 1);
-    for (i = 0; i < npeers; i++) {
-        if (send_write_hints_peer(bdb_state, hosts[i], buf, n) > 0) {
+    nhosts = net_get_all_nodes_connected(repinfo->netinfo, hosts);
+    for (i = npeers = 0; i < nhosts; i++) {
+        if (hosts[i] == master)
+            continue;
+        npeers++;
+        if (send_ufid_pairs(bdb_state, hosts[i], USER_TYPE_UDP_PREFAULT_UFID, buf, n) > 0) {
             ATOMIC_ADD64(rwh_peer_packets, 1);
             ATOMIC_ADD64(rwh_peer_pages, n);
         } else {
             ATOMIC_ADD64(rwh_peer_failed, 1);
         }
     }
+    if (npeers)
+        ATOMIC_ADD64(rwh_peer_stmts, 1);
     return 0;
 }
 

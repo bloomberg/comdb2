@@ -61,7 +61,6 @@
 #include "memory_sync.h"
 
 extern int gbl_reorder_idx_writes;
-extern pthread_mutex_t osqlpf_mutex;
 extern uint32_t gbl_max_time_per_txn_ms;
 
 struct blocksql_tran {
@@ -418,11 +417,7 @@ void osql_bplog_close(blocksql_tran_t **ptran)
     Pthread_mutex_destroy(&tran->store_mtx);
 
     if (tran->osql_step_ix) {
-        XCHANGE64(gbl_osqlpf_step[*tran->osql_step_ix].rqid, 0);
-        XCHANGE32(gbl_osqlpf_step[*tran->osql_step_ix].applying, 0);
-        Pthread_mutex_lock(&osqlpf_mutex);
-        queue_add(gbl_osqlpf_stepq, tran->osql_step_ix);
-        Pthread_mutex_unlock(&osqlpf_mutex);
+        osqlpf_slot_put(tran->osql_step_ix);
         tran->osql_step_ix = NULL;
     }
 
