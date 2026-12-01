@@ -40,6 +40,10 @@
 #include "dbinc/mp.h"
 #include "dbinc/bt_nolock.h"
 
+/* set while a btree page is read: __memp_fget sends the prefault hint of a
+ * leaf it reads from disk (bt_cursor.c) */
+extern __thread DB *prefault_dbp;
+
 #ifdef COMDB2_TEST
 #include <stdlib.h>
 #include <unistd.h>
@@ -199,6 +203,7 @@ __bam_nolock_touch(dbp, key)
 	const DBT *key;
 {
 	BTREE *t;
+	DB *saved_dbp;
 	DB_MPOOLFILE *mpf;
 	PAGE *h;
 	db_pgno_t pg;
@@ -210,6 +215,10 @@ __bam_nolock_touch(dbp, key)
 	if (dbp->type != DB_BTREE || t->bt_compare != __bam_defcmp)
 		return (BT_NOLOCK_UNSUPPORTED);
 
+	/* as the cursor does, so a leaf read from disk sends its hint */
+	saved_dbp = prefault_dbp;
+	prefault_dbp = dbp;
+
 	/*
 	 * Each child must be one level below its parent, so the descent
 	 * ends within MAXBTREELEVEL pages whatever it reads.
@@ -217,19 +226,23 @@ __bam_nolock_touch(dbp, key)
 	pg = t->bt_root;
 	level = 0;
 	for (;;) {
-		if (__memp_fget(mpf, &pg, 0, &h) != 0)
-			return (BT_NOLOCK_NOPAGE);
+		if (__memp_fget(mpf, &pg, 0, &h) != 0) {
+			ret = BT_NOLOCK_NOPAGE;
+			break;
+		}
 		if (level == LEAFLEVEL || (level == 0 && nl_is_leaf(h))) {
 			ret = nl_is_leaf(h) ? BT_NOLOCK_OK : BT_NOLOCK_BADPAGE;
 			(void)__memp_fput(mpf, h, 0);
-			return (ret);
+			break;
 		}
 		ret = nl_child(dbp, h, level, key, &pg, &lvl);
 		(void)__memp_fput(mpf, h, 0);
 		if (ret != 0)
-			return (ret);
+			break;
 		level = lvl - 1;
 	}
+	prefault_dbp = saved_dbp;
+	return (ret);
 }
 
 #ifdef COMDB2_TEST
