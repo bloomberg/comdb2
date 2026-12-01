@@ -77,3 +77,9 @@ select value from comdb2_tunables where name = 'max_query_fingerprints'
 put tunable 'max_query_fingerprints' 2000;
 select value from comdb2_tunables where name = 'max_query_fingerprints'
 
+# Test 'elect_vote_trailer'
+select value from comdb2_tunables where name = 'elect_vote_trailer'
+put tunable 'elect_vote_trailer' 0;
+select value from comdb2_tunables where name = 'elect_vote_trailer'
+put tunable 'elect_vote_trailer' 1;
+select value from comdb2_tunables where name = 'elect_vote_trailer'
