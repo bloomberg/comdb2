@@ -1136,12 +1136,15 @@ extern pthread_mutex_t rep_queue_lock;
 extern void send_master_req(DB_ENV *dbenv, const char *func, int line);
 extern int gbl_recovery_ckp;
 extern int gbl_match_on_ckp;
+extern int gbl_elect_vote_trailer;
 
+/* Find the last gen-bearing commit (or ckp); set_gen lets it raise rep->gen as well */
 static int
-__retrieve_logged_generation_commitlsn(dbenv, lsn, gen)
+__retrieve_logged_generation_commitlsn(dbenv, lsn, gen, set_gen)
 	DB_ENV *dbenv;
 	DB_LSN *lsn;
 	u_int32_t *gen;
+	int set_gen;
 {
 	DBT rec;
 	DB_LOGC *logc;
@@ -1221,7 +1224,7 @@ __retrieve_logged_generation_commitlsn(dbenv, lsn, gen)
 		MUTEX_LOCK(dbenv, db_rep->rep_mutexp);
 		rep->committed_lsn = *lsn = curlsn;
 		rep->committed_gen = *gen = txn_ckp_args->rep_gen;
-		if (rep->gen < rep->committed_gen) {
+		if (set_gen && rep->gen < rep->committed_gen) {
 			__rep_set_gen(dbenv, __func__, __LINE__, rep->committed_gen);
 			__rep_set_log_gen(dbenv, __func__, __LINE__, rep->gen);
 		}
@@ -1235,7 +1238,7 @@ __retrieve_logged_generation_commitlsn(dbenv, lsn, gen)
 		MUTEX_LOCK(dbenv, db_rep->rep_mutexp);
 		rep->committed_lsn = *lsn = curlsn;
 		rep->committed_gen = *gen = txn_gen_args->generation;
-		if (rep->gen < rep->committed_gen) {
+		if (set_gen && rep->gen < rep->committed_gen) {
 			__rep_set_gen(dbenv, __func__, __LINE__, rep->committed_gen);
 			__rep_set_log_gen(dbenv, __func__, __LINE__, rep->gen);
 		}
@@ -1250,7 +1253,7 @@ __retrieve_logged_generation_commitlsn(dbenv, lsn, gen)
 		MUTEX_LOCK(dbenv, db_rep->rep_mutexp);
 		rep->committed_lsn = *lsn = curlsn;
 		rep->committed_gen = *gen = txn_dist_prepare_args->generation;
-		if (rep->gen < rep->committed_gen)
+		if (set_gen && rep->gen < rep->committed_gen)
 			__rep_set_gen(dbenv, __func__, __LINE__, rep->committed_gen);
 		MUTEX_UNLOCK(dbenv, db_rep->rep_mutexp);
 		__os_free(dbenv, txn_dist_prepare_args);
@@ -1263,7 +1266,7 @@ __retrieve_logged_generation_commitlsn(dbenv, lsn, gen)
 		MUTEX_LOCK(dbenv, db_rep->rep_mutexp);
 		rep->committed_lsn = *lsn = curlsn;
 		rep->committed_gen = *gen = txn_rl_args->generation;
-		if (rep->gen < rep->committed_gen) {
+		if (set_gen && rep->gen < rep->committed_gen) {
 			__rep_set_gen(dbenv, __func__, __LINE__, rep->committed_gen);
 			__rep_set_log_gen(dbenv, __func__, __LINE__, rep->gen);
 		}
@@ -1277,7 +1280,7 @@ __retrieve_logged_generation_commitlsn(dbenv, lsn, gen)
 		MUTEX_LOCK(dbenv, db_rep->rep_mutexp);
 		rep->committed_lsn = *lsn = curlsn;
 		rep->committed_gen = *gen = txn_dist_commit_args->generation;
-		if (rep->gen < rep->committed_gen)
+		if (set_gen && rep->gen < rep->committed_gen)
 			__rep_set_gen(dbenv, __func__, __LINE__, rep->committed_gen);
 		MUTEX_UNLOCK(dbenv, db_rep->rep_mutexp);
 		__os_free(dbenv, txn_dist_commit_args);
@@ -1305,11 +1308,12 @@ __rep_elect(dbenv, nsites, priority, timeout, newgen, already_master, eidp)
 	char **eidp;
 {
 	DB_LOG *dblp;
-	DB_LSN lsn = {0};
+	DB_LSN lsn = {0}, end_lsn, clsn = {0};
 	DB_REP *db_rep;
 	REP *rep;
+	REP_VOTE_TRAILER trailer, *trailerp = NULL;
 	int done, in_progress, ret, tiebreaker, use_committed_gen, send_vote2, selfwin = 0, nvoters;
-	u_int32_t egen, committed_gen = 0, orig_tally, pid, sec, usec, mreq_timeout;
+	u_int32_t egen, committed_gen = 0, cgen = 0, orig_tally, pid, sec, usec, mreq_timeout;
 	char *send_vote, *early_vote2;
 
 	*already_master = 0;
@@ -1334,9 +1338,13 @@ __rep_elect(dbenv, nsites, priority, timeout, newgen, already_master, eidp)
 	rep = db_rep->region;
 	dblp = dbenv->lg_handle;
 
-	/* This sets 'use_committed_gen' and feature-tests simultaneously */
-	if ((use_committed_gen = dbenv->attr.elect_highest_committed_gen))
-		__retrieve_logged_generation_commitlsn(dbenv, &lsn, &committed_gen);
+	/* The vote trailer needs the committed lsn whatever the attribute; only the attribute uses it for the vote */
+	use_committed_gen = dbenv->attr.elect_highest_committed_gen;
+	__retrieve_logged_generation_commitlsn(dbenv, &clsn, &cgen, use_committed_gen);
+	if (use_committed_gen) {
+		lsn = clsn;
+		committed_gen = cgen;
+	}
 
 	if (lsn.file == 0)
 	{
@@ -1414,6 +1422,12 @@ restart:
 
 	nvoters = dbenv->rep_num_voters ? dbenv->rep_num_voters(dbenv) : 0;
 	Pthread_mutex_lock(&rep_candidate_lock);
+
+	/* The candidate-lock stops our log from moving, so this is our end-of-log for the vote */
+	R_LOCK(dbenv, &dblp->reginfo);
+	end_lsn = ((LOG *)dblp->reginfo.primary)->lsn;
+	R_UNLOCK(dbenv, &dblp->reginfo);
+
 	MUTEX_LOCK(dbenv, db_rep->rep_mutexp);
 
 	/* WAITSTART pushes us past point of no-return */
@@ -1429,6 +1443,21 @@ restart:
 	if (use_committed_gen)
 		lsn = rep->committed_lsn;
 
+	/* Always advertise the trailer (unless the debug tunable is off); an unknown commit is sent as 0 and ranks last */
+	trailerp = NULL;
+	if (gbl_elect_vote_trailer) {
+		memset(&trailer, 0, sizeof(trailer));
+		trailer.magic = REP_VOTE_TRAILER_MAGIC;
+		trailer.version = REP_VOTE_TRAILER_VERSION;
+		if (rep->committed_lsn.file != 0) {
+			trailer.committed_gen = rep->committed_gen;
+			trailer.committed_lsn = rep->committed_lsn;
+		}
+		/* A log record applied after end_lsn was read can't leave end below committed */
+		trailer.end_lsn = log_compare(&end_lsn, &trailer.committed_lsn) < 0 ? trailer.committed_lsn : end_lsn;
+		trailerp = &trailer;
+	}
+
 	static uint32_t last_egen = 0;
 
 	/* Assert a single vote per election generation */
@@ -1443,8 +1472,8 @@ restart:
 				"%s line %d rep-tally failed, lockdone\n", __func__, __LINE__);
 		goto lockdone;
 	}
-	__rep_cmp_vote(dbenv, rep, &rep->eid, rep->egen, &lsn, priority, 
-			rep->gen, rep->committed_gen, tiebreaker);
+	__rep_record_vote(dbenv, rep, &rep->eid, rep->egen, &lsn, priority,
+			rep->gen, rep->committed_gen, tiebreaker, trailerp);
 
 #ifdef DIAGNOSTIC
 	if (FLD_ISSET(dbenv->verbose, DB_VERB_REPLICATION))
@@ -1481,13 +1510,13 @@ restart:
 			"%s line %d broadcasting REP_GEN_VOTE1 to all with committed-gen=%d gen=%d egen=%d\n",
 			__func__, __LINE__, committed_gen, rep->gen, egen);
 		__rep_send_gen_vote(dbenv, &lsn, nsites, priority, tiebreaker,
-			egen, committed_gen, db_eid_broadcast, REP_GEN_VOTE1);
+			egen, committed_gen, db_eid_broadcast, REP_GEN_VOTE1, trailerp);
 	} else {
 		logmsg(LOGMSG_USER,
 			"%s line %d broadcasting REP_VOTE1 to all (committed-gen=0) gen=%d egen=%d\n",
 			__func__, __LINE__, rep->gen, egen);
 		__rep_send_vote(dbenv, &lsn, nsites, priority, tiebreaker, egen,
-			db_eid_broadcast, REP_VOTE1);
+			db_eid_broadcast, REP_VOTE1, trailerp);
 	}
 
 	/* Phase 1 ended on our own vote1, so vote for the winner now as the VOTE1 handler would */
@@ -1496,10 +1525,10 @@ restart:
 			__func__, __LINE__, early_vote2, egen);
 		if (use_committed_gen)
 			__rep_send_gen_vote(dbenv, NULL, 0, 0, 0, egen,
-				committed_gen, early_vote2, REP_GEN_VOTE2);
+				committed_gen, early_vote2, REP_GEN_VOTE2, NULL);
 		else
 			__rep_send_vote(dbenv, NULL, 0, 0, 0, egen,
-				early_vote2, REP_VOTE2);
+				early_vote2, REP_VOTE2, NULL);
 	}
 
 	ret = __rep_wait(dbenv, timeout, eidp, newgen, egen, REP_F_EPHASE1);
@@ -1631,14 +1660,14 @@ restart:
 						"with committed-gen=%d gen=%d egen=%d\n", __func__, __LINE__,
 						send_vote, committed_gen, rep->gen, egen);
 				__rep_send_gen_vote(dbenv, NULL, 0, 0, 0, egen,
-					committed_gen, send_vote, REP_GEN_VOTE2);
+					committed_gen, send_vote, REP_GEN_VOTE2, NULL);
 			} else {
 				logmsg(LOGMSG_USER,
 						"%s line %d sending REP_VOTE2 to %s "
 						"(committed-gen=0) gen=%d egen=%d\n", __func__, __LINE__,
 						send_vote, rep->gen, egen);
 				__rep_send_vote(dbenv, NULL, 0, 0, 0, egen,
-					send_vote, REP_VOTE2);
+					send_vote, REP_VOTE2, NULL);
 			}
 		}
 phase2:

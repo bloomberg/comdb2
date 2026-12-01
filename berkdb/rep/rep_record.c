@@ -344,6 +344,25 @@ __rep_gen_vote_info_swap(vi)
 	M_32_SWAP(vi->tiebreaker);
 }
 
+/*
+ * __rep_vote_trailer_swap
+ *  Swap the bytes in a vote trailer from machines with different endianness
+ *
+ * PUBLIC: void __rep_vote_trailer_swap __P((REP_VOTE_TRAILER *tr));
+ */
+void
+__rep_vote_trailer_swap(tr)
+	REP_VOTE_TRAILER *tr;
+{
+	M_32_SWAP(tr->magic);
+	M_32_SWAP(tr->version);
+	M_32_SWAP(tr->committed_gen);
+	M_32_SWAP(tr->committed_lsn.file);
+	M_32_SWAP(tr->committed_lsn.offset);
+	M_32_SWAP(tr->end_lsn.file);
+	M_32_SWAP(tr->end_lsn.offset);
+}
+
 
 /*
  * __rep_control_swap
@@ -1170,6 +1189,8 @@ __rep_process_message(dbenv, control, rec, eidp, ret_lsnp, commit_gen, newgen, n
 	REP_VOTE_INFO *vi;
 	REP_GEN_VOTE_INFO *vig;
 	u_int32_t bytes, egen, committed_gen, flags, sendflags, gen, gbytes, rectype, type;
+	REP_VOTE_TRAILER vtr, *vtrp;
+	size_t vbase;
 	unsigned long long bytes_sent;
 	int check_limit, cmp, done, do_req, rc, starttime, endtime, tottime;
 	int match, old, recovering, ret, t_ret, sendtime;
@@ -2405,6 +2426,17 @@ rep_verify_err:if (logc != NULL && (t_ret = __log_c_close(logc)) != 0 &&
 					__func__, __LINE__, *eidp, rp->gen, vi_egen, rep->egen, vig->last_write_gen);
 		}
 
+		/* Newer builds append a trailer; older builds send exactly the struct */
+		vtrp = NULL;
+		vbase = (rp->rectype == REP_VOTE1) ? sizeof(REP_VOTE_INFO) : sizeof(REP_GEN_VOTE_INFO);
+		if (rec->size >= vbase + sizeof(vtr)) {
+			memcpy(&vtr, (u_int8_t *)rec->data + vbase, sizeof(vtr));
+			if (LOG_SWAPPED())
+				__rep_vote_trailer_swap(&vtr);
+			if (vtr.magic == REP_VOTE_TRAILER_MAGIC && vtr.version >= REP_VOTE_TRAILER_VERSION)
+				vtrp = &vtr;
+		}
+
 		nvoters = dbenv->rep_num_voters ? dbenv->rep_num_voters(dbenv) : 0;
 		Pthread_mutex_lock(&rep_candidate_lock);
 		MUTEX_LOCK(dbenv, db_rep->rep_mutexp);
@@ -2503,8 +2535,8 @@ rep_verify_err:if (logc != NULL && (t_ret = __log_c_close(logc)) != 0 &&
 		}
 #endif
 
-		__rep_cmp_vote(dbenv, rep, eidp, vi_egen, &rp->lsn, vi_priority,
-			rp->gen, vi_last_write_gen, vi_tiebreaker);
+		__rep_record_vote(dbenv, rep, eidp, vi_egen, &rp->lsn, vi_priority,
+			rp->gen, vi_last_write_gen, vi_tiebreaker, vtrp);
 		/*
 		 * If you get a vote and you're not in an election, we've
 		 * already recorded this vote.  But that is all we need
@@ -2563,14 +2595,14 @@ rep_verify_err:if (logc != NULL && (t_ret = __log_c_close(logc)) != 0 &&
 						__func__, __LINE__, master, committed_gen, rep->gen,
 						egen);
 				__rep_send_gen_vote(dbenv, NULL, 0, 0, 0, egen,
-					committed_gen, master, REP_GEN_VOTE2);
+					committed_gen, master, REP_GEN_VOTE2, NULL);
 			} else {
 				logmsg(LOGMSG_USER,
 						"%s line %d sending REP_VOTE2 to %s "
 						"(committed-gen=0) gen=%d egen=%d\n",
 						__func__, __LINE__, master, rep->gen, egen);
 				__rep_send_vote(dbenv, NULL, 0, 0, 0, egen,
-					master, REP_VOTE2);
+					master, REP_VOTE2, NULL);
 			}
 		} else {
 			MUTEX_UNLOCK(dbenv, db_rep->rep_mutexp);
@@ -7645,16 +7677,73 @@ __rep_tally(dbenv, rep, eid, countp, egen, vtoff, func, line)
 	return (0);
 }
 
+/* Every vote1 seen this election; the winner is re-picked over all of them. */
+struct elect_vote {
+	char *eid;
+	u_int32_t egen;
+	DB_LSN lsn;		/* lsn from the message header */
+	int priority;
+	u_int32_t gen;
+	u_int32_t committed_gen;	/* last_write_gen from a GEN_VOTE1, else 0 */
+	int tiebreaker;
+	int has_trailer;
+	REP_VOTE_TRAILER tr;
+};
+static struct elect_vote *elect_votes;
+static int elect_nvotes, elect_avotes;
+/* Leaf lock: __rep_elect_done can run without rep_mutexp */
+static pthread_mutex_t elect_votes_lk = PTHREAD_MUTEX_INITIALIZER;
+
 /*
- * __rep_cmp_vote --
- * PUBLIC: void __rep_cmp_vote __P((DB_ENV *, REP *, char**, u_int32_t, DB_LSN *,
- * PUBLIC:	 int, u_int32_t, u_int32_t, int));
+ * __rep_clear_votes --
+ *	Forget recorded votes.  Called with the db_rep mutex held.
  *
- * Compare incoming vote1 message on a client.  Called with the db_rep
- * mutex held.
+ * PUBLIC: void __rep_clear_votes __P((void));
  */
 void
-__rep_cmp_vote(dbenv, rep, eidp, egen, lsnp, priority, gen, committed_gen, tiebreaker)
+__rep_clear_votes(void)
+{
+	Pthread_mutex_lock(&elect_votes_lk);
+	elect_nvotes = 0;
+	Pthread_mutex_unlock(&elect_votes_lk);
+}
+
+/* Today's ordering: committed gen first only if our own attribute says so */
+static int
+__rep_legacy_vote_cmp(DB_ENV *dbenv, const struct elect_vote *a, const struct elect_vote *b)
+{
+	int cmp = 0;
+
+	if (dbenv->attr.elect_highest_committed_gen)
+		cmp = (int)(a->committed_gen - b->committed_gen);
+	if (cmp == 0)
+		cmp = log_compare(&a->lsn, &b->lsn);
+	return cmp;
+}
+
+/* Trailer ordering: committed gen, committed lsn, then end of log; the same on every node */
+static int
+__rep_trailer_vote_cmp(const struct elect_vote *a, const struct elect_vote *b)
+{
+	int cmp;
+
+	if (a->tr.committed_gen != b->tr.committed_gen)
+		return a->tr.committed_gen > b->tr.committed_gen ? 1 : -1;
+	if ((cmp = log_compare(&a->tr.committed_lsn, &b->tr.committed_lsn)) != 0)
+		return cmp;
+	return log_compare(&a->tr.end_lsn, &b->tr.end_lsn);
+}
+
+/*
+ * __rep_record_vote --
+ *	Record a vote1 and re-pick the winner over all votes this egen (trailer rule
+ *	if every vote has a trailer, else the old one).  Called with the db_rep mutex held.
+ *
+ * PUBLIC: void __rep_record_vote __P((DB_ENV *, REP *, char**, u_int32_t,
+ * PUBLIC:	 DB_LSN *, int, u_int32_t, u_int32_t, int, const REP_VOTE_TRAILER *));
+ */
+void
+__rep_record_vote(dbenv, rep, eidp, egen, lsnp, priority, gen, committed_gen, tiebreaker, trailer)
 	DB_ENV *dbenv;
 	REP *rep;
 	char **eidp;
@@ -7663,86 +7752,87 @@ __rep_cmp_vote(dbenv, rep, eidp, egen, lsnp, priority, gen, committed_gen, tiebr
 	int priority;
 	u_int32_t gen, committed_gen;
 	int tiebreaker;
+	const REP_VOTE_TRAILER *trailer;
 {
-	int cmp;
+	struct elect_vote *v, *best;
+	int i, cmp, all_trailers;
 
-	// if highest_committed_gen logic is enabled we should compare the lsn of the
-	// highest commit-record 
-	if (dbenv->attr.elect_highest_committed_gen) {
-		if ((cmp = committed_gen - rep->w_committed_gen) == 0) {
-			cmp = log_compare(lsnp, &rep->w_lsn);
+	/* Like the tally: one entry per voter, updated in place, cleared by __rep_elect_done */
+	Pthread_mutex_lock(&elect_votes_lk);
+	for (v = NULL, i = 0; i < elect_nvotes; i++) {
+		if (elect_votes[i].eid == *eidp) {
+			v = &elect_votes[i];
+			break;
 		}
 	}
-	else {
-		cmp = log_compare(lsnp, &rep->w_lsn);
-	}
-	/*
-	 * If we've seen more than one, compare us to the best so far.
-	 * If we're the first, make ourselves the winner to start.
-	 */
-	if (rep->sites > 1 && priority != 0) {
-		/*
-		 * LSN is primary determinant. Then priority if LSNs
-		 * are equal, then tiebreaker if both are equal.
-		 */
-				 if (cmp > 0 ||
-					 (cmp == 0 && (priority > rep->w_priority ||
-								   (priority == rep->w_priority &&
-				   (tiebreaker > rep->w_tiebreaker))))) {
-#ifdef DIAGNOSTIC
-			if (FLD_ISSET(dbenv->verbose, DB_VERB_REPLICATION))
-				__db_err(dbenv, "Accepting new vote");
-#endif
-			logmsg(LOGMSG_DEBUG,
-				"%s egen=%u gen=%u switching to new vote of %s from %s because "
-				"committed_gen=%u(vs %u) lsn=[%d][%d](vs [%d][%d]) priority=%d(vs %d) tiebreaker=%u (vs %u)\n",
-				__func__, egen, gen, *eidp, rep->winner, committed_gen,
-				rep->w_committed_gen, lsnp->file, lsnp->offset,
-				rep->w_lsn.file, rep->w_lsn.offset, priority,
-				rep->w_priority, tiebreaker, rep->w_tiebreaker);
-
-			rep->winner = *eidp;
-			rep->w_priority = priority;
-			rep->w_committed_gen = committed_gen;
-			rep->w_lsn = *lsnp;
-			rep->w_gen = gen;
-			rep->w_tiebreaker = tiebreaker;
-		} else {
-			logmsg(LOGMSG_DEBUG,
-				"%s egen=%u gen=%u keeping current vote of %s not %s because "
-				"committed_gen=%u(vs %u) lsn=[%d][%d](vs [%d][%d]) priority=%d(vs %d) tiebreaker=%u (vs %u)\n",
-				__func__, egen, gen, rep->winner, *eidp,
-				rep->w_committed_gen, committed_gen,
-				rep->w_lsn.file, rep->w_lsn.offset, lsnp->file,
-				lsnp->offset, rep->w_priority, priority, 
-				rep->w_tiebreaker, tiebreaker);
+	if (v == NULL) {
+		if (elect_nvotes == elect_avotes) {
+			int n = elect_avotes ? elect_avotes * 2 : 16;
+			struct elect_vote *nv = realloc(elect_votes, n * sizeof(*nv));
+			if (nv == NULL) {
+				Pthread_mutex_unlock(&elect_votes_lk);
+				logmsg(LOGMSG_ERROR, "%s: out of memory recording vote\n", __func__);
+				return;
+			}
+			elect_votes = nv;
+			elect_avotes = n;
 		}
-
-
-	} else if (rep->sites == 1) {
-		if (priority != 0) {
-			/* Make ourselves the winner to start. */
-			rep->winner = *eidp;
-			rep->w_priority = priority;
-			rep->w_committed_gen = committed_gen;
-			rep->w_gen = gen;
-			rep->w_lsn = *lsnp;
-			rep->w_tiebreaker = tiebreaker;
-			logmsg(LOGMSG_DEBUG,
-					"%s egen=%u gen=%u first vote %s committed_gen=%u lsn=[%d][%d] priority=%d tiebreaker=%u\n",
-					__func__, egen, gen, rep->winner, committed_gen, lsnp->file, lsnp->offset, priority, tiebreaker);
-		} else {
-			logmsg(LOGMSG_DEBUG,
-					"%s egen=%u first vote is db_eid_invalid because priority is 0\n", __func__, egen);
-			rep->winner = db_eid_invalid;
-			rep->w_priority = 0;
-			rep->w_committed_gen = 0;
-			rep->w_gen = 0;
-			ZERO_LSN(rep->w_lsn);
-			rep->w_tiebreaker = 0;
-		}
+		v = &elect_votes[elect_nvotes++];
 	}
-	return;
+	v->eid = *eidp;
+	v->egen = egen;
+	v->lsn = *lsnp;
+	v->priority = priority;
+	v->gen = gen;
+	v->committed_gen = committed_gen;
+	v->tiebreaker = tiebreaker;
+	v->has_trailer = (trailer != NULL);
+	if (trailer)
+		v->tr = *trailer;
+
+	all_trailers = 1;
+	for (i = 0; i < elect_nvotes; i++)
+		if (elect_votes[i].egen == egen && !elect_votes[i].has_trailer)
+			all_trailers = 0;
+
+	best = NULL;
+	for (i = 0; i < elect_nvotes; i++) {
+		v = &elect_votes[i];
+		/* Skip votes left from an earlier egen (ALIVE can raise egen without clearing them) */
+		if (v->priority == 0 || v->egen != egen)
+			continue;
+		if (best == NULL) {
+			best = v;
+			continue;
+		}
+		cmp = all_trailers ? __rep_trailer_vote_cmp(v, best) : __rep_legacy_vote_cmp(dbenv, v, best);
+		if (cmp > 0 || (cmp == 0 && (v->priority > best->priority ||
+			(v->priority == best->priority && v->tiebreaker > best->tiebreaker))))
+			best = v;
+	}
+
+	if (best == NULL) {
+		rep->winner = db_eid_invalid;
+		rep->w_priority = 0;
+		rep->w_committed_gen = 0;
+		rep->w_gen = 0;
+		ZERO_LSN(rep->w_lsn);
+		rep->w_tiebreaker = 0;
+	} else {
+		rep->winner = best->eid;
+		rep->w_priority = best->priority;
+		rep->w_gen = best->gen;
+		rep->w_tiebreaker = best->tiebreaker;
+		rep->w_committed_gen = all_trailers ? best->tr.committed_gen : best->committed_gen;
+		rep->w_lsn = all_trailers ? best->tr.committed_lsn : best->lsn;
+	}
+	i = elect_nvotes;
+	Pthread_mutex_unlock(&elect_votes_lk);
+	logmsg(LOGMSG_USER, "%s egen=%u vote from %s%s: %d votes, %s rule, winner %s "
+		"committed_gen=%u lsn=[%d][%d]\n", __func__, egen, *eidp,
+		trailer ? " (trailer)" : "", i, all_trailers ? "trailer" : "legacy",
+		rep->winner ? rep->winner : "(none)", rep->w_committed_gen,
+		rep->w_lsn.file, rep->w_lsn.offset);
 }
 
 /*

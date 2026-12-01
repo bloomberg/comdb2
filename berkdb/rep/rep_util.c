@@ -789,23 +789,45 @@ __rep_noarchive(dbenv)
 	return (F_ISSET(rep, REP_F_NOARCHIVE));
 }
 
+/* Debug: 0 makes this node send votes without a trailer, like an older build. */
+int gbl_elect_vote_trailer = 1;
+
+/* Copy the vote and the trailer (if any) into buf and point the dbt at it. */
+static void
+__rep_vote_add_trailer(DBT *vote_dbt, u_int8_t *buf, const REP_VOTE_TRAILER *trailer)
+{
+	REP_VOTE_TRAILER tr;
+
+	if (trailer == NULL)
+		return;
+	tr = *trailer;
+	if (LOG_SWAPPED())
+		__rep_vote_trailer_swap(&tr);
+	memcpy(buf, vote_dbt->data, vote_dbt->size);
+	memcpy(buf + vote_dbt->size, &tr, sizeof(tr));
+	vote_dbt->data = buf;
+	vote_dbt->size += sizeof(tr);
+}
+
 /*
  * __rep_send_vote
  *	Send this site's vote for the election.
  *
  * PUBLIC: void __rep_send_vote __P((DB_ENV *, DB_LSN *, int, int, int,
- * PUBLIC:	u_int32_t, char *, u_int32_t));
+ * PUBLIC:	u_int32_t, char *, u_int32_t, const REP_VOTE_TRAILER *));
  */
 void
-__rep_send_vote(dbenv, lsnp, nsites, pri, tiebreaker, egen, eid, vtype)
+__rep_send_vote(dbenv, lsnp, nsites, pri, tiebreaker, egen, eid, vtype, trailer)
 	DB_ENV *dbenv;
 	DB_LSN *lsnp;
 	char *eid;
 	int nsites, pri, tiebreaker;
 	u_int32_t egen, vtype;
+	const REP_VOTE_TRAILER *trailer;
 {
 	DBT vote_dbt;
 	REP_VOTE_INFO vi;
+	u_int8_t buf[sizeof(REP_VOTE_INFO) + sizeof(REP_VOTE_TRAILER)];
 
 	memset(&vi, 0, sizeof(vi));
 
@@ -820,6 +842,7 @@ __rep_send_vote(dbenv, lsnp, nsites, pri, tiebreaker, egen, eid, vtype)
 	memset(&vote_dbt, 0, sizeof(vote_dbt));
 	vote_dbt.data = &vi;
 	vote_dbt.size = sizeof(vi);
+	__rep_vote_add_trailer(&vote_dbt, buf, trailer);
 
 	(void)__rep_send_message(dbenv, eid, vtype, lsnp, &vote_dbt, 0, NULL);
 }
@@ -830,20 +853,22 @@ __rep_send_vote(dbenv, lsnp, nsites, pri, tiebreaker, egen, eid, vtype)
  *	Send this site's vote for the election.
  *
  * PUBLIC: void __rep_send_gen_vote __P((DB_ENV *, DB_LSN *, int, int, int,
- * PUBLIC:	u_int32_t, u_int32_t, char *, u_int32_t));
+ * PUBLIC:	u_int32_t, u_int32_t, char *, u_int32_t, const REP_VOTE_TRAILER *));
  */
 
 void
 __rep_send_gen_vote(dbenv, lsnp, nsites, pri, tiebreaker, egen, committed_gen,
-	eid, vtype)
+	eid, vtype, trailer)
 	DB_ENV *dbenv;
 	DB_LSN *lsnp;
 	char *eid;
 	int nsites, pri, tiebreaker;
 	u_int32_t egen, committed_gen, vtype;
+	const REP_VOTE_TRAILER *trailer;
 {
 	DBT vote_dbt;
 	REP_GEN_VOTE_INFO vi;
+	u_int8_t buf[sizeof(REP_GEN_VOTE_INFO) + sizeof(REP_VOTE_TRAILER)];
 
 	memset(&vi, 0, sizeof(vi));
 
@@ -859,6 +884,7 @@ __rep_send_gen_vote(dbenv, lsnp, nsites, pri, tiebreaker, egen, committed_gen,
 	memset(&vote_dbt, 0, sizeof(vote_dbt));
 	vote_dbt.data = &vi;
 	vote_dbt.size = sizeof(vi);
+	__rep_vote_add_trailer(&vote_dbt, buf, trailer);
 
 	(void)__rep_send_message(dbenv, eid, vtype, lsnp, &vote_dbt, 0, NULL);
 }
@@ -889,6 +915,7 @@ __rep_elect_done(dbenv, rep, egen, func, line)
 	F_CLR(rep, REP_F_EPHASE1 | REP_F_EPHASE2 | REP_F_TALLY);
 	rep->sites = 0;
 	rep->votes = 0;
+	__rep_clear_votes();
 	logmsg(LOGMSG_DEBUG, "%s called from %s line %d\n", __func__, func, line);
 	if (inelect) {
 		Pthread_mutex_lock(&gbl_rep_egen_lk);
