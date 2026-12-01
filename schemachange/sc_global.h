@@ -28,6 +28,9 @@ extern struct schema_change_type *sc_resuming;
 extern volatile int gbl_lua_version;
 extern int gbl_default_livesc;
 extern int gbl_debug_retro_resume_fail_shard;
+extern int gbl_debug_sc_seed_read_error;
+extern volatile int gbl_scabort_cancelling;
+extern int gbl_debug_scabort_cancel_delay_ms;
 extern int gbl_default_plannedsc;
 extern int gbl_default_sc_scanmode;
 

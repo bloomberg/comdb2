@@ -439,6 +439,11 @@ int start_schema_change_tran(struct ireq *iq, tran_type *trans)
 int start_schema_change(struct schema_change_type *s)
 {
     struct ireq *iq = NULL;
+    if (!s->resume && ATOMIC_LOAD32(gbl_scabort_cancelling)) {
+        sc_errf(s, "schema changes are blocked while .scabort cancels the interrupted ones\n");
+        free_schema_change_type(s);
+        return SC_CANT_SET_RUNNING;
+    }
     iq = (struct ireq *)calloc(1, sizeof(*iq));
     if (iq == NULL) {
         logmsg(LOGMSG_ERROR, "%s: failed to malloc ireq\n", __func__);

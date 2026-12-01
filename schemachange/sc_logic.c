@@ -1090,31 +1090,70 @@ extern const uint8_t *osqlcomm_scl_get(struct sc_list *scl,
         const uint8_t *p_buf, const uint8_t *p_buf_end);
 /* osqlblockproc.h/osqlsession.h pull in sqliteInt.h, which schemachange can't include */
 extern int resume_sc_multiddl_txn(sc_list_t *scl, hash_t *tables);
-extern void _sc_list_mark_over(sc_list_t *scl);
+extern int _sc_list_mark_over(sc_list_t *scl, const char *reason);
 extern void osql_resume_2pc_retry(uuid_t uuid);
 extern int osql_delete_sc_list_int(uuid_t uuid, tran_type *trans, const char *f, int l);
 
-/* scabort: cancel every interrupted schema change instead of resuming it;
- * the sc lists alone are not enough: a partition sc is stored once under the
- * partition name and only expanded into per shard sc-s when it runs */
-static void cancel_resume_all_tables(void)
+/* resume_sc_multiddl()'s scabort phases */
+#define SCABORT_RESUME_PREPARED 1 /* resume the prepared 2pc participants, before the cancel thread */
+#define SCABORT_CANCEL 2          /* cancel the rest, in the cancel thread */
+/* in 'tables': the uuid of an sc list resumed by SCABORT_RESUME_PREPARED */
+#define SCABORT_RESUMED_PREFIX "@"
+
+/* the scabort cancel thread gives up, leaving the marker to the next master,
+ * once it is not the master any more, or a downgrade or an upgrade waits for
+ * the bdb lock it holds */
+static int scabort_should_stop(void)
 {
-    for (int i = 0; i < thedb->num_dbs; ++i)
-        cancel_resume_schemachange(thedb->dbs[i]->tablename, SC_ABORT_MARKER_REASON);
+    return thedb->master != gbl_myhostname || bdb_lock_desired(thedb->bdb_env);
 }
 
-/* .scabort drops a pending sc_list; a prepared 2pc participant is left to its coordinator */
-static int abort_sc_list(sc_list_t *scl, hash_t *tables)
+/* scabort: cancel every interrupted schema change instead of resuming it;
+ * the sc lists alone are not enough: a partition sc is stored once under the
+ * partition name and only expanded into per shard sc-s when it runs.
+ * Tables in 'tables' belong to prepared 2pc schema changes, left to their
+ * coordinators.  Returns -1 if any cancel failed */
+static int cancel_resume_all_tables(hash_t *tables)
+{
+    int rc = 0;
+    for (int i = 0; i < thedb->num_dbs; ++i) {
+        if (scabort_should_stop())
+            return -1;
+        if (hash_find_readonly(tables, thedb->dbs[i]->tablename))
+            continue;
+        if (cancel_resume_schemachange(thedb->dbs[i]->tablename, SC_ABORT_MARKER_REASON) < 0)
+            rc = -1;
+    }
+    return rc;
+}
+
+/* .scabort drops a pending sc_list; a prepared 2pc participant is left to its
+ * coordinator.  SCABORT_RESUME_PREPARED resumes the prepared participants only,
+ * SCABORT_CANCEL cancels everything else */
+static int abort_sc_list(sc_list_t *scl, hash_t *tables, int scabort)
 {
     uuidstr_t us;
     comdb2uuidstr(scl->uuid, us);
+    int prepared = scl->dist && !scl->dist->is_coordinator && disttxn_is_prepared(scl->dist->dist_txnid);
+    char resumed[sizeof(SCABORT_RESUMED_PREFIX) + sizeof(us)];
+    snprintf(resumed, sizeof(resumed), "%s%s", SCABORT_RESUMED_PREFIX, us);
+    if (scabort == SCABORT_RESUME_PREPARED) {
+        if (!prepared)
+            return 0;
+        logmsg(LOGMSG_WARN, "%s: not cancelling prepared 2pc schema change %s, its coordinator %s decides\n", __func__,
+               us, scl->dist->coordinator_dbname);
+        if (!hash_find_readonly(tables, resumed)) {
+            char *name = strdup(resumed);
+            if (name)
+                hash_add(tables, name);
+        }
+        return resume_sc_multiddl_txn(scl, tables);
+    }
+    /* resumed before the cancel thread started, maybe not prepared any more */
+    if (prepared || hash_find_readonly(tables, resumed))
+        return 0;
     if (scl->dist) {
         if (!scl->dist->is_coordinator) {
-            if (disttxn_is_prepared(scl->dist->dist_txnid)) {
-                logmsg(LOGMSG_WARN, "%s: not cancelling prepared 2pc schema change %s, its coordinator %s decides\n",
-                       __func__, us, scl->dist->coordinator_dbname);
-                return resume_sc_multiddl_txn(scl, tables);
-            }
             /* without a prepare record it may still have voted: an operator's last resort */
             if (scl->dist->may_vote) {
                 logmsg(LOGMSG_ERROR,
@@ -1128,12 +1167,16 @@ static int abort_sc_list(sc_list_t *scl, hash_t *tables)
                        "%s: cancelling 2pc schema change %s, which never voted, without its coordinator %s\n", __func__,
                        us, scl->dist->coordinator_dbname);
             }
-            /* clear its per-table records */
-            _sc_list_mark_over(scl);
         }
-        /* tell a coordinator still collecting votes; past the votes it keeps its decision */
-        disttxn_ddl_resume_aborted(scl->dist);
     }
+    /* clear its per-table records first; on failure keep the sc_list, so the next master retries */
+    if (_sc_list_mark_over(scl, SC_ABORT_MARKER_REASON)) {
+        logmsg(LOGMSG_ERROR, "%s: failed to cancel schema change %s, keeping it\n", __func__, us);
+        return -1;
+    }
+    /* tell a coordinator still collecting votes; past the votes it keeps its decision */
+    if (scl->dist)
+        disttxn_ddl_resume_aborted(scl->dist);
     logmsg(LOGMSG_WARN, "%s: cancelling %sschema change %s\n", __func__, scl->dist ? "2pc " : "", us);
     return osql_delete_sc_list_int(scl->uuid, NULL, __func__, __LINE__);
 }
@@ -1170,10 +1213,16 @@ static int resume_sc_multiddl(int scabort, int only_2pc, hash_t *tables)
     logmsg(LOGMSG_DEBUG, "%s: found %d scl objects\n", __func__, num);
 
     for (i = 0; i < num; i++) {
+        if (scabort == SCABORT_CANCEL && scabort_should_stop()) {
+            rc = -1;
+            break;
+        }
         p_buf_key = keys[i];
         p_buf_key_end = p_buf_key + keylen;
         if (!osqlcomm_scl_get_key(&scl, p_buf_key, p_buf_key_end)) {
             /* .scabort drops it by its raw key */
+            if (scabort == SCABORT_RESUME_PREPARED)
+                continue;
             if (scabort) {
                 int bdberr = 0;
                 if (!bdb_llmeta_set_schema_change_list(NULL, (char *)p_buf_key, keylen, NULL, 0, &bdberr))
@@ -1199,6 +1248,8 @@ static int resume_sc_multiddl(int scabort, int only_2pc, hash_t *tables)
                     hash_add(tables, all);
             }
             /* .scabort drops it all the same */
+            if (scabort == SCABORT_RESUME_PREPARED)
+                continue;
             if (scabort && !osql_delete_sc_list_int(scl.uuid, NULL, __func__, __LINE__))
                 continue;
             rc = -1;
@@ -1208,7 +1259,7 @@ static int resume_sc_multiddl(int scabort, int only_2pc, hash_t *tables)
         }
 
         if (scabort) {
-            int arc = abort_sc_list(&scl, tables);
+            int arc = abort_sc_list(&scl, tables, scabort);
             sc_list_free(&scl);
             if (arc)
                 rc = arc;
@@ -1328,6 +1379,80 @@ static int free_sc_2pc_table(void *obj, void *arg)
     return 0;
 }
 
+struct scabort_cancel_arg {
+    hash_t *tables; /* of the prepared 2pc participants, left resuming */
+    char *abort_filename;
+};
+
+/* Cancels the interrupted schema changes for .scabort.  It holds the bdb lock
+ * throughout: a downgrade, or the upgrade of a re-election, waits for it, so
+ * there is never more than one; it gives up as soon as either wants the lock,
+ * keeping the marker for the next master.  New schema changes fail until it
+ * is done (gbl_scabort_cancelling) */
+static void *scabort_cancel_thd(void *p)
+{
+    struct scabort_cancel_arg *arg = p;
+    int rc;
+
+    comdb2_name_thread(__func__);
+    backend_thread_event(thedb, COMDB2_THR_EVENT_START);
+    bdb_get_readlock(thedb->bdb_env, 0, "scabort_cancel", __func__, __LINE__);
+    logmsg(LOGMSG_WARN, "%s: cancelling the schema changes interrupted with %s\n", __func__, arg->abort_filename);
+
+    for (int ms = 0; ms < gbl_debug_scabort_cancel_delay_ms && !scabort_should_stop(); ms += 100)
+        poll(NULL, 0, 100);
+
+    if (scabort_should_stop()) {
+        rc = -1;
+    } else {
+        rc = resume_sc_multiddl(SCABORT_CANCEL, 0, arg->tables);
+        /* shards of partition sc-s, and anything an unreadable sc list missed */
+        if (cancel_resume_all_tables(arg->tables))
+            rc = -1;
+    }
+    if (rc == 0)
+        remove_scabort_marker(arg->abort_filename);
+    else
+        logmsg(LOGMSG_ERROR, "%s: failed to cancel some schema changes, keeping %s for the next master\n", __func__,
+               arg->abort_filename);
+
+    /* before the bdb lock goes: a re-elected master sets it again */
+    XCHANGE32(gbl_scabort_cancelling, 0);
+    bdb_rellock(thedb->bdb_env, __func__, __LINE__);
+    backend_thread_event(thedb, COMDB2_THR_EVENT_DONE);
+
+    hash_for(arg->tables, free_sc_2pc_table, NULL);
+    hash_free(arg->tables);
+    free(arg->abort_filename);
+    free(arg);
+    return NULL;
+}
+
+/* .scabort: resume the prepared 2pc participants, whose coordinators decide,
+ * then leave cancelling everything else to scabort_cancel_thd(); this runs
+ * under the bdb write lock of the upgrade, which cannot take the schema lock
+ * that cancelling a create table needs */
+static int resume_sc_aborted(char *abort_filename)
+{
+    for (int i = 0; i < thedb->num_dbs; ++i)
+        thedb->dbs[i]->sc_downgrading = 0;
+
+    struct scabort_cancel_arg *arg = calloc(1, sizeof(*arg));
+    if (!arg || !(arg->tables = hash_init_strcase(0))) {
+        logmsg(LOGMSG_FATAL, "%s: ran out of memory\n", __func__);
+        abort();
+    }
+    arg->abort_filename = abort_filename;
+
+    if (resume_sc_multiddl(SCABORT_RESUME_PREPARED, 0, arg->tables))
+        logmsg(LOGMSG_ERROR, "%s: failed to resume prepared 2pc schema changes\n", __func__);
+
+    XCHANGE32(gbl_scabort_cancelling, 1);
+    pthread_t tid;
+    Pthread_create(&tid, &gbl_pthread_attr_detached, scabort_cancel_thd, arg);
+    return 0;
+}
+
 int resume_schema_change(void)
 {
     int i;
@@ -1357,18 +1482,13 @@ int resume_schema_change(void)
         logmsg(LOGMSG_INFO, "%s: found '%s'\n", __func__, abort_filename);
     }
 
+    if (scabort)
+        return resume_sc_aborted(abort_filename);
+    free(abort_filename);
+
     /* this path is able to handle multi table ddl in a single transaction */
-    if (gbl_multitable_ddl) {
-        rc = resume_sc_multiddl(scabort, 0, NULL);
-        if (scabort) {
-            /* shards of partition sc-s, and anything an unreadable sc list missed */
-            cancel_resume_all_tables();
-            if (rc == 0) /* else keep it, so the next master retries */
-                remove_scabort_marker(abort_filename);
-        }
-        free(abort_filename);
-        return rc;
-    }
+    if (gbl_multitable_ddl)
+        return resume_sc_multiddl(0, 0, NULL);
 
     /* 2pc sc_lists are saved without multitable_ddl too: resume them first */
     hash_t *sc_2pc_tables = hash_init_strcase(0);
@@ -1376,7 +1496,7 @@ int resume_schema_change(void)
         logmsg(LOGMSG_FATAL, "%s: ran out of memory\n", __func__);
         abort();
     }
-    if (resume_sc_multiddl(scabort, 1, sc_2pc_tables))
+    if (resume_sc_multiddl(0, 1, sc_2pc_tables))
         logmsg(LOGMSG_ERROR, "%s: failed to resume 2pc schema changes\n", __func__);
 
     hash_t *tpt_sc_hash = hash_init_strcaseptr(offsetof(struct timepart_sc_resuming, viewname));
@@ -1450,13 +1570,9 @@ int resume_schema_change(void)
 
             free(packed_sc_data);
 
-            if (scabort || s->kind == SC_BULK_IMPORT) {
-                logmsg(LOGMSG_WARN, scabort
-                    ? "%s: Cancelling resume of schema change.\n"
-                    : "%s: Cancelling resume of schema change because it is a bulk import.\n",
-                    __func__);
-                cancel_resume_schemachange(thedb->dbs[i]->tablename,
-                                           scabort ? SC_ABORT_MARKER_REASON : "Bulk import cannot be resumed");
+            if (s->kind == SC_BULK_IMPORT) {
+                logmsg(LOGMSG_WARN, "%s: Cancelling resume of schema change because it is a bulk import.\n", __func__);
+                cancel_resume_schemachange(thedb->dbs[i]->tablename, "Bulk import cannot be resumed");
                 free_schema_change_type(s);
                 continue; /* unmark all ongoing schema changes */
             }
@@ -1582,11 +1698,6 @@ int resume_schema_change(void)
 
     hash_for(sc_2pc_tables, free_sc_2pc_table, NULL);
     hash_free(sc_2pc_tables);
-
-    if (scabort)
-        remove_scabort_marker(abort_filename);
-
-    free(abort_filename);
 
     return 0;
 }

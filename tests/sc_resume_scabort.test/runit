@@ -145,6 +145,7 @@ function interrupt_with_scabort
     local ddlpid=$!
 
     wait_sc_running $tbls
+    [[ -n "$PRE_KILL_HOOK" ]] && $PRE_KILL_HOOK
 
     touch_marker
     echo "killing master $master in the middle of the schema change"
@@ -171,6 +172,11 @@ function assert_cancelled
     done
 
     sc_in_progress $master && failexit "master $master is still running a schema change"
+    # the cancel thread removes it once every cancel is done
+    for i in $(seq 1 30) ; do
+        marker_exists $master || break
+        sleep 1
+    done
     marker_exists $master && failexit "master $master did not remove $MARKER"
 
     for tbl in "$@" ; do
@@ -211,6 +217,25 @@ function assert_alter_works
     do_verify $tbl
 }
 
+# set a tunable on every node, in the lrl too so that it survives the restart
+# of the killed master; 0 removes it from the lrl
+function set_tunable_all
+{
+    local name=$1
+    local val=$2
+    for node in $NODES ; do
+        on_node $node "sed -i '/^$name /d' $DBDIR/$dbnm.lrl"
+        [[ "$val" != "0" ]] && on_node $node "echo '$name $val' >> $DBDIR/$dbnm.lrl"
+        sqlhost $node "put tunable $name $val" > /dev/null 2>&1
+    done
+}
+
+# the create must have made its btrees, else TEST 3 checks nothing
+function t4_has_files
+{
+    [[ -n "$(live_files $master t4)" ]] || failexit "create t4 made no btrees before the master was killed"
+}
+
 multiddl=$(sql "select value from comdb2_tunables where name='multitable_ddl'")
 echo "multitable_ddl is $multiddl"
 
@@ -235,16 +260,71 @@ assert_nothing_resumes t2 t3
 assert_alter_works t2
 assert_alter_works t3
 
+echo "TEST 4: failing to read the sc seed keeps the marker, the next master cancels"
+create_table t6
+set_tunable_all debug_sc_seed_read_error 1
+interrupt_with_scabort "alter table t6 alter column b set data type cstring(16)" t6
+sleep 5
+# cancelling without the seed would leave the status RUNNING forever
+marker_exists $master || failexit "master $master removed $MARKER without reading the seed"
+[[ "$(sc_status t6)" == "RUNNING" ]] || failexit "sc status of t6 is '$(sc_status t6)', expected RUNNING"
+sc_in_progress $master && failexit "master $master resumed the schema change on t6"
+set_tunable_all debug_sc_seed_read_error 0
+kill_restart_node $master 1
+master=$(wait_for_master)
+assert_cancelled t6
+assert_nothing_resumes t6
+assert_alter_works t6
+
+echo "TEST 5: new schema changes fail until the cancel is done, a downgrade hands it to the next master"
+create_table t7
+create_table t8
+set_tunable_all debug_scabort_cancel_delay_ms 600000
+interrupt_with_scabort "alter table t7 alter column b set data type cstring(16)" t7
+sleep 2
+out=$(sqlhost $master "alter table t8 alter column b set data type cstring(16)" 2>&1) &&
+    failexit "alter t8 succeeded while the cancel was pending"
+echo "$out" | grep -q "blocked while .scabort" || failexit "alter t8 failed with '$out'"
+[[ "$(sc_status t7)" == "RUNNING" ]] || failexit "sc status of t7 is '$(sc_status t7)', expected RUNNING"
+marker_exists $master || failexit "master $master removed $MARKER before cancelling"
+# the downgrade waits for the cancel thread, which gives up and keeps the
+# marker; a standalone master does not downgrade
+if [[ -n "$CLUSTER" ]] ; then
+    GAVE_UP="scabort_cancel_thd: failed to cancel some schema changes, keeping"
+    gave_up=$(cat ${TESTDIR}/logs/${dbnm}*.db* | grep -c "$GAVE_UP")
+    old=$master
+    sqlhost $master "exec procedure sys.cmd.send('downgrade')" > /dev/null 2>&1
+    for i in $(seq 1 30) ; do
+        [[ $(cat ${TESTDIR}/logs/${dbnm}*.db* | grep -c "$GAVE_UP") -gt $gave_up ]] && break
+        sleep 1
+    done
+    [[ $(cat ${TESTDIR}/logs/${dbnm}*.db* | grep -c "$GAVE_UP") -gt $gave_up ]] ||
+        failexit "the cancel thread on $old did not give up for the downgrade"
+    master=$(wait_for_master)
+    [[ "$master" == "$old" ]] && failexit "$old is still the master after the downgrade"
+    echo "master is now $master"
+    # the new master's cancel thread is pending too
+    out=$(sqlhost $master "alter table t8 alter column b set data type cstring(16)" 2>&1) &&
+        failexit "alter t8 succeeded on $master while the cancel was pending"
+fi
+set_tunable_all debug_scabort_cancel_delay_ms 0
+assert_cancelled t7
+assert_nothing_resumes t7
+assert_alter_works t7
+assert_alter_works t8
+
 if [[ "$multiddl" == "ON" ]] ; then
     echo "TEST 3: create table and alter in one transaction"
     create_table t5
     sql "drop table if exists t4"
+    PRE_KILL_HOOK=t4_has_files
     interrupt_with_scabort "begin
 create table t4 (a int)
 \$\$
 alter table t5 alter column b set data type cstring(16)
 \$\$
 commit" t5
+    PRE_KILL_HOOK=
     # t4 was never created, check it separately
     for i in $(seq 1 60) ; do
         [[ "$(sc_status t4)" != "RUNNING" ]] && break
@@ -252,6 +332,15 @@ commit" t5
     done
     [[ "$(sc_status t4)" == "ABORTED" ]] || failexit "sc status of t4 is '$(sc_status t4)', expected ABORTED"
     [[ "$(sql "select count(*) from comdb2_tables where tablename='t4'")" == "0" ]] || failexit "t4 exists"
+    # the btrees the create made must be dropped on every node
+    for node in $NODES ; do
+        for i in $(seq 1 30) ; do
+            [[ -z "$(live_files $node t4)" ]] && break
+            sleep 1
+        done
+        live_files $node t4 > t4.$node.files.after
+        [[ -s t4.$node.files.after ]] && failexit "leftover files for cancelled create t4 on $node: $(cat t4.$node.files.after)"
+    done
     assert_cancelled t5
     assert_nothing_resumes t5
     assert_alter_works t5
