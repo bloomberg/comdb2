@@ -4,7 +4,7 @@ bash -n "$0" || exit 1
 # A connection that pauses reading because its peer is ahead (read buffer full) must not
 # time the peer out for silence when it resumes: the heartbeat clock restarts on resume.
 # A slow replicant with a small read limit pauses on the master's stream; resuming is
-# delayed past heartbeat_check_time so a stale clock is caught on every run.
+# delayed past heartbeat_check_time, so checking before reads restart fails every run.
 
 db=$1
 nodes=($CLUSTER)
@@ -39,9 +39,9 @@ function settunables
     nsql $rep "put tunable slow_rep_process_txn_freq $4" > /dev/null
 }
 
-# Slow apply plus a 256KB read limit pauses $rep's reads; resume 2.5s late (limit is 3s)
+# Slow apply plus a 256KB read limit pauses $rep's reads; resume 4s late (limit is 3s)
 nsql $master "create table t (a int, b blob)" > /dev/null
-settunables 256 2500 1500 1
+settunables 256 4000 1500 1
 for i in $(seq 1 8); do
     nsql $master "insert into t select value, randomblob(65536) from generate_series(1, 8)" > /dev/null || fail "insert $i"
 done
