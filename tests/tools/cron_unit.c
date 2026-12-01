@@ -468,7 +468,10 @@ static void *stress_thd(void *arg)
             cron_clear_queue_for_sourceid(stress_sched, &u);
             /* no arg1: the update overwrites it without freeing */
             cron_add_event(stress_sched, NULL, epoch, stress_cb, NULL, NULL, NULL, NULL, &u, &err, NULL);
-            cron_update_event(stress_sched, epoch + 1, stress_cb, strdup("u"), NULL, NULL, NULL, u, &err);
+            /* the event may have already run or been cleared by another thread */
+            char *a = strdup("u");
+            if (cron_update_event(stress_sched, epoch + 1, stress_cb, a, NULL, NULL, NULL, u, &err) != CRON_NOERR)
+                free(a);
             break;
         case 3:
             if (rand_r(&seed) % 10 == 0)
