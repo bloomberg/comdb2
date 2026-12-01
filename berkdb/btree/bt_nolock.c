@@ -60,6 +60,11 @@ extern __thread DB *prefault_dbp;
 #define	NL_U16(p)	(*(volatile const u_int16_t *)(p))
 #define	NL_U32(p)	(*(volatile const u_int32_t *)(p))
 
+/* as P_INP, for a page without a prefix */
+#define	NL_INP_OFF(dbp)	(SIZEOF_PAGE + (F_ISSET((dbp), DB_AM_ENCRYPT) ?	\
+	sizeof(PG_CRYPTO) : F_ISSET((dbp), DB_AM_CHKSUM) ?		\
+	sizeof(PG_CHKSUM) : 0))
+
 #if defined(__has_feature)
 #if __has_feature(thread_sanitizer)
 #define	NL_NO_TSAN __attribute__((no_sanitize("thread")))
@@ -145,10 +150,7 @@ nl_child(DB *dbp, PAGE *h, u_int8_t level, const DBT *key,
 	    lvl <= LEAFLEVEL || (level != 0 && lvl != level))
 		return (BT_NOLOCK_BADPAGE);
 
-	/* as P_INP, for a page without a prefix */
-	inp_off = SIZEOF_PAGE + (F_ISSET(dbp, DB_AM_ENCRYPT) ?
-	    sizeof(PG_CRYPTO) : F_ISSET(dbp, DB_AM_CHKSUM) ?
-	    sizeof(PG_CHKSUM) : 0);
+	inp_off = NL_INP_OFF(dbp);
 	n = NL_U16(&h->entries);
 	inp_end = inp_off + (u_int32_t)n * sizeof(db_indx_t);
 	if (n == 0 || inp_end > dbp->pgsize)
@@ -281,9 +283,7 @@ nl_damage(DB *dbp, u_int8_t *p, unsigned int *seed)
 	db_indx_t off;
 
 	h = (PAGE *)p;
-	inp_off = SIZEOF_PAGE + (F_ISSET(dbp, DB_AM_ENCRYPT) ?
-	    sizeof(PG_CRYPTO) : F_ISSET(dbp, DB_AM_CHKSUM) ?
-	    sizeof(PG_CHKSUM) : 0);
+	inp_off = NL_INP_OFF(dbp);
 	n = NUM_ENT(h);
 	switch (rand_r(seed) % 8) {
 	case 0:			/* random bytes anywhere */
