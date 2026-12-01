@@ -379,6 +379,7 @@ struct event_info {
     ssize_t (*readv)(struct event_info *);
     int readv_gen;
     time_t rd_full;
+    int rd_resuming; /* resume_read() scheduled, not yet run */
     pthread_t rd_worker_thd;
     pthread_mutex_t rd_lk;
     pthread_cond_t rd_cond;
@@ -1763,17 +1764,15 @@ static void *rd_worker(void *data)
         evbuffer_add_buffer(buf, e->readv_buf);
         e->rd_worker_sz = evbuffer_get_length(buf);
         if (e->rd_worker_sz < e->need) {
-            if (e->rd_full) {
-                /* We stopped reading, the peer didn't go quiet: restart the heartbeat clock */
-                e->recv_at = time(NULL);
+            if (e->rd_full && !e->rd_resuming) {
+                /* rd_full stays set (heartbeat check skipped) until resume_read() reads again */
+                e->rd_resuming = 1;
                 if (gbl_debug_net_resume_read_delay_ms) {
                     hprintf("RESUMING RD after:%ds\n", (int)(time(NULL) - e->rd_full));
                     struct timeval t = {gbl_debug_net_resume_read_delay_ms / 1000,
                                         (gbl_debug_net_resume_read_delay_ms % 1000) * 1000};
-                    e->rd_full = 0;
                     event_base_once(rd_base, -1, EV_TIMEOUT, resume_read, e, &t);
                 } else {
-                    e->rd_full = 0;
                     evtimer_once(rd_base, resume_read, e);
                 }
             }
@@ -2045,8 +2044,15 @@ static void resume_read(int dummyfd, short what, void *data)
 {
     struct event_info *e = data;
     check_rd_thd();
-    if (!e->rd_ev) return;
-    event_add(e->rd_ev, NULL);
+    Pthread_mutex_lock(&e->rd_lk);
+    if (e->rd_resuming && e->rd_ev) {
+        /* We stopped reading, the peer didn't go quiet: restart the heartbeat clock */
+        e->recv_at = time(NULL);
+        e->rd_full = 0;
+        e->rd_resuming = 0;
+        event_add(e->rd_ev, NULL);
+    }
+    Pthread_mutex_unlock(&e->rd_lk);
 }
 
 static void write_hello_evbuffer(struct event_info *e)
@@ -2130,6 +2136,7 @@ static void enable_read(int dummyfd, short what, void *data)
     struct event_info *e = data;
     check_rd_thd();
     e->rd_full = 0;
+    e->rd_resuming = 0;
     e->need = e->wirehdr_len;
     if (e->readv_buf || e->rd_ev) {
         abort();
