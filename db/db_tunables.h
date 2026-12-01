@@ -1057,6 +1057,10 @@ REGISTER_TUNABLE("osqlpf_nolock_walk",
                  "through the btree without page locks; a lookup that gives up on a page it reads is done with locks. "
                  "(Default: off)",
                  TUNABLE_BOOLEAN, &gbl_osqlpf_nolock_walk, EXPERIMENTAL, NULL, NULL, NULL, NULL);
+REGISTER_TUNABLE("osqlpf_skip_cached_ix",
+                 "Skip the prefault lookups of an index while its recent ones all found their pages in the cache, "
+                 "but for one in 16. Needs berkdb thread stats and a read alarm. (Default: off)",
+                 TUNABLE_BOOLEAN, &gbl_osqlpf_skip_cached_ix, EXPERIMENTAL, NULL, NULL, NULL, NULL);
 REGISTER_TUNABLE("osql_verify_ext_chk",
                  "For block transaction mode only - after this many verify "
                  "errors, check if transaction is non-commitable (see default "

@@ -531,6 +531,7 @@ extern int gbl_reorder_idx_writes;
 extern int gbl_rep_write_hints;
 extern int gbl_osqlpf_bp_keys;
 extern int gbl_osqlpf_bp_keys_auto;
+extern int gbl_osqlpf_skip_cached_ix;
 extern int gbl_osqlpf_bp_keys_auto_window;
 extern double gbl_osqlpf_bp_keys_auto_off_pct;
 extern double gbl_osqlpf_bp_keys_auto_on_pct;

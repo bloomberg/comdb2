@@ -824,6 +824,9 @@ typedef struct dbtable {
     struct timepart_retro *sharding_arg;
     struct dbtable *(*sharding_func)(struct timepart_retro *, unsigned long long, const char *, int);
 
+    /* osqlpf_skip_cached_ix: per index, prefault lookups in a row that found
+       their pages cached (see osqlpfthdpool.c) */
+    uint32_t osqlpf_ix_cached[MAXINDEX];
 } dbtable;
 
 struct dbview {
