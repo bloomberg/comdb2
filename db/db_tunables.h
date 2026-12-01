@@ -1045,12 +1045,12 @@ REGISTER_TUNABLE("osqlpf_bp_keys",
 REGISTER_TUNABLE("osqlpf_nolock_walk",
                  "Key lookups of the osql prefault threads only bring the leaf page of the key into the cache, "
                  "through the btree without page locks; a lookup that gives up on a page it reads is done with locks. "
-                 "(Default: off)",
+                 "(Default: on)",
                  TUNABLE_BOOLEAN, &gbl_osqlpf_nolock_walk, EXPERIMENTAL, NULL, NULL, NULL, NULL);
 REGISTER_TUNABLE("osqlpf_skip_cached_ix",
                  "Skip the prefault lookups of an index while its recent ones all found their pages in the cache, "
                  "but for one row in 16, and the block processor key prefetch of a row whose indexes are all "
-                 "skipped. Needs berkdb thread stats and a read alarm. (Default: off)",
+                 "skipped. Needs berkdb thread stats and a read alarm. (Default: on)",
                  TUNABLE_BOOLEAN, &gbl_osqlpf_skip_cached_ix, EXPERIMENTAL, NULL, NULL, NULL, NULL);
 REGISTER_TUNABLE("osql_verify_ext_chk",
                  "For block transaction mode only - after this many verify "
