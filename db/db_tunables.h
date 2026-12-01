@@ -1057,6 +1057,11 @@ REGISTER_TUNABLE("osqlpf_bp_keys_auto_on_pct",
 REGISTER_TUNABLE("osqlpf_bp_keys_auto_window",
                  "Number of key lookups osqlpf_bp_keys_auto counts before each decision. (Default: 1024)",
                  TUNABLE_INTEGER, &gbl_osqlpf_bp_keys_auto_window, EXPERIMENTAL, NULL, NULL, NULL, NULL);
+REGISTER_TUNABLE("osqlpf_nolock_walk",
+                 "Key lookups of the osql prefault threads only bring the leaf page of the key into the cache, "
+                 "through the btree without page locks; a lookup that gives up on a page it reads is done with locks. "
+                 "(Default: off)",
+                 TUNABLE_BOOLEAN, &gbl_osqlpf_nolock_walk, EXPERIMENTAL, NULL, NULL, NULL, NULL);
 REGISTER_TUNABLE("osql_verify_ext_chk",
                  "For block transaction mode only - after this many verify "
                  "errors, check if transaction is non-commitable (see default "

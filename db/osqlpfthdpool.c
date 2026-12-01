@@ -144,6 +144,7 @@ void osqlpf_stats(void)
            "%llu, rows skipped: cache warm %llu\n",
            osqlpf_auto_armed() ? "armed" : "not armed", osqlpf_auto_armed() && ATOMIC_LOAD32(auto_warm) ? "off" : "on",
            ATOMIC_LOAD32(auto_last) / 100.0, PF_LOAD(auto_flips), PF_LOAD(pf_bpk_warm));
+    bdb_prefault_nolock_stats();
 }
 
 static void osqlpf_set_table(osqlpf_rq_t *req, struct dbtable *db)
@@ -465,6 +466,10 @@ static void osqlpf_queue_op(int type, const struct osqlpf_tbl *tbl, unsigned lon
     osqlpf_submit(&t, rec, reclen);
 }
 
+/* Key lookups only bring the key's leaf into the buffer pool, without page
+ * locks; a lookup that gives up on a page it reads is done with locks */
+int gbl_osqlpf_nolock_walk = 0;
+
 /* a worker's key lookup; with the switch armed, count whether it read a page */
 static int osqlpf_key_lookup(struct ireq *iq, int ix, void *key, int len)
 {
@@ -474,7 +479,11 @@ static int osqlpf_key_lookup(struct ireq *iq, int ix, void *key, int len)
     unsigned reads = armed ? bdb_get_thread_stats()->n_preads : 0;
 
     ATOMIC_ADD64(pf_lookups, 1);
-    rc = ix_find_prefault(iq, ix, key, len, fndkey, &fndrrn, &genid, NULL, NULL, 0);
+    rc = gbl_osqlpf_nolock_walk ? bdb_prefault_nolock_ix(iq->usedb->handle, ix, key, len) : 1;
+    if (rc > 0) /* not tried, or gave up on a page it read: look it up with page locks */
+        rc = ix_find_prefault(iq, ix, key, len, fndkey, &fndrrn, &genid, NULL, NULL, 0);
+    else /* the leaf was read, or the table lock was refused */
+        rc = rc == 0 ? IX_FND : ERR_INTERNAL;
     if (armed && is_good_ix_find_rc(rc)) /* not a lookup that gave up on a lock */
         osqlpf_auto_count(bdb_get_thread_stats()->n_preads != reads);
     return rc;

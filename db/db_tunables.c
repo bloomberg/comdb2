@@ -535,6 +535,7 @@ extern int gbl_osqlpf_bp_keys_auto;
 extern int gbl_osqlpf_bp_keys_auto_window;
 extern double gbl_osqlpf_bp_keys_auto_off_pct;
 extern double gbl_osqlpf_bp_keys_auto_on_pct;
+extern int gbl_osqlpf_nolock_walk;
 extern int gbl_perform_full_clean_exit;
 extern int gbl_clean_exit_on_sigterm;
 extern int gbl_stack_string_refs;
