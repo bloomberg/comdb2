@@ -69,7 +69,7 @@ static uint64_t pf_slots, pf_noslot, pf_drop_txn, pf_drop_applied, pf_drop_sc, p
  * use it; a schema change that changes the table replaces its content, with
  * counts at 0. berkdb counts the page reads of a thread only with thread
  * stats and a read alarm (on by default): without them nothing is skipped. */
-int gbl_osqlpf_skip_cached_ix = 0;
+int gbl_osqlpf_skip_cached_ix = 1;
 #define OSQLPF_IX_CACHED 64
 #define OSQLPF_IX_PROBE 16
 static uint64_t pf_ix_skipped, pf_ix_probes, pf_ix_cold;
@@ -448,7 +448,7 @@ static int osqlpf_queue_keys(osqlpf_rq_t *k, int first_ix, const void *oldrec, c
 
 /* Key lookups only bring the key's leaf into the buffer pool, without page
  * locks; a lookup that gives up on a page it reads is done with locks */
-int gbl_osqlpf_nolock_walk = 0;
+int gbl_osqlpf_nolock_walk = 1;
 
 /* a worker's key lookup; with osqlpf_skip_cached_ix, count whether it read a
    page */
