@@ -105,7 +105,6 @@ extern int verbose_deadlocks;
 extern int gbl_goslow;
 extern int n_commits;
 extern long long n_commit_time;
-extern pthread_mutex_t osqlpf_mutex;
 extern int gbl_prefault_udp;
 extern int gbl_reorder_socksql_no_deadlock;
 extern int gbl_print_blockp_stats;

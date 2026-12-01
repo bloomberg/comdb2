@@ -1044,8 +1044,9 @@ REGISTER_TUNABLE("osqlpf_nolock_walk",
                  TUNABLE_BOOLEAN, &gbl_osqlpf_nolock_walk, EXPERIMENTAL, NULL, NULL, NULL, NULL);
 REGISTER_TUNABLE("osqlpf_skip_cached_ix",
                  "Skip the prefault lookups of an index while its recent ones all found their pages in the cache, "
-                 "but for one row in 16, and the block processor key prefetch of a row whose indexes are all "
-                 "skipped. Needs berkdb thread stats and a read alarm. (Default: on)",
+                 "but for one row in 16, and the block processor key prefetch of a row whose indexes all count "
+                 "as cached, but for one row in 16 that looks them all up. Needs berkdb thread stats and a read alarm. "
+                 "(Default: on)",
                  TUNABLE_BOOLEAN, &gbl_osqlpf_skip_cached_ix, EXPERIMENTAL, NULL, NULL, NULL, NULL);
 REGISTER_TUNABLE("osql_verify_ext_chk",
                  "For block transaction mode only - after this many verify "
