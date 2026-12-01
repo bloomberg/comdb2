@@ -691,6 +691,7 @@ extern int gbl_retro_tpt;
 extern int gbl_retro_tpt_verbose;
 extern int gbl_retro_tpt_start;
 extern int gbl_debug_retro_resume_fail_shard;
+extern int gbl_debug_sc_seed_read_error;
 extern int gbl_debug_skip_sc_list_delete_on_abort;
 extern int gbl_test_sc_abort_before_downgrade_ms;
 extern int gbl_test_sc_finalize_pause_ms;

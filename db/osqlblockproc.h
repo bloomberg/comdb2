@@ -120,6 +120,6 @@ struct sc_list;
 void osql_sc_release_for_resume(struct ireq *iq);
 void osql_resume_2pc_retry(uuid_t uuid);
 int resume_sc_multiddl_txn(struct sc_list *scl, hash_t *tables);
-void _sc_list_mark_over(struct sc_list *scl);
+int _sc_list_mark_over(struct sc_list *scl, const char *reason);
 
 #endif

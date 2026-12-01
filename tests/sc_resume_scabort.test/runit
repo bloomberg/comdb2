@@ -211,6 +211,18 @@ function assert_alter_works
     do_verify $tbl
 }
 
+# set debug_sc_seed_read_error on every node, in the lrl too so that it
+# survives the restart of the killed master
+function set_seed_read_error
+{
+    local val=$1
+    for node in $NODES ; do
+        on_node $node "sed -i '/^debug_sc_seed_read_error/d' $DBDIR/$dbnm.lrl"
+        [[ "$val" == "1" ]] && on_node $node "echo 'debug_sc_seed_read_error 1' >> $DBDIR/$dbnm.lrl"
+        sqlhost $node "put tunable debug_sc_seed_read_error $val" > /dev/null 2>&1
+    done
+}
+
 multiddl=$(sql "select value from comdb2_tunables where name='multitable_ddl'")
 echo "multitable_ddl is $multiddl"
 
@@ -234,6 +246,22 @@ assert_cancelled t2 t3
 assert_nothing_resumes t2 t3
 assert_alter_works t2
 assert_alter_works t3
+
+echo "TEST 4: failing to read the sc seed keeps the marker, the next master cancels"
+create_table t6
+set_seed_read_error 1
+interrupt_with_scabort "alter table t6 alter column b set data type cstring(16)" t6
+sleep 5
+# cancelling without the seed would leave the status RUNNING forever
+marker_exists $master || failexit "master $master removed $MARKER without reading the seed"
+[[ "$(sc_status t6)" == "RUNNING" ]] || failexit "sc status of t6 is '$(sc_status t6)', expected RUNNING"
+sc_in_progress $master && failexit "master $master resumed the schema change on t6"
+set_seed_read_error 0
+kill_restart_node $master 1
+master=$(wait_for_master)
+assert_cancelled t6
+assert_nothing_resumes t6
+assert_alter_works t6
 
 if [[ "$multiddl" == "ON" ]] ; then
     echo "TEST 3: create table and alter in one transaction"

@@ -50,6 +50,10 @@ int gbl_abort_during_downgrade_if_scs_dont_stop = 0;
  */
 int gbl_debug_retro_resume_fail_shard = 0;
 
+/* test only: fail reading the sc seed when cancelling an interrupted schema
+ * change, see cancel_resume_schemachange() */
+int gbl_debug_sc_seed_read_error = 0;
+
 /* monitor queue latency on master during alter schema changes */
 int gbl_altersc_latency = 1; /* enable alter sc latency check and delay */
 int gbl_altersc_delay_usec = 0; /* wait this many useconds if threshold reached */
