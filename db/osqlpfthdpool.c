@@ -59,7 +59,7 @@ extern uint64_t gbl_prefault_lock_giveups;
 /* Totals since start, printed by `stat prefault`, to tell whether osql
  * prefault does useful work or drops everything */
 static uint64_t pf_slots, pf_noslot, pf_drop_txn, pf_drop_applied, pf_drop_sc, pf_lookups, pf_bpk_rows, pf_bpk_busy,
-    pf_bpk_lookahead, pf_bpk_pending, pf_bpk_lookahead_seq, pf_bpr_queued, pf_bpr_changed, pf_bpk_warm;
+    pf_bpk_lookahead, pf_bpk_pending, pf_bpr_queued, pf_bpr_changed, pf_bpk_warm;
 
 /* Key prefetch pays off only when its lookups read pages from disk. The
  * workers count their key lookups and those that read a page; every
@@ -191,8 +191,6 @@ void osqlpf_stats(void)
            "osqlpf block processor rows prefetched %llu, skipped: previous lookups running %llu, pool busy %llu, "
            "lookahead done %llu\n",
            PF_LOAD(pf_bpk_rows), PF_LOAD(pf_bpk_pending), PF_LOAD(pf_bpk_busy), PF_LOAD(pf_bpk_lookahead));
-    logmsg(LOGMSG_USER, "osqlpf block processor rows skipped: lookahead done through their op %llu\n",
-           PF_LOAD(pf_bpk_lookahead_seq));
     logmsg(LOGMSG_USER, "osqlpf block processor row requests queued %llu, dropped: table changed %llu\n",
            PF_LOAD(pf_bpr_queued), PF_LOAD(pf_bpr_changed));
     logmsg(LOGMSG_USER,
@@ -338,14 +336,13 @@ static void osqlpfault_do_work_pp(struct thdpool *pool, void *work,
 /* Lookahead progress of a transaction, in its slot: lookahead counts its
  * requests queued or running; lookahead_drop is the lowest seq of a request
  * dropped before doing its work (or not built, or of an op whose lookahead
- * could not be queued). Some request counted, none pending and none dropped:
- * the lookahead has read every key of the transaction, so the block processor
- * need not prefetch them again.
- * Per op: the osql reader counts the request of an op before the request of
+ * could not be queued).
+ * The osql reader counts the request of an op before the request of
  * the next op (higher seq), and a request counts its key requests before it
  * ends. So when the count drops to 0, every request of every op up to the
  * highest seq counted (read before the decrement) has ended:
- * lookahead_done. Below lookahead_drop, such an op is fully read.
+ * lookahead_done. Below lookahead_drop, such an op is fully read, and the
+ * block processor need not prefetch its keys again.
  * The words carry the slot's generation, which the osql reader bumps when it
  * takes the slot, and change by compare-and-swap only while the generation is
  * the request's: a request of a previous owner cannot change the next
@@ -827,18 +824,12 @@ void osqlpf_bp_keys(struct ireq *iq, const void *oldrec, const void *newrec)
         ATOMIC_ADD64(pf_bpk_pending, 1);
         return;
     }
-    /* the transaction's lookahead already read these keys (count first: see
+    /* every lookahead request of this row's op ended (done first: see
        osqlpf_la_end); only for an op's row: the lookahead never saw the
        others (an upsert's update, a cascade) */
-    if (seq && LA_VAL(ATOMIC_LOAD64(s->lookahead)) == 0 && ATOMIC_LOAD32(s->lookahead_enq_seq) &&
-        LA_VAL(ATOMIC_LOAD64(s->lookahead_drop)) == 0) {
-        ATOMIC_ADD64(pf_bpk_lookahead, 1);
-        return;
-    }
-    /* or every lookahead request of this row's op ended (done first: see osqlpf_la_end) */
     if (seq && seq <= LA_VAL(ATOMIC_LOAD64(s->lookahead_done)) &&
         ((drop = LA_VAL(ATOMIC_LOAD64(s->lookahead_drop))) == 0 || seq < drop)) {
-        ATOMIC_ADD64(pf_bpk_lookahead_seq, 1);
+        ATOMIC_ADD64(pf_bpk_lookahead, 1);
         return;
     }
     /* only with spare capacity: behind a backlog the lookups would come after the block processor's own reads */
