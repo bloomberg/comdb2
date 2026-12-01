@@ -2168,6 +2168,14 @@ static int create_sqlmaster_record(struct dbtable *tbl, void *tran)
             abort();
         }
 
+        /* A disabled index (key too large) is not maintained, so sqlite must
+         * never read it nor compute keys for it: keep it out of sqlite_master. */
+        if (tbl->ix_disabled[ixnum]) {
+            free(tbl->ixsql[ixnum]);
+            tbl->ixsql[ixnum] = NULL;
+            continue;
+        }
+
         /* We lie to sqlite about the uniqueness of the indexes. */
         strbuf_append(sql, "create index ");
 

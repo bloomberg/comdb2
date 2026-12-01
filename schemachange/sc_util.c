@@ -184,6 +184,30 @@ int validate_ix_names(struct dbtable *db)
     return rc;
 }
 
+int gbl_debug_sc_allow_oversized_index = 0;
+
+/* The schema loader disables (rather than rejects) an index whose key is
+ * larger than the key buffers, so existing tables keep loading. A schema
+ * change must never create one. */
+int sc_check_index_sizes(struct schema_change_type *s, struct dbtable *newdb)
+{
+    for (int ix = 0; ix < newdb->nix; ix++) {
+        if (!newdb->ix_disabled[ix])
+            continue;
+        struct schema *index = newdb->ixschema ? newdb->ixschema[ix] : NULL;
+        const char *name = (index && index->csctag) ? index->csctag + get_offset_of_keyname(index->csctag) : "?";
+        if (gbl_debug_sc_allow_oversized_index) {
+            logmsg(LOGMSG_WARN, "%s: allowing oversized index %s of table %s (debug tunable)\n", __func__, name,
+                   s->tablename);
+            continue;
+        }
+        sc_client_error(s, "Index %s of table %s is too large (%d bytes, max %d)", name, s->tablename,
+                        newdb->ix_keylen[ix], MAXKEYLEN + 1);
+        return -1;
+    }
+    return 0;
+}
+
 int validate_table_name(const char *const name, size_t len,
                         int check_for_illegal_chars, const char **error) {
   if (len == 0) {

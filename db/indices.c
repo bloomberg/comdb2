@@ -306,6 +306,8 @@ int check_for_upsert(struct ireq *iq, void *trans, blob_buffer_t *blobs, size_t 
     }
 
     for (int ixnum = 0; ixnum < iq->usedb->nix; ixnum++) {
+        if (iq->usedb->ix_disabled[ixnum])
+            continue; /* key too large, see log_oversized_index */
         /* Skip check for upsert index, was already checked above. */
         if ((upsert_idx != MAXINDEX + 1) && (ixnum == upsert_idx)) {
             continue;
@@ -364,6 +366,8 @@ int fixup_ireq_index_expressions(struct ireq *iq, void *od_dta, blob_buffer_t *b
         maxblobs = 0;
 
     for (int ixnum = 0; ixnum < db->nix; ixnum++) {
+        if (db->ix_disabled[ixnum])
+            continue; /* key too large, see log_oversized_index */
         if (iq->idxInsert[ixnum] == NULL)
             continue;
         if (gbl_partial_indexes && db->ix_partial && !(ins_keys & (1ULL << ixnum)))
@@ -441,6 +445,8 @@ int add_record_indices(struct ireq *iq, void *trans, blob_buffer_t *blobs,
     }
 
     for (ixnum = 0; ixnum < iq->usedb->nix; ixnum++) {
+        if (iq->usedb->ix_disabled[ixnum])
+            continue;           /* key too large, see log_oversized_index */
         char *key = ditk.ixkey; // key points to chararray regardless reordering
         char mangled_key[MAXKEYLEN + 1];
         char partial_datacopy_tail[MAXRECSZ];
@@ -680,6 +686,8 @@ int upd_record_indices(struct ireq *iq, void *trans, int *opfailcode,
     int live_sc_delay = live_sc_delay_key_add(iq);
 
     for (int ixnum = 0; ixnum < iq->usedb->nix; ixnum++) {
+        if (iq->usedb->ix_disabled[ixnum])
+            continue; /* key too large, see log_oversized_index */
         if (flags == RECFLAGS_UPGRADE_RECORD &&
             iq->usedb->ix_datacopy[ixnum] == 0)
             // skip non-datacopy indexes if it is a record upgrade
@@ -963,6 +971,8 @@ int del_record_indices(struct ireq *iq, void *trans, int *opfailcode, int *ixfai
     }
 
     for (int ixnum = 0; ixnum < iq->usedb->nix; ixnum++) {
+        if (iq->usedb->ix_disabled[ixnum])
+            continue; /* key too large, see log_oversized_index */
         char *key = delditk.ixkey;
 
         /* only delete keys when told */
@@ -1103,6 +1113,8 @@ int upd_new_record_add2indices(struct ireq *iq, void *trans,
 
     /* Add all keys */
     for (int ixnum = 0; ixnum < iq->usedb->nix; ixnum++) {
+        if (iq->usedb->ix_disabled[ixnum])
+            continue; /* key too large, see log_oversized_index */
         char key[MAXKEYLEN + 1];
         char mangled_key[MAXKEYLEN + 1];
         char partial_datacopy_tail[MAXRECSZ];
@@ -1202,6 +1214,8 @@ int upd_new_record_indices(
     int rc = 0;
     /* First delete all keys */
     for (int ixnum = 0; ixnum < iq->usedb->nix; ixnum++) {
+        if (iq->usedb->ix_disabled[ixnum])
+            continue; /* key too large, see log_oversized_index */
         char key[MAXKEYLEN + 1];
 
         if (gbl_use_plan && iq->usedb->plan &&
@@ -1284,6 +1298,8 @@ int del_new_record_indices(struct ireq *iq, void *trans,
 {
     int rc = 0;
     for (int ixnum = 0; ixnum < iq->usedb->nix; ixnum++) {
+        if (iq->usedb->ix_disabled[ixnum])
+            continue; /* key too large, see log_oversized_index */
         char key[MAXKEYLEN + 1];
 
         if (gbl_use_plan && iq->usedb->plan &&
@@ -1359,6 +1375,8 @@ int insert_defered_tbl(struct ireq *iq, void *od_dta, size_t od_len,
     ditk.genid = genid;
     
     for(int i = 0; i < iq->usedb->nix; i++) {
+        if (iq->usedb->ix_disabled[i])
+            continue; /* key too large, see log_oversized_index */
         ditk.ixnum = i;
         char *key = ditk.ixkey;
         char *od_dta_tail = NULL;

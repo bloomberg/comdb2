@@ -77,6 +77,7 @@ typedef struct {
     int attempt_fix;
     int fix_missing_keys;    // add index entries records should have had
     int target_ix;           // only this index, VERIFY_ALL_IXNUM for all
+    unsigned long long skip_ix_mask; // disabled indexes (key too large), not verified
     unsigned int keys_fixed; // index entries added back
     // missing keys seen by the data scan, guarded by missing_keys_lk
     pthread_mutex_t missing_keys_lk;

@@ -1290,6 +1290,10 @@ REGISTER_TUNABLE("test_scindex_deadlock",
                  "Test index on expressions schema change deadlock",
                  TUNABLE_BOOLEAN, &gbl_test_scindex_deadlock, READONLY, NULL,
                  NULL, NULL, NULL);
+REGISTER_TUNABLE("debug_sc_allow_oversized_index",
+                 "Let schema changes create indexes whose keys are too large; they are loaded disabled. Testing only. "
+                 "(Default: off)",
+                 TUNABLE_BOOLEAN, &gbl_debug_sc_allow_oversized_index, EXPERIMENTAL | INTERNAL, NULL, NULL, NULL, NULL);
 REGISTER_TUNABLE("test_sc_resume_race",
                  "Test race between schemachange resume and blockprocessor",
                  TUNABLE_BOOLEAN, &gbl_test_sc_resume_race, READONLY, NULL,

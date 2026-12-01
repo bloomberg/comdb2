@@ -620,6 +620,22 @@ int verify_table_opts(const char *table, const verify_opts_t *opts, verify_peer_
         rc = -1;
         goto done;
     }
+    for (int ix = 0; ix < db->nix; ix++) {
+        if (!db->ix_disabled[ix])
+            continue;
+        char msg[LINE_MAX];
+        if (par.target_ix == ix) {
+            snprintf(msg, sizeof(msg), "?Table %s index %d is disabled (key too large)", table, ix);
+            logmsg(LOGMSG_ERROR, "%s\n", msg + 1);
+            par.verify_response(msg, arg);
+            rc = -1;
+            goto done;
+        }
+        par.skip_ix_mask |= 1ULL << ix;
+        snprintf(msg, sizeof(msg), "Skipping index %d of table %s: disabled (key too large)", ix, table);
+        logmsg(LOGMSG_WARN, "%s\n", msg);
+        par.verify_response(msg, arg);
+    }
     par.bdb_state = db->handle;
     par.db_table = db;
     td_processing_info_t info = {.common_params = &par};

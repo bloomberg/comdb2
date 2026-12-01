@@ -2992,9 +2992,10 @@ static int db_finalize_and_sanity_checks(struct dbenv *dbenv)
                    db->tablename, db->nix);
         }
 
-        /* last ditch effort to stop invalid schemas getting through */
+        /* last ditch effort to stop invalid schemas getting through; an
+         * oversized index was already disabled (and logged) by the loader */
         for (jj = 0; jj < db->nix && jj < MAXINDEX; jj++)
-            if (db->ix_keylen[jj] > MAXKEYLEN + 1) {
+            if (db->ix_keylen[jj] > MAXKEYLEN + 1 && !db->ix_disabled[jj]) {
                 have_bad_schema = 1;
                 logmsg(LOGMSG_FATAL, "Database %s index %d too large (%d)\n",
                        db->tablename, jj,

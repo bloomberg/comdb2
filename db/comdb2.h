@@ -639,6 +639,7 @@ typedef struct dbtable {
     int ix_datacopylen[MAXINDEX]; /* datacopy len in bytes (0 if full datacopy) */
     signed char ix_collattr[MAXINDEX];
     signed char ix_nullsallowed[MAXINDEX];
+    signed char ix_disabled[MAXINDEX]; /* key too large: not maintained, hidden from sql */
 
     shard_limits_t *sharding;
 

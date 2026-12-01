@@ -516,6 +516,27 @@ static int _set_schema_index_column(struct schema *sch, struct field *m,
 
 extern int gbl_new_indexes;
 
+static void log_oversized_index(const dbtable *tbl, const struct schema *s, int ix, int keylen)
+{
+    char name[MAXTAGLEN] = "?";
+    char *where = NULL;
+
+    dyns_get_idx_tag(ix, name, sizeof(name), &where);
+    logmsg(LOGMSG_ERROR,
+           "OVERSIZED INDEX: table %s index %d \"%s\" key is %d bytes, max %d. "
+           "The index is DISABLED: it is not maintained and not used by queries. "
+           "Drop or shrink it with an ALTER.\n",
+           tbl->tablename, ix, name, keylen, MAXKEYLEN + 1);
+    for (int i = 0; i < s->nmembers; i++) {
+        const struct field *m = &s->member[i];
+        logmsg(LOGMSG_ERROR, "OVERSIZED INDEX:   %s piece %d: %s %s type %d offset %u len %u%s\n", tbl->tablename, i,
+               m->isExpr ? "expression" : "column", m->name ? m->name : "?", m->type, m->offset, m->len,
+               (m->flags & INDEX_DESCEND) ? " desc" : "");
+    }
+    if (where)
+        logmsg(LOGMSG_ERROR, "OVERSIZED INDEX:   %s %s\n", tbl->tablename, where);
+}
+
 /* create keys for each schema */
 static int create_keys_schemas(dbtable *tbl, struct schema *sch, int alt,
                                int is_ondisk, struct schema **lst, int *pnlst,
@@ -602,6 +623,18 @@ next_index:
         tbl->ix_keylen[ix] = offset;
 
         lst[(*pnlst)++] = s;
+
+        /* Key buffers are sized for MAXKEYLEN + 1 bytes (plus a genid for dup
+         * keys). The csc2 parser only estimates key sizes (an expression piece
+         * counts as 1 byte); this is the exact on-disk length. An index that
+         * would overrun the buffers is disabled: it keeps its slot (index files
+         * are numbered by position) but is never maintained or used. Schema
+         * changes refuse to create one (sc_check_index_sizes). */
+        if (is_ondisk) {
+            tbl->ix_disabled[ix] = (offset > MAXKEYLEN + 1);
+            if (tbl->ix_disabled[ix])
+                log_oversized_index(tbl, s, ix, offset);
+        }
 
         rc = dyns_get_idx_tag(ix, altname, MAXTAGLEN, &where);
         if (!rc && is_ondisk) {
