@@ -56,13 +56,26 @@ tool_cdb2_verify_main(argc, argv)
 
 	dbenv = NULL;
 	dbp = NULL;
-	cache = MEGABYTE;
+	cache = 256 * MEGABYTE;
 	exitval = nflag = oflag = rflag = quiet = 0;
 	home = NULL;
 	memset(passwd, 0, sizeof(passwd));
 
-	while ((ch = getopt(argc, argv, "h:NorP:qV")) != EOF)
+	while ((ch = getopt(argc, argv, "c:h:NorP:qV")) != EOF)
 		switch (ch) {
+		case 'c': {
+			char *end;
+			unsigned long mb = strtoul(optarg, &end, 10);
+			if (*optarg == '\0' || *end != '\0' || mb == 0 ||
+			    mb >= 4096) {
+				fprintf(stderr,
+				    "%s: -c takes a cache size in MB, 1-4095\n",
+				    progname);
+				return (cdb2_verify_usage());
+			}
+			cache = mb * MEGABYTE;
+			break;
+		}
 		case 'h':
 			home = optarg;
 			break;
@@ -240,7 +253,8 @@ static int
 cdb2_verify_usage()
 {
 	fprintf(stderr,
-       "usage: cdb2_verify [-NorqV] [-h home] [-P /path/to/password] db_file ...\n"
+       "usage: cdb2_verify [-NorqV] [-c MB] [-h home] [-P /path/to/password] db_file ...\n"
+        "  -c MB    cache size in megabytes (default 256)\n"
         "  -h       this usage help message\n"
         "  -N       set db env to no locking\n"
         "  -o       order check\n"
