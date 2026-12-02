@@ -250,7 +250,12 @@ static Keyword aKeywordTable[] = {
   { "FOREIGN",          "TK_FOREIGN",      FKEY,             1      },
   { "FROM",             "TK_FROM",         ALWAYS,           10     },
   { "FULL",             "TK_JOIN_KW",      ALWAYS,           3      },
+#if defined(SQLITE_BUILDING_FOR_COMDB2)
+  /* comdb2 omits generated columns, so "generated" must stay usable as a name. */
+  { "GENERATED",        "TK_GENERATED",    GENCOL,           1      },
+#else /* defined(SQLITE_BUILDING_FOR_COMDB2) */
   { "GENERATED",        "TK_GENERATED",    ALWAYS,           1      },
+#endif /* defined(SQLITE_BUILDING_FOR_COMDB2) */
   { "GLOB",             "TK_LIKE_KW",      ALWAYS,           3      },
   { "GROUP",            "TK_GROUP",        ALWAYS,           5      },
   { "GROUPS",           "TK_GROUPS",       WINDOWFUNC,       2      },
@@ -359,6 +364,7 @@ static Keyword aKeywordTable[] = {
   { "AUTHENTICATION",    "TK_AUTHENTICATION",    ALWAYS,     0      },
   { "BLOBFIELD",         "TK_BLOBFIELD",         ALWAYS,     0      },
   { "BULKIMPORT",        "TK_BULKIMPORT",        ALWAYS,     0      },
+  { "COLUMNS",           "TK_COLUMNS",           ALWAYS,     0      },
   { "COMMITSLEEP",       "TK_COMMITSLEEP",       ALWAYS,     0      },
   { "CONSUMER",          "TK_CONSUMER",          ALWAYS,     0      },
   { "CONVERTSLEEP",      "TK_CONVERTSLEEP",      ALWAYS,     0      },
