@@ -828,6 +828,7 @@ typedef struct dbtable {
        their pages cached (see osqlpfthdpool.c) */
     uint32_t osqlpf_ix_cached[MAXINDEX];
     uint32_t osqlpf_ix_epoch; /* the counting's epoch the counts are from */
+    uint32_t osqlpf_bp_probe; /* block processor rows of the table with every index cached */
 } dbtable;
 
 struct dbview {
