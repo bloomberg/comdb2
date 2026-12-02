@@ -825,6 +825,21 @@ until the tree builds.
 - Some extension APIs are disabled because they're not consistent between
   SQLite and comdb2 semantics.
 
+### `sqlite/src/main.c`
+
+- Bloom filters are turned off for every connection. SQLite 3.38 added them:
+  for some joins, the planner first reads the whole inner table to build a
+  filter that lets it skip lookups. In comdb2 that read happens on the query's
+  own cursor, so the whole inner table counts as read. A write by another
+  client to a row the query never used then fails the commit: SELECTV with a
+  verify error (rc -103), and SERIAL transactions that write with "transaction
+  is not serializable" (rc 230). We reproduced both with a two-table join; the
+  only difference between the passing and failing runs was whether the tables
+  had been analyzed. We decided against keeping bloom filters for other
+  isolation levels only, because the statement cache is not keyed by isolation
+  level, and against a tunable, because our users rarely know to change
+  tunables.
+
 ### `sqlite/src/malloc.c`
 
 - Implement thread-safe versions of `sqlite3DbMalloc` and `sqlite3DbRealloc`.
