@@ -1,0 +1,229 @@
+#!/usr/bin/env bash
+bash -n "$0" || exit 1
+
+source "${TESTSROOTDIR}/tools/runit_common.sh"
+
+dbnm=$1
+[[ -z $dbnm ]] && failexit "need a DB name"
+[[ -z "$CLUSTER" ]] && failexit "This test requires a cluster"
+
+sleepms=4000
+export DBNAME=$dbnm
+CDB2SQL_EXE=${CDB2SQL_EXE:-cdb2sql}
+failures=0
+inspid=""
+nodes=($CLUSTER)
+original_hide=()
+
+function sql
+{
+    "$CDB2SQL_EXE" ${CDB2_OPTIONS} "$dbnm" "$@"
+}
+
+function tunable_value
+{
+    sql --tabs --host "$1" "select value from comdb2_tunables where name = '$2'"
+}
+
+# Save settings before changing them. Keep the durability path's other controls
+# fixed so the only variable in the comparison is hide_non_durable_rcode.
+for node in "${nodes[@]}" ; do
+    value=$(tunable_value "$node" hide_non_durable_rcode) || failexit "read tunable on $node"
+    [[ $value == ON || $value == OFF ]] || failexit "unexpected hide_non_durable_rcode on $node: $value"
+    original_hide+=("$value")
+    [[ $(tunable_value "$node" replicant_retry_on_not_durable) == ON ]] ||
+        failexit "replicant_retry_on_not_durable must be ON (see lrl.options)"
+    [[ $(tunable_value "$node" durable_lsns) == OFF ]] ||
+        failexit "durable_lsns must be OFF (see lrl.options)"
+done
+retry_cap=$(tunable_value "${nodes[0]}" survive_n_master_swings) || failexit "read retry limit"
+[[ $retry_cap =~ ^[0-9]+$ ]] || failexit "invalid retry limit: $retry_cap"
+echo "survive_n_master_swings=$retry_cap"
+
+function cleanup
+{
+    typeset status=$? cleanup_status=0 idx restore_value
+    trap - EXIT
+    if [[ -n $inspid ]] ; then
+        kill "$inspid" 2>/dev/null
+        wait "$inspid" 2>/dev/null
+    fi
+    for ((idx=0; idx<${#nodes[@]}; idx++)) ; do
+        sql --host "${nodes[$idx]}" "put tunable 'debug_sleep_before_osql_ops_ms' 0" >/dev/null || cleanup_status=1
+        restore_value=0
+        [[ ${original_hide[$idx]} == ON ]] && restore_value=1
+        sql --host "${nodes[$idx]}" "put tunable 'hide_non_durable_rcode' $restore_value" >/dev/null || cleanup_status=1
+    done
+    [[ $cleanup_status == 0 ]] || failexit "could not restore tunables; see output above"
+    return "$status"
+}
+trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+
+function fail
+{
+    echo "FAILED: $*"
+    failures=$((failures+1))
+}
+
+function set_hide_non_durable
+{
+    typeset setting=$1 expected=OFF node actual
+    [[ $setting == 1 ]] && expected=ON
+    for node in "${nodes[@]}" ; do
+        sql --host "$node" "put tunable 'hide_non_durable_rcode' $setting" >/dev/null || failexit "set hide on $node"
+        actual=$(tunable_value "$node" hide_non_durable_rcode) || failexit "read hide on $node"
+        echo "$node: hide_non_durable_rcode=$actual"
+        [[ $actual == "$expected" ]] || failexit "expected $expected on $node, got $actual"
+    done
+}
+
+for node in "${nodes[@]}" ; do
+    sql --host "$node" "put tunable 'debug_sleep_before_osql_ops_ms' 0" >/dev/null || failexit "clear sleep on $node"
+done
+sql default "drop table if exists t1" >/dev/null || failexit "drop t1"
+sql default "create table t1 (i int primary key)" >/dev/null || failexit "create t1"
+sql default "create table counter (n int)" >/dev/null || failexit "create counter"
+sql default "insert into counter values(0)" >/dev/null || failexit "initialize counter"
+
+# Start a commit on a replicant, swing the master after the osql session opened on the old master
+# but before the ops are sent. Read committed must restart dispatch before
+# abort cleanup; snapshot + HASQL exercises the existing client replay path.
+# Usage: swing_during_commit <statement> <output file> <sql setup lines...>
+function swing_during_commit
+{
+    typeset statement=$1 caseout=$2
+    shift 2
+    typeset master replicant node replog before after marker
+    marker="failed to abort sorese transaction"
+    [[ $1 == "set transaction read committed" ]] && marker="retrying read committed dispatch after master change"
+
+    master=$(getmaster)
+    [[ -z $master ]] && failexit "could not find master"
+    replicant=""
+    for node in $CLUSTER ; do
+        if [[ $node != $master ]] ; then
+            replicant=$node
+            break
+        fi
+    done
+    [[ -z $replicant ]] && failexit "could not find a replicant"
+    echo "master $master, replicant $replicant"
+
+    replog=${TESTDIR}/logs/${dbnm}.${replicant}.db
+    [[ -f $replog ]] || failexit "no log for $replicant at $replog"
+    before=$(grep -c "$marker" "$replog")
+
+    sql --host "$replicant" \
+        "put tunable 'debug_sleep_before_osql_ops_ms' $sleepms" >/dev/null || failexit "could not set sleep tunable"
+
+    { for line in "$@" ; do echo "$line" ; done ; echo "$statement" ; } | \
+        sql --host "$replicant" - > "$caseout" 2>&1 &
+    inspid=$!
+
+    sleep 1
+    sql --host "$master" "exec procedure sys.cmd.send('downgrade')" >/dev/null || failexit "downgrade failed"
+    if wait "$inspid" ; then
+        insert_status=0
+    else
+        insert_status=$?
+    fi
+    inspid=""
+
+    sql --host "$replicant" \
+        "put tunable 'debug_sleep_before_osql_ops_ms' 0" >/dev/null || failexit "clear sleep"
+
+    echo "insert output ($caseout; cdb2sql exit=$insert_status):"
+    cat "$caseout"
+
+    after=$(grep -c "$marker" "$replog")
+    path_hits=$((after-before))
+    echo "$marker: $path_hits log hits"
+    [[ $path_hits -gt 0 ]] || fail "master swing missed the expected path on $replicant: $marker"
+
+    # Let the new master settle before the next step
+    sleep 5
+}
+
+function count_rows
+{
+    typeset count
+    count=$(sql --tabs default "select count(*) from t1 where i = $1") || return 1
+    [[ $count =~ ^[0-9]+$ ]] || return 1
+    echo "$count"
+}
+
+function client_result
+{
+    typeset output=$1 statement=$2 result
+    result=$(sed -n 's/.*failed with rc \([-0-9][0-9]*\).*/\1/p' "$output" | head -1)
+    if [[ -z $result ]] ; then
+        result=unknown
+        grep -Fqx "[$statement] rc 0" "$output" && result=0
+    fi
+    echo "$result"
+}
+
+printf 'hide_non_durable_rcode\tmode\tclient_rc\tcdb2sql_exit\tpath_hits\trows_after_call\trows_final\n' > results.tsv
+val=0
+for hide in 1 0 ; do
+    set_hide_non_durable "$hide"
+    for mode in read_committed snapshot_hasql ; do
+        val=$((val+1))
+        caseout=insert.hide${hide}.${mode}.out
+        statement="insert into t1 values($val)"
+        echo "case: hide_non_durable_rcode=$hide mode=$mode value=$val"
+        if [[ $mode == read_committed ]] ; then
+            swing_during_commit "$statement" "$caseout" "set transaction read committed"
+        else
+            swing_during_commit "$statement" "$caseout" "set transaction snapshot" "set hasql on"
+        fi
+
+        # Read the client code, not the shell's truncated exit status.
+        client_rc=$(client_result "$caseout" "$statement")
+        rows_after=$(count_rows "$val") || failexit "could not count row $val"
+        echo "observed: hide=$hide mode=$mode client_rc=$client_rc rows_after_call=$rows_after"
+
+        if [[ $mode == read_committed && $retry_cap == 0 ]] ; then
+            [[ $client_rc == -101 ]] || fail "hide=$hide: expected no-master rc -101, got $client_rc"
+            grep -q 'Unable to dispatch transaction after master change' "$caseout" || fail "missing dispatch error text"
+            [[ $rows_after == 0 ]] || fail "hide=$hide: failed dispatch wrote $rows_after rows"
+            if [[ $rows_after == 0 && $client_rc != 0 && $client_rc != unknown ]] ; then
+                sql default "insert into t1 values($val)" > "retry.hide${hide}.out" 2>&1 || fail "hide=$hide: application retry failed"
+            fi
+        else
+            [[ $client_rc == 0 && $insert_status == 0 ]] || fail "hide=$hide mode=$mode: expected success after retry"
+            [[ $rows_after == 1 ]] || fail "hide=$hide mode=$mode: wrote $rows_after rows, expected 1"
+        fi
+        rows_final=$(count_rows "$val") || failexit "could not count final row $val"
+        [[ $rows_final == 1 ]] || fail "hide=$hide mode=$mode: final row count $rows_final, expected 1"
+        printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\n' \
+            "$hide" "$mode" "$client_rc" "$insert_status" "$path_hits" "$rows_after" "$rows_final" >> results.tsv
+    done
+done
+
+# A non-idempotent SQL update must take effect once, including after resend.
+statement="update counter set n = n + 1"
+swing_during_commit "$statement" update.once.out "set transaction read committed"
+client_rc=$(client_result update.once.out "$statement")
+counter=$(sql --tabs default "select n from counter") || failexit "read counter"
+if [[ $retry_cap == 0 ]] ; then
+    [[ $client_rc == -101 && $counter == 0 ]] || fail "disabled retries: expected rc -101, counter 0; got $client_rc/$counter"
+    if [[ $client_rc == -101 && $counter == 0 ]] ; then
+        sql default "$statement" > update.retry.out 2>&1 || fail "counter application retry failed"
+    fi
+else
+    [[ $client_rc == 0 && $counter == 1 ]] || fail "update must apply once; got rc=$client_rc counter=$counter"
+fi
+counter_final=$(sql --tabs default "select n from counter") || failexit "read final counter"
+[[ $counter_final == 1 ]] || fail "expected final counter=1, got $counter_final"
+echo "Non-idempotent update: client_rc=$client_rc value_after_call=$counter value_final=$counter_final"
+
+total=$(sql --tabs default "select count(*) from t1") || failexit "could not count table"
+[[ $total == 4 ]] || fail "expected 4 final rows in t1, got $total"
+echo "Results (1=ON, 0=OFF; rows_final includes an application retry only when retry_cap=0):"
+cat results.tsv
+echo "Total final rows: $total"
+[[ $failures == 0 ]] || failexit "$failures check(s) failed; see results.tsv and per-case output"
+echo "Success"

@@ -1,0 +1,4 @@
+enable_snapshot_isolation
+replicant_retry_on_not_durable 1
+durable_lsns off
+logmsg level info

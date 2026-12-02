@@ -1037,6 +1037,42 @@ static inline int sock_restart_retryable_rcode(int restart_rc)
     }
 }
 
+int osql_sock_retry_dispatch(struct sqlclntstate *clnt)
+{
+    int rc = -1;
+
+    /* No commit has been sent. Keep the request identity and resend the
+     * cached operations, including selectv ranges, to the current master. */
+    for (int retries = 0; retries < gbl_allow_bplog_restarts; ++retries) {
+        poll(NULL, 0, gbl_master_retry_poll_ms);
+        rc = osql_sock_restart(clnt, 1, 1, 0);
+        if (!rc && clnt->arr)
+            rc = osql_serial_send_readset(clnt, NET_OSQL_SERIAL_RPL);
+        if (!rc && clnt->selectv_arr)
+            rc = osql_serial_send_readset(clnt, NET_OSQL_SOCK_RPL);
+        if (!rc)
+            return 0;
+        /* osql_sock_start already waited noleader_retry_duration_ms. Do not
+         * repeat that entire wait for every permitted master swing. */
+        if (clnt->osql.xerr.errval == ERR_NOMASTER || !sock_restart_retryable_rcode(rc))
+            break;
+    }
+
+    if (rc == SQLITE_TOOBIG || rc == SQLITE_COMDB2SCHEMA || rc == SQLITE_CLIENT_CHANGENODE)
+        return rc;
+    if (rc == ERR_SC) {
+        errstat_set_rc(&clnt->osql.xerr, ERR_SC);
+        return SQLITE_ABORT;
+    }
+    if (rc == ERR_RECOVER_DEADLOCK)
+        return SQLITE_BUSY;
+
+    /* Use the existing no-master result and SQLITE_ABORT's xerr path. This
+     * is a failure to dispatch, not a committed but non-durable write. */
+    errstat_set_rcstrf(&clnt->osql.xerr, ERR_NOMASTER, "Unable to dispatch transaction after master change");
+    return SQLITE_ABORT;
+}
+
 /**
  * Terminates a sosql session
  * Block processor is informed that all the rows are sent

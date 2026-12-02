@@ -1,0 +1,88 @@
+Live cluster regression for a master change during read-committed dispatch.
+
+Trigger
+-------
+A replicant opens an osql session on the master. The test-only tunable
+'debug_sleep_before_osql_ops_ms' pauses its SQL thread for four seconds before
+sending operations. After one second the test downgrades the old master.
+The first usedb message then returns OSQL_SEND_ERROR_WRONGMASTER.
+
+Read committed must restart dispatch before osql_sock_abort deletes the cached
+operations. This test makes real cdb2sql calls; the injected pause is a timing
+hook, not a reproduction of the historical timer stall.
+
+Expected results
+----------------
+The test explicitly sets and reads back hide_non_durable_rcode on every node.
+lrl.options fixes replicant_retry_on_not_durable=ON and durable_lsns=OFF.
+
+  hide   mode                 client rc   rows after call   final rows
+  ON     read committed       0           1                 1
+  ON     snapshot + HASQL     0           1                 1
+  OFF    read committed       0           1                 1
+  OFF    snapshot + HASQL     0           1                 1
+
+Read committed restarts the osql session on the server. Snapshot + HASQL keeps
+using the existing client replay path. Each case verifies the corresponding
+server-log marker, so a master swing that misses the injected pause fails the
+test. Each case has a different primary key; the final t1 count must be four.
+A separate 'update counter set n = n + 1' verifies one increment after resend.
+
+The no_retry variant sets survive_n_master_swings=0. Read committed must then
+return CDB2ERR_NOMASTER (-101), with no inserted row or applied increment.
+The test verifies the error message, then retries from the application and
+checks the final result. Snapshot + HASQL still succeeds through client replay.
+This checks disabled retries, not exhaustion after several attempted restarts.
+
+Before this fix, read committed returns rc 402 with hiding either ON or OFF.
+It reports a change-node error that maps directly to 'Non-durable write', even
+though the master never received a commit. Successful server retries now reach
+normal osql_sock_commit handling; actual durability errors retain their existing
+policy. No cdb2api change is required by this patch.
+
+Scope
+-----
+The new retry is limited to a non-distributed read-committed transaction whose
+usedb send detects a different master before commit. Snapshot/serializable,
+distributed transactions, DDL, other send failures, and errors after sending
+commit retain their existing handling. The generic CHANGENODE -> 402 mapping
+and hide_non_durable_rcode itself are unchanged.
+
+Run
+---
+Use the cluster test harness with server binaries built from this branch:
+
+  cd tests
+  make commit_nomaster_retry
+  make commit_nomaster_retry_no_retry_generated
+
+For the existing Docker setup, run those commands in m0 from
+/Users/rkalicheti1/src/tests after installing the binaries on all four nodes.
+The test timeout is five minutes. Assertion failures are collected so all four
+cases are printed. Setup/query failures stop the run. Exit cleanup resets the
+debug sleep to zero and restores each node's original hide setting.
+
+Output
+------
+The full console output, including the result table and counter check, is in
+${TESTDIR}/logs/${DBNAME}.testcase. In the test working directory:
+
+  results.tsv                           codes, exit status, path log hits,
+                                        rows after the call and after retry
+  insert.hide{1,0}.read_committed.out    raw client output
+  insert.hide{1,0}.snapshot_hasql.out    raw client output
+  retry.hide{1,0}.out                    app retries in the no_retry variant
+  update.once.out                       non-idempotent update output
+  update.retry.out                      update app retry in no_retry variant
+
+client_rc comes from statement output. cdb2sql_exit is the process exit status;
+it is not the full database error code. 'path_hits' counts server dispatch
+retry markers for read committed and failed-abort markers for snapshot/HASQL.
+
+Related tests
+-------------
+../final_non_durable_retry.test/ forces actual durability-check failures and
+checks hide ON/OFF, constraint errors, and retry limits. Its read-committed
+variant is final_non_durable_retry_recom_generated.
+../master_load_commit.test/ checks an explicit blocksql non-durable commit's
+error message. Neither forces this pre-commit usedb dispatch failure.

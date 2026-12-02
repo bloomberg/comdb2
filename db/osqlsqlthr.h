@@ -140,6 +140,10 @@ int osql_sock_start_deferred(struct sqlclntstate *clnt);
  */
 int osql_sock_commit(struct sqlclntstate *clnt, int type, enum trans_clntcomm sideeffects);
 
+/* Resend a read-committed transaction after a master change, before commit.
+ * The caller must retain its shadow tables and registered osql session. */
+int osql_sock_retry_dispatch(struct sqlclntstate *clnt);
+
 /**
  * Terminates a sosql session
  * It notifies the block processor to abort the request
