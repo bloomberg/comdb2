@@ -8300,20 +8300,6 @@ int sqlite3Select(
 #endif
     }
 
-    /* Convert unused result columns of the subquery into simple NULL
-    ** expressions, to avoid unneeded searching and computation.
-    */
-    if( disableUnusedSubqueryResultColumns(pItem) ){
-#if TREETRACE_ENABLED
-      if( sqlite3TreeTrace & 0x4000 ){
-        TREETRACE(0x4000,pParse,p,
-            ("Change unused result columns to NULL for subquery %d:\n",
-             pSub->selId));
-        sqlite3TreeViewSelect(0, p, 0);
-      }
-#endif
-    }
-
     zSavedAuthContext = pParse->zAuthContext;
     pParse->zAuthContext = pItem->zName;
 
