@@ -192,10 +192,24 @@ static int print_log_records(bdb_state_type *bdb_state, DB_LSN *lsn)
    failing recovery and the
    db is potentially corrupt.
 */
-static int get_next_addrem_buffer(bdb_state_type *bdb_state, DB_LSN *lsn,
-                                  void *buf, int len, int *outlen, int *outpage,
-                                  int *outidx, int *have_record,
-                                  DB_LSN *nextlsn)
+/* Allocate (or reuse) the exact-size record buffer for get_next_addrem_buffer's alloc mode */
+static int alloc_record_buf(void **allocp, void **buf, int *len, int need)
+{
+    if (*allocp && *len >= need)
+        return 0;
+    free(*allocp);
+    if ((*allocp = malloc(need > 0 ? need : 1)) == NULL) {
+        *len = 0;
+        return ENOMEM;
+    }
+    *buf = *allocp;
+    *len = need;
+    return 0;
+}
+
+/* With allocp, buf/len are ignored and an exact-size buffer is malloc'd once the size is known */
+static int get_next_addrem_buffer(bdb_state_type *bdb_state, DB_LSN *lsn, void *buf, int len, int *outlen, int *outpage,
+                                  int *outidx, int *have_record, DB_LSN *nextlsn, void **allocp)
 {
     void *p = NULL;
     int off = 0;
@@ -221,6 +235,11 @@ static int get_next_addrem_buffer(bdb_state_type *bdb_state, DB_LSN *lsn,
 
     bzero(&logent, sizeof(DBT));
     rc = 0;
+    if (allocp) {
+        *allocp = NULL;
+        buf = NULL;
+        len = 0;
+    }
     while (rc == 0 && lsn->file != 0) {
         if (p) {
             __os_free(bdb_state->dbenv, p);
@@ -296,6 +315,8 @@ static int get_next_addrem_buffer(bdb_state_type *bdb_state, DB_LSN *lsn,
                        be in the hdr
                        section of the record. */
                     *outlen = addrem_rec->dbt.size;
+                    if (allocp && (rc = alloc_record_buf(allocp, &buf, &len, addrem_rec->dbt.size)) != 0)
+                        goto done;
 
                     if (buf && addrem_rec->dbt.size > len) {
                         *have_record = 0;
@@ -326,10 +347,19 @@ static int get_next_addrem_buffer(bdb_state_type *bdb_state, DB_LSN *lsn,
                         }
                         *outlen = ov->tlen;
                         off = ov->tlen;
+                        if (allocp && (rc = alloc_record_buf(allocp, &buf, &len, ov->tlen)) != 0)
+                            goto done;
+                        /* The __db_big pieces are copied in below; never past the caller's buffer */
+                        if (buf && ov->tlen > len) {
+                            *have_record = 0;
+                            goto done;
+                        }
                     } else if (B_TYPE(kd) == B_KEYDATA) {
                         /* we don't have off-page duplicates, so this is a real
                          * entry */
                         *outlen = kd->len;
+                        if (allocp && (rc = alloc_record_buf(allocp, &buf, &len, kd->len)) != 0)
+                            goto done;
                         if (buf && (kd->len > len)) {
                             /* huh? */
                             logmsg(LOGMSG_ERROR, "no record: len %d expected %d %d\n",
@@ -411,8 +441,13 @@ done:
         *lsn = prevlsn;
     if (cur)
         cur->close(cur, 0);
-    if (!have_record)
+    if (!*have_record) {
         logmsg(LOGMSG_ERROR, "no record\n");
+        if (allocp && *allocp) {
+            free(*allocp);
+            *allocp = NULL;
+        }
+    }
     return rc;
 }
 
@@ -431,19 +466,44 @@ int bdb_reconstruct_add(bdb_state_type *bdb_state, DB_LSN *startlsn, void *key,
     if (!p_keylen)
         p_keylen = &outlen;
 
-    rc = get_next_addrem_buffer(bdb_state, &lsn, data, datalen, p_dtalen, NULL,
-                                NULL, &have_record, &nextlsn);
+    rc = get_next_addrem_buffer(bdb_state, &lsn, data, datalen, p_dtalen, NULL, NULL, &have_record, &nextlsn, NULL);
     if (rc == BDBERR_NO_LOG)
         return rc;
     if (rc)
         return -1;
-    rc = get_next_addrem_buffer(bdb_state, &nextlsn, key, keylen, p_keylen,
-                                NULL, NULL, &have_record, &nextlsn);
+    rc = get_next_addrem_buffer(bdb_state, &nextlsn, key, keylen, p_keylen, NULL, NULL, &have_record, &nextlsn, NULL);
     if (rc == BDBERR_NO_LOG)
         return rc;
     if (rc)
         return -1;
 
+    return 0;
+}
+
+/* Like bdb_reconstruct_add, but *data is malloc'd to the record's exact size; caller frees */
+int bdb_reconstruct_add_alloc(bdb_state_type *bdb_state, DB_LSN *startlsn, void *key, int keylen, void **data,
+                              int *p_dtalen, int *p_keylen)
+{
+    int rc, outlen, have_record = 0;
+    DB_LSN nextlsn = {1, 0};
+    DB_LSN lsn = *startlsn;
+
+    if (!p_dtalen)
+        p_dtalen = &outlen;
+    if (!p_keylen)
+        p_keylen = &outlen;
+
+    rc = get_next_addrem_buffer(bdb_state, &lsn, NULL, 0, p_dtalen, NULL, NULL, &have_record, &nextlsn, data);
+    if (rc == 0 && *data == NULL)
+        rc = -1;
+    if (rc == 0)
+        rc = get_next_addrem_buffer(bdb_state, &nextlsn, key, keylen, p_keylen, NULL, NULL, &have_record, &nextlsn,
+                                    NULL);
+    if (rc) {
+        free(*data);
+        *data = NULL;
+        return rc == BDBERR_NO_LOG ? rc : -1;
+    }
     return 0;
 }
 
@@ -557,9 +617,8 @@ int bdb_reconstruct_delete(bdb_state_type *bdb_state, DB_LSN *startlsn,
     /* look for the last two records (ie first in log order) */
     do {
         i++;
-        rc = get_next_addrem_buffer(bdb_state, &lsn, buf[i % 2], alloclen,
-                                    &outlen[i % 2], &pages[i % 2],
-                                    &indexes[i % 2], &haveit[i % 2], &nextlsn);
+        rc = get_next_addrem_buffer(bdb_state, &lsn, buf[i % 2], alloclen, &outlen[i % 2], &pages[i % 2],
+                                    &indexes[i % 2], &haveit[i % 2], &nextlsn, NULL);
         if (rc == BDBERR_NO_LOG)
             return rc;
     } while (nextlsn.file != 0 && (!haveit[0] || !haveit[1]));
@@ -627,9 +686,8 @@ int bdb_reconstruct_update(bdb_state_type *bdb_state, DB_LSN *startlsn,
 again1:
     pvlen = prevdatalen ? *prevdatalen : 0;
     do {
-        rc = get_next_addrem_buffer(bdb_state, &lsn, pvlen ? prevdata : NULL,
-                                    pvlen, &outlen, &tmp_page, &tmp_index,
-                                    &haveit, &nextlsn);
+        rc = get_next_addrem_buffer(bdb_state, &lsn, pvlen ? prevdata : NULL, pvlen, &outlen, &tmp_page, &tmp_index,
+                                    &haveit, &nextlsn, NULL);
     } while (rc == 0 && nextlsn.file != 0 && haveit == 0);
 
     if (rc == BDBERR_NO_LOG || nextlsn.file == 0 || haveit == 0)
@@ -640,9 +698,8 @@ again1:
 
     /* Get prev index */
     pvlen = prevkeylen ? *prevkeylen : 0;
-    rc = get_next_addrem_buffer(bdb_state, &lsn, pvlen ? prevkey : NULL, pvlen,
-                                &outlen, &tmp_page, &tmp_index, &haveit,
-                                &nextlsn);
+    rc = get_next_addrem_buffer(bdb_state, &lsn, pvlen ? prevkey : NULL, pvlen, &outlen, &tmp_page, &tmp_index, &haveit,
+                                &nextlsn, NULL);
 
     if (rc == BDBERR_NO_LOG || nextlsn.file == 0)
         return rc;
@@ -664,9 +721,8 @@ again1:
 again2:
     pvlen = newdatalen ? *newdatalen : 0;
     do {
-        rc = get_next_addrem_buffer(bdb_state, &lsn, pvlen ? newdata : NULL,
-                                    pvlen, &outlen, &tmp_page, &tmp_index,
-                                    &haveit, &nextlsn);
+        rc = get_next_addrem_buffer(bdb_state, &lsn, pvlen ? newdata : NULL, pvlen, &outlen, &tmp_page, &tmp_index,
+                                    &haveit, &nextlsn, NULL);
     } while (rc == 0 && nextlsn.file != 0 && haveit == 0);
 
     if (rc == BDBERR_NO_LOG || nextlsn.file == 0 || haveit == 0)
@@ -677,9 +733,8 @@ again2:
 
     /* Get newdata */
     pvlen = newkeylen ? *newkeylen : 0;
-    rc = get_next_addrem_buffer(bdb_state, &lsn, pvlen ? newkey : NULL, pvlen,
-                                &outlen, &tmp_page, &tmp_index, &haveit,
-                                &nextlsn);
+    rc = get_next_addrem_buffer(bdb_state, &lsn, pvlen ? newkey : NULL, pvlen, &outlen, &tmp_page, &tmp_index, &haveit,
+                                &nextlsn, NULL);
 
     if (rc == BDBERR_NO_LOG || nextlsn.file == 0)
         return rc;
@@ -691,6 +746,61 @@ again2:
         *newkeylen = outlen;
 
     return 0;
+}
+
+/* Like bdb_reconstruct_update for the data records only, with both malloc'd to exact size; caller frees */
+int bdb_reconstruct_update_alloc(bdb_state_type *bdb_state, DB_LSN *startlsn, int *page, int *index, void **prevdata,
+                                 int *prevdatalen, void **newdata, int *newdatalen)
+{
+    int outlen, rc, tmp_page, tmp_index, haveit;
+    DB_LSN nextlsn;
+    DB_LSN lsn = *startlsn;
+
+    *prevdata = *newdata = NULL;
+again1:
+    free(*prevdata);
+    do {
+        rc = get_next_addrem_buffer(bdb_state, &lsn, NULL, 0, &outlen, &tmp_page, &tmp_index, &haveit, &nextlsn,
+                                    prevdata);
+    } while (rc == 0 && nextlsn.file != 0 && haveit == 0);
+    if (rc == BDBERR_NO_LOG || nextlsn.file == 0 || haveit == 0 || *prevdata == NULL)
+        goto nolog;
+    *prevdatalen = outlen;
+
+    /* Skip the previous index */
+    rc = get_next_addrem_buffer(bdb_state, &lsn, NULL, 0, &outlen, &tmp_page, &tmp_index, &haveit, &nextlsn, NULL);
+    if (rc == BDBERR_NO_LOG || nextlsn.file == 0)
+        goto nolog;
+    if (!haveit)
+        goto again1;
+    if (page)
+        *page = tmp_page;
+    if (index)
+        *index = tmp_index;
+
+again2:
+    free(*newdata);
+    do {
+        rc = get_next_addrem_buffer(bdb_state, &lsn, NULL, 0, &outlen, &tmp_page, &tmp_index, &haveit, &nextlsn,
+                                    newdata);
+    } while (rc == 0 && nextlsn.file != 0 && haveit == 0);
+    if (rc == BDBERR_NO_LOG || nextlsn.file == 0 || haveit == 0 || *newdata == NULL)
+        goto nolog;
+    *newdatalen = outlen;
+
+    /* Skip the new index */
+    rc = get_next_addrem_buffer(bdb_state, &lsn, NULL, 0, &outlen, &tmp_page, &tmp_index, &haveit, &nextlsn, NULL);
+    if (rc == BDBERR_NO_LOG || nextlsn.file == 0)
+        goto nolog;
+    if (!haveit)
+        goto again2;
+    return 0;
+
+nolog:
+    free(*prevdata);
+    free(*newdata);
+    *prevdata = *newdata = NULL;
+    return BDBERR_NO_LOG;
 }
 
 int bdb_reconstruct_key_update(bdb_state_type *bdb_state, DB_LSN *startlsn,
@@ -785,11 +895,29 @@ done:
 }
 
 /* Unlike reconstruct-key update, the memory has already been allocated. */
-int bdb_reconstruct_inplace_update(bdb_state_type *bdb_state, DB_LSN *startlsn,
-                                   void *origd, int *origd_sz, void *newd,
-                                   int *newd_sz, int *offset, int *outpage,
-                                   int *outidx)
+/* Allocate one side of an inplace update and point ovcur and origd/newd at it */
+static int inplace_alloc_side(void **ovp, void **ovcur, int *ovcap, int *ovlen, int need, void **origd, void **newd,
+                              void **origdp)
 {
+    int rc;
+    if ((rc = alloc_record_buf(ovp, ovcur, ovcap, need)) != 0)
+        return rc;
+    if (ovp == origdp)
+        *origd = *ovcur;
+    else
+        *newd = *ovcur;
+    if (ovlen)
+        *ovlen = 0;
+    return 0;
+}
+
+/* With origdp/newdp, that side is malloc'd to its exact size once known (and origd/newd ignored) */
+static int reconstruct_inplace_update_int(bdb_state_type *bdb_state, DB_LSN *startlsn, void *origd, int *origd_sz,
+                                          void *newd, int *newd_sz, int *offset, int *outpage, int *outidx,
+                                          void **origdp, void **newdp)
+{
+    int origd_cap = 0, newd_cap = 0, *ovcap = NULL;
+    void **ovp = NULL;
     int rc = 0, foundit = 0, off = 0;
     DB_LSN lsn = *startlsn, prevlsn;
     DBT logent = {0};
@@ -856,6 +984,19 @@ int bdb_reconstruct_inplace_update(bdb_state_type *bdb_state, DB_LSN *startlsn,
                 goto done;
             }
 
+            if (origdp) {
+                if ((rc = alloc_record_buf(origdp, &origd, &origd_cap, repl->orig.size)) != 0)
+                    goto done;
+                if (origd_sz)
+                    *origd_sz = 0;
+            }
+            if (newdp) {
+                if ((rc = alloc_record_buf(newdp, &newd, &newd_cap, repl->repl.size)) != 0)
+                    goto done;
+                if (newd_sz)
+                    *newd_sz = 0;
+            }
+
             /* Copy the reconstructed record. */
             if (origd) {
                 /* Make sure that our sizes agree. */
@@ -909,9 +1050,13 @@ int bdb_reconstruct_inplace_update(bdb_state_type *bdb_state, DB_LSN *startlsn,
             if (IS_REM_OPCODE(addrem_rec->opcode)) {
                 ovcur = origd;
                 ovlen = origd_sz;
+                ovp = origdp;
+                ovcap = &origd_cap;
             } else {
                 ovcur = newd;
                 ovlen = newd_sz;
+                ovp = newdp;
+                ovcap = &newd_cap;
             }
 
             kd = NULL;
@@ -924,6 +1069,11 @@ int bdb_reconstruct_inplace_update(bdb_state_type *bdb_state, DB_LSN *startlsn,
 
             if (addrem_rec->opcode == DB_ADD_DUP &&
                 (kd == NULL || B_TYPE(kd) == 0)) {
+                if (ovp && (rc = inplace_alloc_side(ovp, &ovcur, ovcap, ovlen, addrem_rec->dbt.size, &origd, &newd,
+                                                    origdp)) != 0) {
+                    __os_free(bdb_state->dbenv, addrem_rec);
+                    goto done;
+                }
                 if (ovcur && ovlen && *ovlen > 0)
                     assert(*ovlen >= addrem_rec->dbt.size);
                 if (ovcur)
@@ -946,9 +1096,19 @@ int bdb_reconstruct_inplace_update(bdb_state_type *bdb_state, DB_LSN *startlsn,
                         M_32_SWAP(ov->tlen);
                     }
                     off = ov->tlen;
+                    if (ovp &&
+                        (rc = inplace_alloc_side(ovp, &ovcur, ovcap, ovlen, ov->tlen, &origd, &newd, origdp)) != 0) {
+                        __os_free(bdb_state->dbenv, addrem_rec);
+                        goto done;
+                    }
                     if (ovlen)
                         *ovlen = ov->tlen;
                 } else if (B_TYPE(kd) == B_KEYDATA) {
+                    if (ovp &&
+                        (rc = inplace_alloc_side(ovp, &ovcur, ovcap, ovlen, kd->len, &origd, &newd, origdp)) != 0) {
+                        __os_free(bdb_state->dbenv, addrem_rec);
+                        goto done;
+                    }
                     if (ovcur && ovlen && *ovlen > 0)
                         assert(*ovlen >= kd->len);
                     if (ovcur)
@@ -981,7 +1141,7 @@ int bdb_reconstruct_inplace_update(bdb_state_type *bdb_state, DB_LSN *startlsn,
                     foundit = 1;
                     __os_free(bdb_state->dbenv, big_rec);
                     big_rec = NULL;
-                    if (ovcur == origd && newd != NULL) {
+                    if (ovcur == origd && (newd != NULL || newdp != NULL)) {
                         ovlen = NULL;
                         ovcur = NULL;
                     } else {
@@ -1017,7 +1177,33 @@ done:
     if (repl)
         __os_free(bdb_state->dbenv, repl);
 
+    if (rc) {
+        if (origdp) {
+            free(*origdp);
+            *origdp = NULL;
+        }
+        if (newdp) {
+            free(*newdp);
+            *newdp = NULL;
+        }
+    }
     return rc;
+}
+
+int bdb_reconstruct_inplace_update(bdb_state_type *bdb_state, DB_LSN *startlsn, void *origd, int *origd_sz, void *newd,
+                                   int *newd_sz, int *offset, int *outpage, int *outidx)
+{
+    return reconstruct_inplace_update_int(bdb_state, startlsn, origd, origd_sz, newd, newd_sz, offset, outpage, outidx,
+                                          NULL, NULL);
+}
+
+/* Like bdb_reconstruct_inplace_update, with both records malloc'd to exact size; caller frees */
+int bdb_reconstruct_inplace_update_alloc(bdb_state_type *bdb_state, DB_LSN *startlsn, void **origd, int *origd_sz,
+                                         void **newd, int *newd_sz, int *offset, int *outpage, int *outidx)
+{
+    *origd = *newd = NULL;
+    return reconstruct_inplace_update_int(bdb_state, startlsn, NULL, origd_sz, NULL, newd_sz, offset, outpage, outidx,
+                                          origd, newd);
 }
 
 /* TODO: all the log records need to be modified to take
@@ -2219,11 +2405,12 @@ static char *opstr(db_recops op)
     }
 }
 
+/* db_printlog-only scratch buffers, sized for the largest odh2 record plus header. */
 static char *printmemarg1(void)
 {
     static char *u = NULL;
     if (!u)
-        u = malloc(MAXBLOBLENGTH + 7);
+        u = malloc((size_t)MAXBLOBLENGTH2 + ODH_SIZE_RESERVE);
     return u;
 }
 
@@ -2231,7 +2418,7 @@ static char *printmemarg2(void)
 {
     static char *u = NULL;
     if (!u)
-        u = malloc(MAXBLOBLENGTH + 7);
+        u = malloc((size_t)MAXBLOBLENGTH2 + ODH_SIZE_RESERVE);
     return u;
 }
 
@@ -2306,9 +2493,8 @@ int handle_undo_add_dta(DB_ENV *dbenv, u_int32_t rectype,
 
             if (!llldta)
                 llldta = printmemarg1();
-            bdb_reconstruct_add(bdb_state, &lll, &lllgenid,
-                                sizeof(unsigned long long), llldta,
-                                MAXBLOBLENGTH + 7, &lllout, NULL);
+            bdb_reconstruct_add(bdb_state, &lll, &lllgenid, sizeof(unsigned long long), llldta,
+                                MAXBLOBLENGTH2 + ODH_SIZE_RESERVE, &lllout, NULL);
 
             printf(" --genid %16llx\n", lllgenid);
             printf(" --dta [%d]  ", lllout);
@@ -2400,9 +2586,8 @@ int handle_undo_add_dta_lk(DB_ENV *dbenv, u_int32_t rectype,
              * db_printlog. */
             if (!llldta)
                 llldta = printmemarg1();
-            bdb_reconstruct_add(bdb_state, &lll, &lllgenid,
-                                sizeof(unsigned long long), llldta,
-                                MAXBLOBLENGTH + 7, &lllout, NULL);
+            bdb_reconstruct_add(bdb_state, &lll, &lllgenid, sizeof(unsigned long long), llldta,
+                                MAXBLOBLENGTH2 + ODH_SIZE_RESERVE, &lllout, NULL);
 
             printf(" --genid %16llx\n", lllgenid);
             printf(" --dta [%d]  ", lllout);
