@@ -748,6 +748,8 @@ REGISTER_TUNABLE("init_with_odh2",
                  "(insert/update timestamps, 32-bit length). Requires "
                  "on-disk header; a rebuild converts existing rows. (Default: on)",
                  TUNABLE_BOOLEAN, &gbl_init_with_odh2, NOARG, NULL, NULL, NULL, NULL);
+REGISTER_TUNABLE("sc_scanmode", "Test only: default schema change scan mode (0 index, 2 dump, 4 parallel, 5 pageorder)",
+                 TUNABLE_INTEGER, &gbl_default_sc_scanmode, 0, NULL, NULL, NULL, NULL);
 REGISTER_TUNABLE("init_with_ondisk_header",
                  "Initialize tables with on-disk header. (Default: on)",
                  TUNABLE_BOOLEAN, &gbl_init_with_odh, READONLY | NOARG, NULL,
