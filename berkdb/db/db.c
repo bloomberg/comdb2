@@ -976,6 +976,22 @@ __fileid_track_forget(dbenv, dbp)
 }
 
 /*
+ * Without ufid logging, records name the file only by dbreg id, and the master
+ * keeps using this id while the file stays live, so revoking it would leave the
+ * replicant unable to apply them. A dbreg close record or __dbreg_close_files
+ * closes it instead.
+ */
+static int
+__db_dbreg_owned(dbp)
+	DB *dbp;
+{
+	extern int gbl_ufid_log;
+
+	return (!gbl_ufid_log && dbp->log_filename != NULL &&
+	    dbp->log_filename->id != DB_LOGFILEID_INVALID);
+}
+
+/*
  * __db_close_recover_dbps --
  *	Close the handles recovery or replication opened on fileid (on every
  *	file if fileid is NULL), other than exclude. The ufid hash keeps only
@@ -1003,7 +1019,8 @@ __db_close_recover_dbps(dbenv, fileid, exclude, txn, flags)
 		LIST_FOREACH(ldbp, &dbenv->dblist, dblistlinks)
 			if (ldbp != exclude && F_ISSET(ldbp, DB_AM_RECOVER) &&
 			    (fileid == NULL ||
-			    memcmp(ldbp->fileid, fileid, DB_FILE_ID_LEN) == 0))
+			    (memcmp(ldbp->fileid, fileid, DB_FILE_ID_LEN) == 0 &&
+			    !__db_dbreg_owned(ldbp))))
 				break;
 		MUTEX_THREAD_UNLOCK(dbenv, dbenv->dblist_mutexp);
 		if (ldbp == NULL)
