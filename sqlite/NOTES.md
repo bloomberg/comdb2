@@ -962,6 +962,17 @@ until the tree builds.
   Also, although unreachable, sqlite code that we compile still requires the
   `TK_RETURNING` token to be defined in order to compile.
 
+- **DECISION**: Keep SQLite 3.35's untargeted `ON CONFLICT DO UPDATE` (the
+  last `ON CONFLICT` clause may omit the conflict target). Before the upgrade
+  this was a syntax error in comdb2. When the new row clashes with several
+  unique keys, only one existing row is updated: the one that clashes on the
+  unique key declared last, because SQLite checks unique indexes newest first.
+  For example, with `t(i int primary key, j int, k int unique)` holding
+  `(0,1,0)` and `(1,0,1)`, `INSERT INTO t VALUES(0,9,1) ON CONFLICT DO UPDATE
+  SET j=99` updates the row with `i=1`. Stock SQLite does the same for tables
+  without an `INTEGER PRIMARY KEY`; comdb2 has no rowid primary key, so this
+  rule always applies.
+
 ### `sqlite/src/random.c`
 
 - We've made the random number generator thread-local instead of global to
