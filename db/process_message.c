@@ -65,6 +65,7 @@ extern int __berkdb_read_alarm_ms;
 #include "reverse_conn.h"
 #include "phys_rep.h"
 #include "disttxn.h"
+#include "bdb_fetch.h"
 #include "fdb_fend.h"
 #include "rtcpu.h"
 #include "machcache.h"
@@ -90,7 +91,6 @@ extern int gbl_early;
 extern int gbl_reallyearly;
 extern int gbl_udp;
 extern int gbl_prefault_udp;
-extern int gbl_prefault_latency;
 extern int gbl_force_incoherent;
 extern int gbl_force_incoherent_master;
 extern int gbl_utxnid_log;
@@ -1037,6 +1037,34 @@ clipper_usage:
             }
             tok = segtok(line, lline, &st, &ltok);
         }
+#ifdef COMDB2_TEST
+    } else if (tokcmp(tok, ltok, "osqlpf_nolock_fuzz") == 0) {
+        /* osqlpf_nolock_fuzz <table> [iterations [seed]]: run the page step
+           of the osql prefault descent without page locks on damaged copies
+           of the interior pages of the table */
+        char table[MAXTABLELEN];
+        struct dbtable *db;
+        int iters = 100000, seed = 1;
+
+        tok = segtok(line, lline, &st, &ltok);
+        if (ltok == 0) {
+            logmsg(LOGMSG_ERROR, "expected table name\n");
+            return -1;
+        }
+        tokcpy0(tok, ltok, table, sizeof(table));
+        tok = segtok(line, lline, &st, &ltok);
+        if (ltok > 0)
+            iters = toknum(tok, ltok);
+        tok = segtok(line, lline, &st, &ltok);
+        if (ltok > 0)
+            seed = toknum(tok, ltok);
+        rdlock_schema_lk();
+        if ((db = get_dbtable_by_name(table)) == NULL)
+            logmsg(LOGMSG_ERROR, "unknown table '%s'\n", table);
+        else
+            bdb_prefault_nolock_fuzz(db->handle, iters, seed);
+        unlock_schema_lk();
+#endif
     } else if (tokcmp(tok, ltok, "pfrmtof") == 0) {
         if (!gbl_pfaultrmt) {
            logmsg(LOGMSG_USER, "remote pfault already switched off for dtastripe\n");
@@ -1077,15 +1105,6 @@ clipper_usage:
            logmsg(LOGMSG_USER, "Osql io prefault is DISABLED\n");
         }
         thdpool_print_stats(stdout, gbl_osqlpfault_thdpool);
-    } else if (tokcmp(tok, ltok, "set_udp_prefault_latency") == 0) {
-        tok = segtok(line, lline, &st, &ltok);
-        if (ltok) {
-            gbl_prefault_latency = toknum(tok, ltok);
-           logmsg(LOGMSG_USER, "set prefault latency to %d seconds\n",
-                   gbl_prefault_latency);
-        } else {
-           logmsg(LOGMSG_USER, "set_udp_prefault_latency requires a number argument\n");
-        }
     } else if (tokcmp(tok, ltok, "get_udp_prefault_status") == 0) {
         if (gbl_prefault_udp) {
            logmsg(LOGMSG_USER, "prefault upd was enabled on this node\n");

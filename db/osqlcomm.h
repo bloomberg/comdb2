@@ -350,38 +350,46 @@ netinfo_type *osql_get_netinfo(void);
 int osql_comm_diffstat(struct reqlogger *statlogger, int *have_scon_header);
 
 enum osqlpfrq_type {
-    OSQLPFRQ_OLDDATA = 1, /* given a table, genid : fault the dta record */
-    OSQLPFRQ_OLDKEY = 5,  /* given a table, key   : fault the ix record  */
-    OSQLPFRQ_NEWKEY = 6,  /* given a table, key   : fault the ix record  */
+    OSQLPFRQ_KEY = 5, /* given a table, key   : fault the ix record  */
 
-    OSQLPFRQ_OLDDATA_OLDKEYS = 3, /* given a table, genid :
-                                         1) fault the dta record.
-                                         2) then form all keys, and
-                                            enque OSQLPRFQ_KEY for each
-                                  */
-    OSQLPFRQ_NEWDATA_NEWKEYS = 2, /* given a table, record:
-                                         1) fault the dta record.
-                                         2) then form all keys, and
-                                           enque OSQLPRFQ_KEY for each
-                                  */
-    OSQLPFRQ_OLDDATA_OLDKEYS_NEWKEYS =
-        4, /* given a table,genid :
-                  1) fault the dta record.
-                  2) then form all keys from found record
-                     and enque OSQLPRFQ_KEY for each
-                  3) form new record based on found
-                     record + input record and
-                  4) form all keys from new record and
-                     enque OSQLPRFQ_KEY for each
-           */
+    OSQLPFRQ_OLDDATA_OLDKEYS = 3,         /* given a table, genid :
+                                                 1) fault the dta record.
+                                                 2) then form all keys, and
+                                                    enque OSQLPRFQ_KEY for each
+                                          */
+    OSQLPFRQ_NEWDATA_NEWKEYS = 2,         /* given a table, record:
+                                                 1) fault the dta record.
+                                                 2) then form all keys, and
+                                                   enque OSQLPRFQ_KEY for each
+                                          */
+    OSQLPFRQ_OLDDATA_OLDKEYS_NEWKEYS = 4, /* given a table,genid :
+                                                 1) fault the dta record.
+                                                 2) then form all keys from found record
+                                                    and enque OSQLPRFQ_KEY for each
+                                                 3) form new record based on found
+                                                    record + input record and
+                                                 4) form all keys from new record and
+                                                    enque OSQLPRFQ_KEY for each
+                                          */
 
     OSQLPFRQ_EXITTHD = 7,
+    /* given a table, the old and/or new record of the row the block processor
+       is about to change: form its keys, enque OSQLPFRQ_KEY for each but one,
+       and fault that one */
+    OSQLPFRQ_BPROW = 8,
     OSQLPFRQ_OSQLREQ = 99
 };
 
-int osql_page_prefault(char *rpl, int rplen, struct dbtable **last_db,
-                       int **iq_step_ix, unsigned long long rqid, uuid_t uuid,
+/* the table of a session's last USEDB, as the replica named it */
+struct osqlpf_tbl {
+    char name[MAXTABLELEN]; /* "": no table (unknown, a queue, or no USEDB yet) */
+    int version;
+};
+int osql_page_prefault(char *rpl, int rplen, struct osqlpf_tbl *tbl, int **iq_step_ix, unsigned long long rqid,
                        unsigned long long seq);
+void osqlpf_bp_keys(struct ireq *iq, const void *oldrec, const void *newrec);
+void osqlpf_slot_applying(int *slot);
+void osqlpf_slot_put(int *slot);
 
 int osql_set_usedb(struct ireq *iq, const char *tablename, int tableversion,
                    int step, struct block_err *err);
