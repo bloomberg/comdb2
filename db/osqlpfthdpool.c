@@ -737,7 +737,6 @@ int osql_page_prefault(char *rpl, int rplen, struct osqlpf_tbl *tbl, int **iq_st
 int gbl_osqlpf_bp_keys = 1;
 void osqlpf_bp_keys(struct ireq *iq, const void *oldrec, const void *newrec)
 {
-    static __thread unsigned probe;
     struct dbtable *db = iq->usedb;
     int *slot = iq->osql_step_ix;
     osqlpf_step *s;
@@ -774,7 +773,7 @@ void osqlpf_bp_keys(struct ireq *iq, const void *oldrec, const void *newrec)
         for (ix = 1; ix < db->nix; ix++)
             if (ix_prefault_keysize(db, ix) && ATOMIC_LOAD32(c[ix]) < OSQLPF_IX_CACHED)
                 break;
-        if ((all_cached = ix == db->nix) && ++probe % OSQLPF_IX_PROBE != 0) {
+        if ((all_cached = ix == db->nix) && ATOMIC_ADD32(db->osqlpf_bp_probe, 1) % OSQLPF_IX_PROBE != 0) {
             ATOMIC_ADD64(pf_bpk_warm, 1);
             return;
         }
