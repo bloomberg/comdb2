@@ -70,11 +70,15 @@ static const unsigned char aiClass[] = {
 /* 2x */    7, 15,  8,  5,  4, 22, 24,  8, 17, 18, 21, 20, 23, 11, 26, 16,
 /* 3x */    3,  3,  3,  3,  3,  3,  3,  3,  3,  3,  5, 19, 12, 14, 13,  6,
 /* 4x */    5,  1,  1,  1,  1,  1,  1,  1,  1,  1,  1,  1,  1,  1,  1,  1,
+#if defined(SQLITE_BUILDING_FOR_COMDB2)
+/* 0x5A 'Z' and 0x7A 'z' are CC_KYWD0, not CC_KYWD, because comdb2 has the
+** keyword ZLIB. */
+/* 5x */    1,  1,  1,  1,  1,  1,  1,  1,  0,  2,  1,  9, 28, 28, 28,  2,
+/* 6x */    8,  1,  1,  1,  1,  1,  1,  1,  1,  1,  1,  1,  1,  1,  1,  1,
+/* 7x */    1,  1,  1,  1,  1,  1,  1,  1,  0,  2,  1, 31, 10, 32, 25, 28,
+#else /* defined(SQLITE_BUILDING_FOR_COMDB2) */
 /* 5x */    1,  1,  1,  1,  1,  1,  1,  1,  0,  2,  2,  9, 28, 28, 28,  2,
 /* 6x */    8,  1,  1,  1,  1,  1,  1,  1,  1,  1,  1,  1,  1,  1,  1,  1,
-#if defined(SQLITE_BUILDING_FOR_COMDB2)
-/* 7x */    1,  1,  1,  1,  1,  1,  1,  1,  0,  2,  2, 31, 10, 32, 25, 28,
-#else /* defined(SQLITE_BUILDING_FOR_COMDB2) */
 /* 7x */    1,  1,  1,  1,  1,  1,  1,  1,  0,  2,  2, 28, 10, 28, 25, 28,
 #endif /* defined(SQLITE_BUILDING_FOR_COMDB2) */
 /* 8x */   27, 27, 27, 27, 27, 27, 27, 27, 27, 27, 27, 27, 27, 27, 27, 27,
