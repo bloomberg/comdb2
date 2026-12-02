@@ -736,6 +736,8 @@ REGISTER_TUNABLE("odh2_random_upgrades",
                  "Read-only count of records emitted as odh2 by 'randomize_odh2' "
                  "(approximate). Lets a fuzz run confirm coexistence occurred.",
                  TUNABLE_INTEGER, &gbl_odh2_random_upgrades, READONLY, NULL, NULL, NULL, NULL);
+REGISTER_TUNABLE("sc_scanmode", "Test only: default schema change scan mode (0 index, 2 dump, 4 parallel, 5 pageorder)",
+                 TUNABLE_INTEGER, &gbl_default_sc_scanmode, 0, NULL, NULL, NULL, NULL);
 REGISTER_TUNABLE("init_with_ondisk_header",
                  "Initialize tables with on-disk header. (Default: on)",
                  TUNABLE_BOOLEAN, &gbl_init_with_odh, READONLY | NOARG, NULL,

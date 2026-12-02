@@ -77,3 +77,9 @@ select value from comdb2_tunables where name = 'max_query_fingerprints'
 put tunable 'max_query_fingerprints' 2000;
 select value from comdb2_tunables where name = 'max_query_fingerprints'
 
+# Test 'sc_scanmode'
+select value from comdb2_tunables where name = 'sc_scanmode'
+put tunable 'sc_scanmode' 5;
+select value from comdb2_tunables where name = 'sc_scanmode'
+put tunable 'sc_scanmode' 4;
+select value from comdb2_tunables where name = 'sc_scanmode'

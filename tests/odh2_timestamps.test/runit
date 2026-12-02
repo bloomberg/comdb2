@@ -56,6 +56,18 @@ r=$(cdb2sql --tabs ${CDB2_OPTIONS} $dbname default \
     "select comdb2_insert_timestamp, comdb2_update_timestamp from t where a=1")
 assertres "$r" "$ts" "rebuild preserves insert/update timestamps"
 
+# ... under every scan mode: pageorder, dump and index (then back to parallel).
+master=$(getmaster)
+for m in 5 2 0; do
+    cdb2sql ${CDB2_OPTIONS} $dbname --host $master "put tunable sc_scanmode $m" || failexit "set sc_scanmode $m"
+    # Scan mode comes from the node running the statement; only parallel runs live
+    cdb2sql ${CDB2_OPTIONS} $dbname --host $master "rebuild t options readonly" || failexit "rebuild (scanmode $m) failed"
+    r=$(cdb2sql --tabs ${CDB2_OPTIONS} $dbname default \
+        "select comdb2_insert_timestamp, comdb2_update_timestamp from t where a=1")
+    assertres "$r" "$ts" "rebuild with scanmode $m preserves insert/update timestamps"
+done
+cdb2sql ${CDB2_OPTIONS} $dbname --host $master "put tunable sc_scanmode 4" || failexit "reset sc_scanmode"
+
 # An index read inside a snapshot must not see a later committed update's time.
 sleep 1
 (sleep 2; cdb2sql ${CDB2_OPTIONS} $dbname default "update t set c=200 where a=1") &
