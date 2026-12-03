@@ -49,6 +49,7 @@ static const char revid[] = "$Id: bt_search.c,v 11.47 2003/06/30 17:19:35 bostic
 #ifndef NO_SYSTEM_INCLUDES
 #include <sys/types.h>
 #include <sys/time.h>
+#include <unistd.h>
 
 #include <string.h>
 #endif
@@ -337,10 +338,8 @@ __bam_search(dbc, root_pgno, key, flags, stop, recnop, exactp)
 	int adjust, cmp, deloffset, ret, stack;
 	int (*func) __P((DB *, const DBT *, const DBT *));
 	void *cached_pg = NULL;
-	void *bfpool_pg = NULL;
-	int save = 0;
-	uint16_t gen;
-	uint32_t slot;
+	uint64_t rcache_version = 0;
+	int use_rcache;
 	unsigned int hh = 0;
 	genid_hash *hash = NULL;
 	__genid_pgno *hashtbl = NULL;
@@ -356,6 +355,19 @@ __bam_search(dbc, root_pgno, key, flags, stop, recnop, exactp)
 	cp = (BTREE_CURSOR *)dbc->internal;
 	t = dbp->bt_internal;
 	recno = 0;
+
+	/*
+	 * A cached root copy is only used by plain read searches from the
+	 * file's root, on cursors that take ordinary page locks and read the
+	 * current (not versioned) pages. See bt_cache.h for the protocol.
+	 */
+	use_rcache = rcache_enabled() && root_pgno == PGNO_INVALID &&
+	    cp->root == 1 && recnop == NULL && !F_ISSET(cp, C_RECNUM) &&
+	    LF_ISSET(S_READ) &&
+	    !LF_ISSET(S_WRITE | S_PARENT | S_STACK | S_STK_ONLY | S_APPEND |
+		S_PAST_EOF) &&
+	    !F_ISSET(dbc, DBC_SNAPSHOT | DBC_DIRTY_READ | DBC_OPD |
+		DBC_RECOVER | DBC_COMPENSATE);
 
 
 	BT_STK_CLR(cp);
@@ -388,18 +400,6 @@ try_again:
 
 	dbp->pg_hash_stat.n_bt_search++;
 	gettimeofday(&before, NULL);
-
-	extern int gbl_rcache;
-
-	if (gbl_rcache && pg == 1 && bfpool_pg == NULL &&
-	    lock_mode == DB_LOCK_READ && LF_ISSET(S_FIND)) {
-		save = 1;
-		if (rcache_find(
-		    dbp, &cached_pg, &bfpool_pg, &gen, &slot) == 0) {
-			h = cached_pg;
-			goto got_pg;
-		}
-	}
 
 	/*
 	  If berkdb page hash is enabled and the search on a datafile
@@ -466,6 +466,13 @@ try_again:
 			add_to_hash = 1;
 		}
 	}
+
+	if (use_rcache && !got_pg_from_hash && pg == 1 &&
+	    (cached_pg = rcache_find(dbp, &rcache_version)) != NULL) {
+		h = cached_pg;
+		LOCK_INIT(lock);
+		goto got_pg;
+	}
 hash_backup:
 	if ((ret = __db_lget(dbc, 0, pg, lock_mode, 0, &lock)) != 0) {
 		if (got_pg_from_hash) {
@@ -520,12 +527,10 @@ hash_backup:
 		}
 	}
 
-	if (save && TYPE(h) == P_IBTREE) {	// WORKS ONLY WHEN ROOT IS INTERNAL
-		uint16_t gen = LSN(h).file + LSN(h).offset;
-
-		GET_BH_GEN(h) = gen;
-		rcache_save(dbp, h, gen);
-	}
+	/* We hold the root's read lock and pin: save a copy for later searches. */
+	if (use_rcache && !got_pg_from_hash && pg == 1 && LOCK_ISSET(lock) &&
+	    TYPE(h) == P_IBTREE)
+		rcache_save(dbp, h);
 
 	INTERNAL_PTR_CHECK(cp == dbc->internal);
 
@@ -729,10 +734,23 @@ next:		if (recnop != NULL)
 			    LF_ISSET(S_WRITE) ? DB_LOCK_WRITE : DB_LOCK_READ;
 
 			if (cached_pg) {
-				/* Used rcache to get here. Don't lck couple. */
+				/*
+				 * Child chosen from a cached root copy: we hold
+				 * no root lock, so there is nothing to couple.
+				 * Validate the copy only after this lock is held.
+				 */
+				extern int gbl_rcache_test_delay_us;
+				if (gbl_rcache_test_delay_us)
+					usleep(gbl_rcache_test_delay_us);
 				if ((ret = __db_lget(dbc, 0, pg, lock_mode, 0,
 					    &lock)) != 0)
 					goto err;
+				if (!LOCK_ISSET(lock)) {
+					cached_pg = NULL;
+					use_rcache = 0;
+					rcache_invalidate(dbp, 0);
+					goto try_again;
+				}
 			} else {
 				PAGEPUT(dbc, mpf, h, 0);
 				if ((ret = __db_lget(dbc,
@@ -757,13 +775,10 @@ next:		if (recnop != NULL)
 		ret = PAGEGET(dbc, mpf, &pg, 0, &h);
 		if (ret != 0) {
 			if (cached_pg) {
-				/*
-				 * Used rcache and failed getting child
-				 * page. Let's retry w/o rcache.
-				 */
+				/* Retry with ordinary descent. */
 				cached_pg = NULL;
-
-				rcache_invalidate(slot);
+				use_rcache = 0;
+				rcache_invalidate(dbp, 0);
 				__LPUT(dbc, lock);
 				goto try_again;
 			}
@@ -771,19 +786,17 @@ next:		if (recnop != NULL)
 		}
 
 		if (cached_pg) {
-			/* Used rcache and got child page. Validate rcache. */
-			DB_LSN *l1 = &LSN(cached_pg);
-			DB_LSN *l2 = &LSN(bfpool_pg);
+			/*
+			 * We hold the child's lock. Any writer that made the
+			 * copy route here wrongly also held this lock and
+			 * bumped the root version before releasing it.
+			 */
 			cached_pg = NULL;
-
-			if (gen == GET_BH_GEN(bfpool_pg)
-			    && memcmp(l1, l2, sizeof(DB_LSN)) == 0 && gen == GET_BH_GEN(bfpool_pg)	//re-check. warm&fuzzy
-			    ) {
-				;
-			} else {
+			if (rcache_root_version(dbp->fileid) != rcache_version) {
 				PAGEPUT(dbc, mpf, h, 0);
 				__LPUT(dbc, lock);
-				rcache_invalidate(slot);
+				use_rcache = 0;
+				rcache_invalidate(dbp, 1);
 				goto try_again;
 			}
 		}

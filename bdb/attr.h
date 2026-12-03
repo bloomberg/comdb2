@@ -512,9 +512,9 @@ DEF_ATTR(DEBUG_LOG_DELETION, debug_log_deletion, BOOLEAN, 0, NULL)
 DEF_ATTR(NET_INORDER_LOGPUTS, net_inorder_logputs, BOOLEAN, 0,
          "Attempt to order messages to ensure they go out in LSN order.")
 DEF_ATTR(RCACHE_COUNT, rcache_count, QUANTITY, 257,
-         "Number of entries in root page cache.")
+         "Number of entries in root page cache (positive; total allocation at most 64 MiB per worker).")
 DEF_ATTR(RCACHE_PGSZ, rcache_pgsz, BYTES, 4096,
-         "Size of pages in root page cache.")
+         "Size of pages in root page cache (power of two, 4096 to 1048576 bytes).")
 DEF_ATTR(DEADLK_PRIORITY_BUMP_ON_FSTBLK, deadlk_priority_bump_on_fstblk,
          QUANTITY, 5, NULL)
 DEF_ATTR(FSTBLK_MINQ, fstblk_minq, QUANTITY, 262144, NULL)

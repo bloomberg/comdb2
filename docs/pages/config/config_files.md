@@ -902,7 +902,7 @@ These options are toggle-able at runtime.
 |query_plan_percentage| 50 | Alarm if the average cost per row of current query plan is n percent above the cost for different query plan.
 |querylimit | | See [query limit commands](#query-limit-commands)
 |queuepoll | 0 | Occasionally wake up and poll consumer queues even when no events require it
-|rcache | set | Keep a lookaside cache of root pages for b-trees
+|rcache | not set | Keep a per-SQL-worker cache of B-tree root pages (`rcache_count` entries of `rcache_pgsz` bytes). Plain read searches skip the root page lock and fetch; a root version, bumped whenever the root is write-locked or dirtied, is checked after the child page is locked.
 |reallearly | not set | Ack as soon as a commit record is seen by the replicant (before it's applied).  This effectively makes replication asynchronous, so reads may not see the effects of a committed transaction yet.
 |rep_process_txn_trace | not set | If set, report processing time on replicant for all transactions
 |repchecksum | 0 | Enable to do additional check-summing of replication stream (log records in replication stream already have checksums)
