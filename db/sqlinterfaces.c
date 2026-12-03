@@ -199,8 +199,6 @@ int64_t gbl_sql_serializable_requests = 0;
 int64_t gbl_sql_snapshot_requests = 0;
 int64_t gbl_sql_snapshot_asof_requests = 0;
 
-void rcache_init(size_t, size_t);
-void rcache_destroy(void);
 void sql_reset_sqlthread(struct sql_thread *thd);
 int blockproc2sql_error(int rc, const char *func, int line);
 static int test_no_btcursors(struct sqlthdstate *thd);

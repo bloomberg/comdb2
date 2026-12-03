@@ -59,8 +59,6 @@ static const char revid[] = "$Id: bt_put.c,v 11.78 2003/10/31 15:07:40 bostic Ex
 #include "dbinc/mp.h"
 #include "bt_prefix.h"
 
-#include <btree/bt_cache.h>
-
 static int __bam_build
 		__P((DBC *, u_int32_t, DBT *, PAGE *, u_int32_t, u_int32_t));
 static int __bam_dup_convert __P((DBC *, PAGE *, u_int32_t));
@@ -584,7 +582,6 @@ __bam_ritem(dbc, h, indx, data)
 	u_int32_t indx;
 	DBT *data;
 {
-	++GET_BH_GEN(h);
 	BKEYDATA *bk;
 	DB *dbp;
 	DBT orig, repl;

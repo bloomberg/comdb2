@@ -1,0 +1,5 @@
+cache 4 mb
+rcache
+# Recovery takes the bdb writelock and no page locks, so only the mpool page-1
+# hook can invalidate root copies that SQL workers keep across the truncate.
+online_recovery off

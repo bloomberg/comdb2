@@ -26,7 +26,6 @@ static const char revid[] = "$Id: mp_alloc.c,v 11.40 2003/07/03 02:24:34 bostic 
 
 #include <pthread.h>
 #include "ctrace.h"
-#include <btree/bt_cache.h>
 #include "dbinc/btree.h"
 
 #include "util.h"
@@ -538,9 +537,6 @@ found:		if (offsetp != NULL)
 			}
 		}
 
-		/* Previous value could even be zero.
-		 * We just want it different from previous value */
-		++GET_BH_GEN(&bhp->buf);
 		buffers++;
 
 		/* Find the associated MPOOLFILE. */

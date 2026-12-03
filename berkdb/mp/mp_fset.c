@@ -21,6 +21,7 @@ static const char revid[] = "$Id: mp_fset.c,v 11.30 2003/09/13 19:26:21 bostic E
 #include "dbinc/mp.h"
 #include "dbinc/txn.h"
 #include "comdb2_atomic.h"
+#include "btree/bt_cache.h"
 
 /*
  * __memp_fset_pp --
@@ -115,6 +116,9 @@ __memp_fset(dbmfp, pgaddr, flags)
 		if (dbenv->tx_perfect_ckp)
 			bhp->first_dirty_tx_begin_lsn = __txn_get_first_dirty_begin_lsn(LSN(pgaddr));
 	}
+	/* A page-1 (B-tree root) change invalidates cached root copies. */
+	if (LF_ISSET(DB_MPOOL_DIRTY) && bhp->pgno == 1)
+		rcache_root_changed(dbmfp->fileid);
 	if (LF_ISSET(DB_MPOOL_DISCARD))
 		F_SET(bhp, BH_DISCARD);
 

@@ -650,6 +650,7 @@ static void *getschemalk(void *arg)
     return NULL;
 }
 
+/* Run the admin ("send") command in line, lline bytes long, tokenizing from offset st. */
 int process_command(struct dbenv *dbenv, char *line, int lline, int st)
 {
     char *tok;
@@ -1939,14 +1940,14 @@ clipper_usage:
         }
 #ifdef _LINUX_SOURCE
         else if (tokcmp(tok, ltok, "rcache") == 0) {
-            extern uint32_t rcache_hits, rcache_miss, rcache_savd,
-                rcache_invalid, rcache_collide;
-            logmsg(LOGMSG_ERROR, "rcache enabled:%s\n", YESNO(gbl_rcache));
-            logmsg(LOGMSG_ERROR, "cache hits: %u\n", rcache_hits);
-            logmsg(LOGMSG_ERROR, "cache miss: %u\n", rcache_miss);
-            logmsg(LOGMSG_ERROR, "cache save: %u\n", rcache_savd);
-            logmsg(LOGMSG_ERROR, "cache invd: %u\n", rcache_invalid);
-            logmsg(LOGMSG_ERROR, "cache coll: %u\n", rcache_collide);
+            extern uint32_t rcache_hits, rcache_miss, rcache_savd, rcache_invalid, rcache_collide, rcache_retry;
+            logmsg(LOGMSG_USER, "rcache enabled:%s\n", YESNO(ATOMIC_LOAD32(gbl_rcache)));
+            logmsg(LOGMSG_USER, "cache hits: %u\n", ATOMIC_LOAD32(rcache_hits));
+            logmsg(LOGMSG_USER, "cache miss: %u\n", ATOMIC_LOAD32(rcache_miss));
+            logmsg(LOGMSG_USER, "cache save: %u\n", ATOMIC_LOAD32(rcache_savd));
+            logmsg(LOGMSG_USER, "cache invd: %u\n", ATOMIC_LOAD32(rcache_invalid));
+            logmsg(LOGMSG_USER, "cache coll: %u\n", ATOMIC_LOAD32(rcache_collide));
+            logmsg(LOGMSG_USER, "cache retry: %u\n", ATOMIC_LOAD32(rcache_retry));
         }
 #endif
         else if (tokcmp(tok, ltok, "autoanalyze") == 0) {
@@ -4815,11 +4816,11 @@ clipper_usage:
         printlog(thedb->bdb_env, startfile, startoff, endfile, endoff);
 #ifdef _LINUX_SOURCE
     } else if (tokcmp(tok, ltok, "rcache") == 0) {
-        gbl_rcache = 1;
-       logmsg(LOGMSG_USER, "enabled rcache\n");
+        ATOMIC_STORE32_REL(gbl_rcache, 1);
+        logmsg(LOGMSG_USER, "enabled rcache for SQL workers started from now on\n");
     } else if (tokcmp(tok, ltok, "norcache") == 0) {
-        gbl_rcache = 0;
-       logmsg(LOGMSG_USER, "disabled rcache\n");
+        ATOMIC_STORE32_REL(gbl_rcache, 0);
+        logmsg(LOGMSG_USER, "disabled rcache for SQL workers started from now on\n");
 #endif
 #ifdef COMDB2_TEST
     } else if (tokcmp(tok, ltok, "semver") == 0) {
