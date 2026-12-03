@@ -5369,7 +5369,7 @@ static void parse_dbresponse(CDB2DBINFORESPONSE *dbinfo_response, char valid_hos
                              int *valid_ports, int *master_node, int *num_valid_hosts, int *num_valid_sameroom_hosts,
                              int debug_trace, peer_ssl_mode *s_mode);
 
-static int retry_queries(cdb2_hndl_tp *hndl, int num_retry, int run_last)
+static int retry_queries(cdb2_hndl_tp *hndl, int num_retry, int run_last, int begin_only)
 {
     debugprint("retry_all %d, intran %d\n", hndl->retry_all, hndl->in_trans);
 
@@ -5378,12 +5378,18 @@ static int retry_queries(cdb2_hndl_tp *hndl, int num_retry, int run_last)
 
     int rc = 0;
     if (!hndl->snapshot_file) {
-        debugprint("in_trans=%d snapshot_file=%d query_no=%d\n", hndl->in_trans,
-                   hndl->snapshot_file, hndl->query_no);
-        sprintf(hndl->errstr, "Database disconnected while in transaction.");
-        return CDB2ERR_TRAN_IO_ERROR; /* Fail if disconnect happens in
-                                         transaction which doesn't have snapshot
-                                         info.*/
+        debugprint("in_trans=%d snapshot_file=%d query_no=%d begin_only=%d\n", hndl->in_trans, hndl->snapshot_file,
+                   hndl->query_no, begin_only);
+        if (!begin_only) {
+            sprintf(hndl->errstr, "Database disconnected while in transaction.");
+            return CDB2ERR_TRAN_IO_ERROR; /* Fail if disconnect happens in
+                                             transaction which doesn't have snapshot
+                                             info.*/
+        }
+        /* The lost transaction had only run begin, so start a new one in its
+           place. It isn't a replay of the old one: give it its own cnonce. */
+        make_random_str(hndl->cnonce, sizeof(hndl->cnonce), &hndl->cnonce_len);
+        num_retry = 0;
     }
 
     /* Replay all the queries. */
@@ -5545,7 +5551,7 @@ static int retry_queries_and_skip(cdb2_hndl_tp *hndl, int num_retry,
     hndl->retry_all = 1;
 
     if (hndl->in_trans) {
-        rc = retry_queries(hndl, num_retry, 0);
+        rc = retry_queries(hndl, num_retry, 0, 0);
         if (rc) {
             PRINT_AND_RETURN_OK(rc);
         }
@@ -6229,6 +6235,11 @@ static int cdb2_run_statement_typed_int(cdb2_hndl_tp *hndl, const char *sql, int
     hndl->retry_all = 1;
     int run_last = 1;
 
+    /* If this is the first statement since begin, a lost connection can be
+       recovered by starting the transaction again on a new one. */
+    int begin_only = hndl->in_trans && hndl->trans_begin_only;
+    hndl->trans_begin_only = 0;
+
     set_max_call_time(hndl);
 
 retry_queries:
@@ -6325,7 +6336,7 @@ after_delay:
         }
         if (!is_begin) {
             hndl->retry_all = 1;
-            rc = retry_queries(hndl, (retries_done - 1), run_last);
+            rc = retry_queries(hndl, (retries_done - 1), run_last, begin_only);
             if (rc > 0) {
                 newsql_disconnect(hndl, hndl->sb, __LINE__);
                 hndl->retry_all = 1;
@@ -6746,6 +6757,7 @@ read_record:
     if (is_begin) {
         debugprint("setting in_trans to 1\n");
         hndl->in_trans = 1;
+        hndl->trans_begin_only = 1;
     } else if (!is_hasql_commit && (is_rollback || is_commit)) {
         cleanup_query_list(hndl, &commit_query_list, __LINE__);
     }
