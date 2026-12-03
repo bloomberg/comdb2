@@ -109,7 +109,15 @@ nl_entry(DB *dbp, u_int8_t *p, u_int32_t inp_off, u_int32_t inp_end,
 	return (0);
 }
 
-/* key against the len bytes at k, as __bam_defcmp */
+/*
+ * key against the len bytes at k, as __bam_defcmp, but a key that is a
+ * strict prefix of the entry sorts after it.  comdb2 keys have a fixed
+ * length per index, so a longer entry is a key of an index with duplicates
+ * or nulls followed by its genid, and the prefetch looks the key up without
+ * the genid: the descent then goes to the leaf where a new entry of the key
+ * goes, which also holds the entry of a key that has one row, instead of
+ * to the leaf before.
+ */
 static int NL_NO_TSAN
 nl_cmp(const DBT *key, const u_int8_t *k, u_int32_t len)
 {
@@ -124,14 +132,15 @@ nl_cmp(const DBT *key, const u_int8_t *k, u_int32_t len)
 		if (d[i] != c)
 			return (d[i] < c ? -1 : 1);
 	}
-	return (key->size < len ? -1 : key->size > len ? 1 : 0);
+	return (key->size != len);
 }
 
 /*
  * nl_child --
  *	The child of internal page h to follow for key, picked as
- *	__bam_search picks it, and the level of h.  level is the level h
- *	must have, or 0 for the root.
+ *	__bam_search picks it (but for a key that is a prefix of an entry,
+ *	see nl_cmp), and the level of h.  level is the level h must have,
+ *	or 0 for the root.
  */
 static int NL_NO_TSAN
 nl_child(DB *dbp, PAGE *h, u_int8_t level, const DBT *key,
