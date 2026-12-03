@@ -1,0 +1,3 @@
+# Small buffer pool so pages are evicted and reused while the cache is in use.
+cache 4 mb
+rcache

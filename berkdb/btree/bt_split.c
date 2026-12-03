@@ -59,7 +59,6 @@ static const char revid[] = "$Id: bt_split.c,v 11.60 2003/06/30 17:19:35 bostic 
 #include <stdlib.h>
 #include <alloca.h>
 #include <btree/bt_prefix.h>
-#include <btree/bt_cache.h>
 
 #include <logmsg.h>
 #include <sys_wrap.h>
@@ -246,8 +245,6 @@ __bam_root(dbc, cp)
 	/* Split the page. */
 	if ((ret = __bam_psplit(dbc, cp, lp, rp, &split)) != 0)
 		goto err;
-
-	++GET_BH_GEN(cp->page);
 
 	/* Log the change. */
 	if (DBC_LOGGING(dbc)) {

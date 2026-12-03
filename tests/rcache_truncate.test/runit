@@ -1,0 +1,96 @@
+#!/usr/bin/env bash
+# Root page cache (rcache) across a log truncate that rewinds committed root
+# splits. Each round commits an insert that splits the root and allocates
+# pages, lets SQL workers cache the new root, then truncates the log to before
+# the insert, which frees those pages. A worker that kept its copy would follow
+# it to a freed page ("illegal page type or format", panic). Readers check
+# exact results for stable rows throughout.
+#
+# Ticket 119231613: a root split allocated a page, recovery undid the
+# allocation, and a cached root still pointed at the freed (zeroed) page.
+set -euo pipefail
+dbname=${1:?database name required}
+sql=${CDB2SQL_EXE:-cdb2sql}
+read -r -a sql_options <<< "${CDB2_OPTIONS:-}"
+stable=300 readers=4 rounds=3
+
+query()
+{
+    "$sql" "${sql_options[@]}" --tabs -s "$dbname" default "$1"
+}
+
+fail()
+{
+    echo "FAIL: $*" >&2
+    exit 1
+}
+
+expect()
+{
+    local actual
+    actual=$(query "$1" 2>&1) || true
+    if [[ "$actual" != "$2" ]]; then
+        printf 'query: %s\nexpected: %s\nactual: %s\n' "$1" "$2" "$actual" >&2
+        return 1
+    fi
+}
+
+current_lsn()
+{
+    query "exec procedure sys.cmd.send('flush')" >/dev/null
+    query "select lsn from comdb2_transaction_logs(NULL, NULL, 4) limit 1"
+}
+
+hits()
+{
+    local v
+    v=$(query "exec procedure sys.cmd.send('stat rcache')" |
+        awk -F': *' '/cache hits/ {gsub(/[^0-9]/, "", $2); print $2; exit}')
+    [[ $v =~ ^[0-9]+$ ]] || fail "no numeric 'cache hits' in 'stat rcache' (got '$v')"
+    echo "$v"
+}
+
+query "create table t(id int primary key, v int, payload varchar(200))" >/dev/null
+query "insert into t select value * 10, value % 97, printf('%.180c', 's') from generate_series(1, $stable)" >/dev/null
+hits0=$(hits)
+
+stopfile=${TMPDIR:-/tmp}/rcache_truncate_stop.$$
+reader()
+{
+    local a b id
+    RANDOM=$1
+    while [[ ! -f $stopfile ]]; do
+        id=$((RANDOM % stable + 1))
+        expect "select id from t where id = $((id * 10))" "$((id * 10))"
+        a=$((RANDOM % (stable - 50) + 1)); b=$((a + 49))
+        expect "select count(*), sum(id) from t where id between $((a * 10)) and $((b * 10)) and id % 10 = 0" \
+            "50"$'\t'"$(( (a + b) * 25 * 10 ))"
+    done
+}
+
+rm -f $stopfile
+pids=()
+for ((r = 1; r <= readers; ++r)); do
+    reader $r &
+    pids+=($!)
+done
+rc=0
+for ((round = 1; round <= rounds && rc == 0; ++round)); do
+    lsn=$(current_lsn)
+    query "insert into t select value, -1, printf('%.180c', 'w') from generate_series(1, 9999) where value % 10 != 0" >/dev/null
+    sleep 2 # readers cache the split root
+    query "exec procedure sys.cmd.truncate_log(\"$lsn\")" >/dev/null || { echo "truncate_log $lsn failed" >&2; rc=1; }
+    expect "select count(*) from t" "$stable" || rc=1
+    sleep 2 # readers search again with the copies they kept
+done
+touch $stopfile
+for pid in "${pids[@]}"; do
+    wait "$pid" || rc=1
+done
+rm -f $stopfile
+(( rc == 0 )) || fail "wrong result or failed truncate"
+
+expect "select count(*), sum(id) from t" "$stable"$'\t'"$(( stable * (stable + 1) / 2 * 10 ))"
+hits=$(( $(hits) - hits0 ))
+(( hits > 0 )) || fail "no cache hits"
+echo "PASS: rounds=$rounds readers=$readers hits=$hits"

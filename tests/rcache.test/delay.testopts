@@ -1,0 +1,2 @@
+# Widen the window between choosing a child from a cached root and locking it.
+rcache_test_delay_us 2000

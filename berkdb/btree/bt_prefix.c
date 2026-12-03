@@ -7,7 +7,6 @@
 #include <dbinc/db_swap.h>
 #include <dbinc/btree.h>
 #include <btree/bt_prefix.h>
-#include <btree/bt_cache.h>
 
 #include <stdlib.h>
 #include <stdarg.h>
@@ -495,7 +494,6 @@ uint64_t total_pgsz;
 static int
 pfx_log(DBC *dbc, PAGE *h, PAGE *c)
 {
-	++GET_BH_GEN(h);
 	BKEYDATA *p;
 	DB *dbp = dbc->dbp;
 	DBT pcomp = { 0 }, ncomp;

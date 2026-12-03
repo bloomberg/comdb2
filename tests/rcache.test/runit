@@ -1,0 +1,216 @@
+#!/usr/bin/env bash
+# Root page cache (rcache) correctness under concurrent tree restructuring.
+#
+# Stable rows (ids that are multiples of 10) are never modified. Writers fill
+# the gaps between them with dense blocks of keys and then delete those blocks,
+# so pages under every root child split and are freed while readers check
+# exact results for the stable rows. Variants: rcache.test (rcache on),
+# rcache_delay_generated (on, with a pause between choosing a child from the
+# cached root and locking it, to force validation failures) and
+# rcache_off_generated (norcache).
+#
+# Tickets:
+#   162476356, 162496846  wrong row returned for a point lookup: the id = N
+#                         queries, under splits (delay variant).
+#   165161620, 165470385  "Dta lookup lost the race": the v = 13 queries go
+#                         from the index to the data tree by genid.
+#   165992512             cache disabled everywhere: norcache must leave it
+#                         unused (rcache_off_generated).
+set -euo pipefail
+dbname=${1:?database name required}
+sql=${CDB2SQL_EXE:-cdb2sql}
+read -r -a sql_options <<< "${CDB2_OPTIONS:-}"
+readers=${RCACHE_READERS:-4}
+reader_iterations=${RCACHE_READER_ITERATIONS:-40}
+delay=0
+[[ ${TESTCASE:-} == *delay* ]] && delay=1
+# The delay variant uses a small tree whose root children are leaves, so the
+# writer keeps changing the root while readers sit in the delay window.
+if (( delay )); then
+    stable=${RCACHE_STABLE_ROWS:-300}
+    regions=${RCACHE_REGIONS:-4}
+else
+    stable=${RCACHE_STABLE_ROWS:-6000}
+    regions=${RCACHE_REGIONS:-8}
+fi
+chunk=${RCACHE_WRITER_CHUNK:-40}
+max_id=$((stable * 10))
+
+query()
+{
+    "$sql" "${sql_options[@]}" --tabs -s "$dbname" default "$1"
+}
+
+fail()
+{
+    echo "FAIL: $*" >&2
+    exit 1
+}
+
+expect()
+{
+    local actual
+    actual=$(query "$1")
+    if [[ "$actual" != "$2" ]]; then
+        printf 'query: %s\nexpected: %s\nactual: %s\n' "$1" "$2" "$actual" >&2
+        return 1
+    fi
+}
+
+stat()
+{
+    query "exec procedure sys.cmd.send('stat rcache')" |
+        awk -v k="$1" -F': *' '$0 ~ k {gsub(/[^0-9a-z]/, "", $2); print $2; exit}'
+}
+
+# Counters are per node and "default" picks any node, so sum them over the
+# cluster (each node caches roots and catches stale copies independently).
+# A node whose output lacks the counter fails the test instead of counting 0.
+count()
+{
+    local node total=0 v
+    if [[ -z ${CLUSTER:-} ]]; then
+        v=$(stat "$1")
+        [[ $v =~ ^[0-9]+$ ]] || fail "no numeric '$1' in 'stat rcache' (got '$v')"
+        echo "$v"
+        return
+    fi
+    for node in $CLUSTER; do
+        v=$("$sql" "${sql_options[@]}" --tabs "$dbname" --host "$node" \
+            "exec procedure sys.cmd.send('stat rcache')" |
+            awk -v k="$1" -F': *' '$0 ~ k {gsub(/[^0-9]/, "", $2); print $2; exit}')
+        [[ $v =~ ^[0-9]+$ ]] || fail "node $node: no numeric '$1' in 'stat rcache' (got '$v')"
+        total=$((total + v))
+    done
+    echo "$total"
+}
+
+enabled=$(stat "rcache enabled")
+case $enabled in
+    yes|no) ;;
+    *) fail "cannot read 'stat rcache' (got '$enabled')" ;;
+esac
+# One count per assignment: set -e only sees the last substitution of a line.
+hits0=$(count "cache hits")
+retry0=$(count "cache retry")
+invd0=$(count "cache invd")
+savd0=$(count "cache save")
+if (count "cache nosuchcounter") >/dev/null 2>&1; then
+    fail "count accepted a missing counter"
+fi
+
+# The test delay is read on the cached-root path without synchronization, so it
+# must only be settable from the lrl file, not changed at runtime.
+if query "put tunable rcache_test_delay_us 1" >/dev/null 2>&1; then
+    fail "rcache_test_delay_us must not be changeable at runtime"
+fi
+
+query "create table t(id int primary key, v int, payload varchar(200))" >/dev/null
+query "create index t_v on t(v)" >/dev/null
+query "insert into t select value * 10, (value * 10 / 10) % 97, printf('%.180c', 's') from generate_series(1, $stable)" >/dev/null
+
+# Exact answers for stable rows, computed here rather than by the database.
+v13=0 v13_sum=0
+for ((i = 1; i <= stable; ++i)); do
+    if (( i % 97 == 13 )); then ((++v13)); ((v13_sum += i * 10)); fi
+done
+
+reader()
+{
+    local seed=$1 i a b n s id
+    RANDOM=$seed
+    for ((i = 0; i < reader_iterations; ++i)); do
+        id=$(( (RANDOM * 32768 + RANDOM) % stable + 1 ))
+        expect "select id from t where id = $((id * 10))" "$((id * 10))"
+        a=$(( (RANDOM * 32768 + RANDOM) % (stable - 200) + 1 )); b=$((a + 199))
+        n=$((b - a + 1)); s=$(( (a + b) * n / 2 * 10 ))
+        expect "select count(*), sum(id) from t where id between $((a * 10)) and $((b * 10)) and id % 10 = 0" "$n"$'\t'"$s"
+        expect "select group_concat(id) from (select id from t where id between $((a * 10)) and $((a * 10 + 30)) and id % 10 = 0 order by id desc)" \
+            "$(( (a + 3) * 10 )),$(( (a + 2) * 10 )),$(( (a + 1) * 10 )),$((a * 10))"
+        expect "select count(*), sum(id) from t where v = 13" "$v13"$'\t'"$v13_sum"
+        expect "select count(*) from t where id = $((id * 10 + 5)) and id % 10 = 0" 0
+    done
+}
+
+# Writers use v = -1 so they never change the v = 13 answer. They keep
+# filling one region and emptying the previous one until the readers finish.
+writer()
+{
+    local r=0 lo hi c
+    while [[ ! -f $stopfile ]]; do
+        lo=$(( (r % regions) * (stable / regions) + 1 )); hi=$(( lo + stable / regions / 2 ))
+        # Many small transactions: each one that splits or frees a page under
+        # a root write-locks the root and bumps its version.
+        for ((c = lo * 10; c <= hi * 10; c += chunk)); do
+            [[ -f $stopfile ]] && break
+            query "insert into t select value, -1, printf('%.180c', 'w') from generate_series($c, $((c + chunk - 1))) where value % 10 != 0" >/dev/null
+        done
+        query "delete from t where id % 10 != 0 and id < $((lo * 10))" >/dev/null
+        query "delete from t where id % 10 != 0 and id > $((hi * 10))" >/dev/null
+        ((++r))
+    done
+    echo $r > $stopfile.rounds
+    query "delete from t where id % 10 != 0" >/dev/null
+}
+
+stopfile=${TMPDIR:-/tmp}/rcache_writer_stop.$$
+concurrent_phase()
+{
+    rm -f $stopfile $stopfile.rounds
+    writer &
+    writer_pid=$!
+    pids=()
+    for ((r = 0; r < readers; ++r)); do
+        reader $((r + 1)) &
+        pids+=($!)
+    done
+    rc=0
+    for pid in "${pids[@]}"; do
+        wait "$pid" || rc=1
+    done
+    touch $stopfile
+    wait $writer_pid || rc=1
+    (( rc == 0 )) || fail "concurrent phase failed"
+    rounds=$(cat $stopfile.rounds)
+    rm -f $stopfile $stopfile.rounds
+    (( rounds > 0 )) || fail "writer made no progress"
+}
+concurrent_phase
+# Catching a stale copy after the child lock depends on timing; in the delay
+# variant repeat the phase (bounded) until at least one has been caught.
+attempts=1
+while (( delay && attempts < 5 )); do
+    retry=$(count "cache retry")
+    (( retry == retry0 )) || break
+    concurrent_phase
+    ((++attempts))
+done
+
+expect "select count(*) from t where id % 10 = 0" "$stable"
+expect "select count(*) from t" "$stable"
+expect "select count(*) from t where v = -1" 0
+expect "select count(*), sum(id) from t where v = 13" "$v13"$'\t'"$v13_sum"
+expect "select count(*), sum(id) from t where +v = 13" "$v13"$'\t'"$v13_sum"
+expect "select max(id) from t" "$max_id"
+
+# SQL worker start/stop with the cache allocated and freed per worker.
+query "exec procedure sys.cmd.send('sqlenginepool mint 0')" >/dev/null
+query "exec procedure sys.cmd.send('sqlenginepool linger 0')" >/dev/null
+for ((i = 1; i <= 20; ++i)); do
+    expect "select id from t where id = $((i * 10))" "$((i * 10))"
+done
+query "drop table t" >/dev/null
+
+hits=$(( $(count "cache hits") - hits0 ))
+retry=$(( $(count "cache retry") - retry0 ))
+invd=$(( $(count "cache invd") - invd0 ))
+savd=$(( $(count "cache save") - savd0 ))
+if [[ $enabled == yes ]]; then
+    (( hits > 0 )) || fail "rcache on but no cache hits"
+    if (( delay )); then
+        (( retry > 0 )) || fail "delay variant made no post-child validation failures"
+    fi
+else
+    (( hits == 0 )) || fail "rcache off but $hits cache hits"
+fi
+echo "PASS: rcache=$enabled delay=$delay stable=$stable readers=$readers x $reader_iterations regions=$regions writer_rounds=$rounds attempts=$attempts hits=$hits saves=$savd invalidations=$invd retries=$retry"

@@ -585,11 +585,11 @@ Runs the rest of the command against all thread pools, see [thread pools](#threa
 
 ### rcache
 
-Enable btree root page cache.
+Enable the btree root page cache for SQL workers started afterwards.
 
 ### norcache
 
-Disable btree root page cache.
+Disable the btree root page cache for SQL workers started afterwards.
 
 ### stat4dump
 
