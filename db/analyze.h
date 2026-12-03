@@ -120,7 +120,7 @@ int analyze_is_running(void);
 /**
  * Cleanup stale stats, delete all entries that don't have a valid table/index
  */
-void cleanup_stats(COMDB2BUF *sb);
+void cleanup_stats(COMDB2BUF *sb, struct sqlclntstate *caller);
 
 int do_analyze(char *tbl, int percent, const char *trigger);
 

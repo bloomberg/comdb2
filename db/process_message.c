@@ -1175,7 +1175,9 @@ clipper_usage:
     /* Temporary message-trap to delete the stale backup stats from llmeta. */
     else if (tokcmp(tok, ltok, "delstalestats") == 0) {
         COMDB2BUF *sb = cdb2buf_open(fileno(stdout), 0);
-        cleanup_stats(sb);
+        cleanup_stats(sb, NULL);
+        cdb2buf_flush(sb);
+        cdb2buf_free(sb);
     } else if (tokcmp(tok, ltok, "mallocstats") == 0) {
 #if defined(_LINUX_SOURCE) && !defined(__APPLE__)
         /* This is defined in malloc.h, as is struct mallinfo.  Including

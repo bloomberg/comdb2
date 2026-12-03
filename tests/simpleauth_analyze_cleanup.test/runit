@@ -1,0 +1,78 @@
+#!/usr/bin/env bash
+bash -n "$0" || exit 1
+
+# After a database-wide ANALYZE succeeds, internal sql deletes sqlite_stat1/4
+# rows of tables that no longer exist. That delete must be authorized as the
+# ANALYZE caller, like the per-table stat writes. Analyze backout bypasses auth.
+# Here anonymous Connect is denied.
+
+source ${TESTSROOTDIR}/tools/runit_common.sh
+
+dbnm=$1
+[[ -z "$dbnm" ]] && failexit "need a DB name"
+
+OP="bpi:procauth:cluster:test:user:op:bpkg:setup"
+
+sa() { ${TESTSBUILDDIR}/simpleauth_test $dbnm "$OP" "$1"; }
+
+passed=0
+failed=0
+
+echo "=== Setup: analyzed table and a stale stat row ==="
+sa 'create table t { schema { int a } keys { dup "k1" = a } }' || failexit "create t"
+sa "insert into t select value from generate_series(1, 1000)" || failexit "insert t"
+sa "analyze t" || failexit "analyze t"
+sa "insert into sqlite_stat1(tbl, idx, stat) values('gone', '\$GONE_1', '1000 1')" || failexit "insert stale row"
+
+out=$(sa "select count(*) as cnt from sqlite_stat1 where tbl='gone'")
+echo "$out" | grep -q "(cnt=1)" || failexit "stale stat1 row missing: $out"
+
+echo "=== Lock down: only op may connect ==="
+sa "insert into comdb2_simple_auth values('*', 'op', 'setup', '*', '*', '*') on conflict do nothing" ||
+    failexit "grant op"
+sa "delete from comdb2_simple_auth where cluster='*' and user='*' and bpkg='*' and resourcetype='*' and resourcename='*' and verb in ('*', 'Connect')" ||
+    failexit "remove wildcard rules"
+
+echo "=== Test 1: analyze removes stale stats ==="
+sa "analyze" || failexit "analyze"
+
+out=$(sa "select count(*) as cnt from sqlite_stat1 where tbl='gone'")
+if echo "$out" | grep -q "(cnt=0)"; then
+    echo "  PASS: stale stat1 row removed"
+    passed=$((passed + 1))
+else
+    echo "  FAIL: stale stat1 row still present: $out"
+    failed=$((failed + 1))
+fi
+
+out=$(sa "select count(*) as cnt from sqlite_stat1 where tbl='t' and idx like '\$K1_%'")
+if echo "$out" | grep -q "(cnt=1)"; then
+    echo "  PASS: live table stats kept"
+    passed=$((passed + 1))
+else
+    echo "  FAIL: stat1 row for t missing: $out"
+    failed=$((failed + 1))
+fi
+
+echo "=== Test 2: analyze backout restores saved stats ==="
+out=$(sa "select count(*) as cnt from sqlite_stat1 where tbl='cdb2.t.sav'")
+echo "$out" | grep -q "(cnt=0)" && failexit "no saved stats for t before backout: $out"
+sa "exec procedure sys.cmd.send('analyze backout t')" || failexit "analyze backout"
+
+out=$(sa "select count(*) as cnt from sqlite_stat1 where tbl='cdb2.t.sav'")
+if echo "$out" | grep -q "(cnt=0)"; then
+    echo "  PASS: saved stats restored by backout"
+    passed=$((passed + 1))
+else
+    echo "  FAIL: saved stats still present after backout: $out"
+    failed=$((failed + 1))
+fi
+
+echo "=== Cleanup ==="
+sa "insert into comdb2_simple_auth values('*', '*', '*', '*', '*', '*') on conflict do nothing" || true
+sa "insert into comdb2_simple_auth values('*', '*', '*', 'Connect', '*', '*') on conflict do nothing" || true
+
+echo "Results: $passed passed, $failed failed"
+[[ $failed -gt 0 ]] && failexit "$failed test(s) failed"
+echo "Success"
+exit 0
