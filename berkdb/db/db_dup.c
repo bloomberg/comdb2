@@ -29,7 +29,6 @@ static const char revid[] = "$Id: db_dup.c,v 11.36 2003/06/30 17:19:44 bostic Ex
 #include <alloca.h>
 #include <comdb2rle.h>
 #include <btree/bt_prefix.h>
-#include <btree/bt_cache.h>
 #include <logmsg.h>
 #include <sys_wrap.h>
 
@@ -47,7 +46,6 @@ __db_ditem(dbc, pagep, indx, nbytes)
 	PAGE *pagep;
 	u_int32_t indx, nbytes;
 {
-	++GET_BH_GEN(pagep);
 	DB *dbp;
 	db_indx_t cnt, *inp, offset;
 	int ret;
@@ -180,7 +178,6 @@ __db_pitem_opcode(dbc, pagep, indx, nbytes, hdr, data, opcode)
 	DBT *hdr, *data;
 	u_int32_t opcode;
 {
-	++GET_BH_GEN(pagep);
 	DBT thdr;
 	BKEYDATA bk;
 	DB *dbp;

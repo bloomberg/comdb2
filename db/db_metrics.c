@@ -705,6 +705,7 @@ static void update_rep_logbytes_metrics(void)
 
 static time_t metrics_standing_queue_time(void);
 
+/* Recompute the values reported by comdb2_metrics. */
 int refresh_metrics(void)
 {
     int rc;
@@ -896,8 +897,8 @@ int refresh_metrics(void)
     stats.last_checkpoint_ms = gbl_last_checkpoint_ms;
     stats.total_checkpoint_ms = gbl_total_checkpoint_ms;
     stats.checkpoint_count = gbl_checkpoint_count;
-    stats.rcache_hits = rcache_hits;
-    stats.rcache_misses = rcache_miss;
+    stats.rcache_hits = ATOMIC_LOAD32(rcache_hits);
+    stats.rcache_misses = ATOMIC_LOAD32(rcache_miss);
     stats.last_election_ms = gbl_last_election_time_ms;
     stats.total_election_ms = gbl_total_election_time_ms;
     stats.election_count = gbl_election_count;

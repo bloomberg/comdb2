@@ -7,7 +7,6 @@
 #include "dbinc/db_swap.h"
 #include "dbinc/lock.h"
 #include "dbinc/mutex.h"
-#include "btree/bt_cache.h"
 #include "dbinc/db_shash.h"
 #include "dbinc/hmac.h"
 #include "dbinc_auto/hmac_ext.h"

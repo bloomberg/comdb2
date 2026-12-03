@@ -47,6 +47,7 @@ static const char revid[] = "$Id: lock.c,v 11.134 2003/11/18 21:30:38 ubell Exp 
 
 #include <bbhrtime.h>
 #include <comdb2_atomic.h>
+#include <btree/bt_cache.h>
 
 #ifdef TRACE_ON_ADDING_LOCKS
 // no trace on adding resource the first time
@@ -3455,6 +3456,52 @@ __lock_query_pp(dbenv, locker, obj, lock_mode)
 	return (ret);
 }
 
+/*
+ * A page lock on page 1 (a B-tree root) granted in any mode that excludes
+ * readers bumps that file's root version, so threads holding a cached copy
+ * of the root revalidate (see bt_cache.h). Must run before the holder can
+ * modify the root, i.e. right after the grant.
+ */
+static inline void
+__lock_note_root_write(lt, obj, lock_mode, lock, use_latch)
+	DB_LOCKTAB *lt;
+	const DBT *obj;
+	db_lockmode_t lock_mode;
+	DB_LOCK *lock;
+	int use_latch;
+{
+	DB_LOCK_ILOCK ilock;
+	const void *data = NULL;
+
+	switch (lock_mode) {
+	case DB_LOCK_NG:
+	case DB_LOCK_READ:
+	case DB_LOCK_WAIT:
+	case DB_LOCK_IREAD:
+	case DB_LOCK_DIRTY:
+		return;
+	default:
+		break;
+	}
+	if (obj != NULL) {
+		if (obj->size == sizeof(DB_LOCK_ILOCK))
+			data = obj->data;
+	} else if (use_latch) {
+		data = ((DB_ILOCK_LATCH *)lock->ilock_latch)->lock;
+	} else if (LOCK_ISSET(*lock)) {
+		struct __db_lock *lp =
+		    (struct __db_lock *)R_ADDR(&lt->reginfo, lock->off);
+		if (lp->lockobj->lockobj.size == sizeof(DB_LOCK_ILOCK))
+			data = lp->lockobj->lockobj.data;
+	}
+	if (data == NULL)
+		return;
+	memcpy(&ilock, data, sizeof(ilock));
+	if (ilock.type == DB_PAGE_LOCK && ilock.pgno == 1)
+		rcache_root_changed(ilock.fileid);
+}
+
+/* Grant locker a lock (or page latch) on obj in lock_mode, or upgrade *lock when obj is NULL. */
 static inline int
 __lock_get_internal(lt, locker, sh_locker, flags, obj, lock_mode, timeout, lock)
 	DB_LOCKTAB *lt;
@@ -3488,6 +3535,8 @@ __lock_get_internal(lt, locker, sh_locker, flags, obj, lock_mode, timeout, lock)
 		rc = __lock_get_internal_int(lt, locker, &sh_locker, flags, obj,
 		    lock_mode, timeout, lock);
 	}
+	if (rc == 0)
+		__lock_note_root_write(lt, obj, lock_mode, lock, use_latch);
 
 	if (sh_locker && F_ISSET(sh_locker, DB_LOCKER_TRACK)) {
 		struct __db_lock *lockp;
