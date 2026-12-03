@@ -127,6 +127,7 @@ struct table_descriptor {
     struct user current_user;
     void *appdata;
     void *get_authdata;
+    void *free_authdata;
     const char *trigger;
 };
 
@@ -205,7 +206,7 @@ static int check_stat1_and_flag(COMDB2BUF *sb)
     return 0;
 }
 
-void cleanup_stats(COMDB2BUF *sb)
+void cleanup_stats(COMDB2BUF *sb, struct sqlclntstate *caller)
 {
     if (!get_dbtable_by_name("sqlite_stat1")) return;
     char *final = "rollback";
@@ -226,6 +227,14 @@ void cleanup_stats(COMDB2BUF *sb)
     struct sqlclntstate clnt;
     start_internal_sql_clnt_named(&clnt, 0, "internal_analyze_cleanup");
     clnt.dbtran.mode = TRANLEVEL_RECOM;
+    /* same as the per-table analyze writes */
+    clnt.admin = 1;
+    if (caller) { /* check as the ANALYZE caller, like the per-table writes */
+        clnt.current_user = caller->current_user;
+        clnt.appdata = caller->appdata;
+        clnt.plugin.get_authdata = caller->plugin.get_authdata;
+        clnt.plugin.free_authdata = caller->plugin.free_authdata;
+    }
     if (run_internal_sql_clnt(&clnt, "begin") != 0) goto end;
     if (run_internal_sql_clnt(&clnt, "delete from sqlite_stat1 where idx is null") != 0) goto end;
     if (run_internal_sql_clnt(&clnt, stat1_clean) != 0) goto end;
@@ -834,6 +843,8 @@ static int analyze_thread_int(table_descriptor_t *td, struct thr_handle *thr_sel
         clnt.appdata = td->appdata;
     if (td->get_authdata != NULL)
         clnt.plugin.get_authdata = td->get_authdata;
+    if (td->free_authdata != NULL)
+        clnt.plugin.free_authdata = td->free_authdata;
     int isPartition = timepart_is_partition(td->table);
     if (!isPartition) {
         struct dbtable *tbl = get_dbtable_by_name(td->table);
@@ -1104,6 +1115,7 @@ int analyze_table(char *table, COMDB2BUF *sb, int scale, int override_llmeta, in
         td.current_user = clnt->current_user;
         td.appdata      = clnt->appdata;
         td.get_authdata = clnt->plugin.get_authdata;
+        td.free_authdata = clnt->plugin.free_authdata;
     }
     td.current_user.bypass_auth = bypass_auth;
 
@@ -1174,6 +1186,7 @@ int analyze_database(COMDB2BUF *sb, int scale, int override_llmeta, const char *
             td[idx].current_user = clnt->current_user;
             td[idx].appdata      = clnt->appdata;
             td[idx].get_authdata = clnt->plugin.get_authdata;
+            td[idx].free_authdata = clnt->plugin.free_authdata;
         }
 
         /* dispatch analyze table thread */
@@ -1194,7 +1207,7 @@ int analyze_database(COMDB2BUF *sb, int scale, int override_llmeta, const char *
         rc = -1;
     } else {
         cdb2buf_printf(sb, "SUCCESS\n");
-        cleanup_stats(sb);
+        cleanup_stats(sb, clnt);
     }
 
     /* reset running flag before flush: client can act on the response as soon as it's sent */
@@ -1373,7 +1386,7 @@ void handle_backout(COMDB2BUF *sb, char *table)
 
     int rc = 0;
     struct sqlclntstate clnt;
-    start_internal_sql_clnt_named(&clnt, 0, "internal_analyze_backout");
+    start_internal_sql_clnt_named(&clnt, 1, "internal_analyze_backout");
 
     rdlock_schema_lk();
 
