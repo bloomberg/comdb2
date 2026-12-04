@@ -957,6 +957,98 @@ __db_dbenv_mpool(dbp, fname, flags)
 	return (0);
 }
 
+int gbl_debug_fail_recover_dbp_close = 0;
+
+static void
+__fileid_track_forget(dbenv, dbp)
+	DB_ENV *dbenv;
+	DB *dbp;
+{
+	struct fileid_track *ft;
+	struct lsn_range *r;
+	int i;
+
+	ft = &dbenv->fileid_track;
+	for (i = 0; i < ft->numids; i++)
+		for (r = ft->ranges[i].top; r != NULL; r = r->lnk.next)
+			if (r->dbp == dbp)
+				r->dbp = NULL;
+}
+
+/*
+ * Without ufid logging, records name the file only by dbreg id, and the master
+ * keeps using this id while the file stays live, so revoking it would leave the
+ * replicant unable to apply them. A dbreg close record or __dbreg_close_files
+ * closes it instead.
+ */
+static int
+__db_dbreg_owned(dbp)
+	DB *dbp;
+{
+	extern int gbl_ufid_log;
+
+	return (!gbl_ufid_log && dbp->log_filename != NULL &&
+	    dbp->log_filename->id != DB_LOGFILEID_INVALID);
+}
+
+/*
+ * __db_close_recover_dbps --
+ *	Close the handles recovery or replication opened on fileid (on every
+ *	file if fileid is NULL), other than exclude. The ufid hash keeps only
+ *	the latest of them, so find them all on the dblist.
+ *
+ * PUBLIC: int __db_close_recover_dbps __P((DB_ENV *, u_int8_t *, DB *,
+ * PUBLIC:     DB_TXN *, u_int32_t));
+ */
+int
+__db_close_recover_dbps(dbenv, fileid, exclude, txn, flags)
+	DB_ENV *dbenv;
+	u_int8_t *fileid;
+	DB *exclude;
+	DB_TXN *txn;
+	u_int32_t flags;
+{
+	DB *ldbp;
+	int ret, t_ret;
+	FILE *f;
+	char fname[PATH_MAX];
+
+	ret = 0;
+	for (;;) {
+		MUTEX_THREAD_LOCK(dbenv, dbenv->dblist_mutexp);
+		LIST_FOREACH(ldbp, &dbenv->dblist, dblistlinks)
+			if (ldbp != exclude && F_ISSET(ldbp, DB_AM_RECOVER) &&
+			    (fileid == NULL ||
+			    (memcmp(ldbp->fileid, fileid, DB_FILE_ID_LEN) == 0 &&
+			    !__db_dbreg_owned(ldbp))))
+				break;
+		MUTEX_THREAD_UNLOCK(dbenv, dbenv->dblist_mutexp);
+		if (ldbp == NULL)
+			return (ret);
+
+		snprintf(fname, sizeof(fname), "%s", ldbp->fname ? ldbp->fname : "(null)");
+
+		/* Keep the trace on server */
+		f = io_override_get_std();
+		io_override_set_std(stdout);
+		logmsg(LOGMSG_WARN, "%s: closing recovery DB handle to %s\n", __func__, fname);
+		io_override_set_std(f);
+
+		/* Recovery's lsn ranges own their handles and close them at the next recovery */
+		__fileid_track_forget(dbenv, ldbp);
+
+		/* __db_close frees ldbp even on error */
+		t_ret = __db_close(ldbp, txn, ldbp->mpf == NULL ? DB_NOSYNC : flags);
+		if (t_ret == 0 && gbl_debug_fail_recover_dbp_close)
+			t_ret = EIO;
+		if (t_ret != 0) {
+			__db_err(dbenv, "__db_close(%s)", fname);
+			if (ret == 0)
+				ret = t_ret;
+		}
+	}
+}
+
 /*
  * __db_clear_ufid_hash --
  * DB->clear_ufid_hash
@@ -970,39 +1062,7 @@ __db_clear_ufid_hash(dbp, txn, flags)
 	DB_TXN *txn;
 	u_int32_t flags;
 {
-	DB_LSN dummy_lsn;
-	DB *ufid_dbp;
-	DB_ENV *dbenv;
-	int ret;
-	FILE *f;
-
-	dbenv = dbp->dbenv;
-	ZERO_LSN(dummy_lsn);
-	ufid_dbp = NULL;
-
-	ret = __ufid_find_db_for_removal(dbenv, txn, &ufid_dbp, dbp->fileid, &dummy_lsn);
-	if (ufid_dbp == dbp) {
-		/* prevent double-close */
-		return 0;
-	}
-
-	if (ret != 0 || ufid_dbp == NULL || !F_ISSET(ufid_dbp, DB_AM_RECOVER)) {
-		/* Ignore this file if its fileid is deleted, missing, or not opened by recovery */
-		return 0;
-	}
-
-	/* Keep the trace on server */
-	f = io_override_get_std();
-	io_override_set_std(stdout);
-	logmsg(LOGMSG_WARN, "%s: closing ufid hash open DB handle to %s\n", __func__, dbp->fname);
-	io_override_set_std(f);
-
-	ret = __db_close(ufid_dbp, txn, flags);
-	if (ret != 0) {
-		__db_err(dbenv, "__db_close(%s)", dbp->fname);
-	}
-	return (ret);
-
+	return (__db_close_recover_dbps(dbp->dbenv, dbp->fileid, dbp, txn, flags));
 }
 extern DB_OPEN_LIST gbl_db_open_list;
 

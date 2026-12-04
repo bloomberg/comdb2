@@ -544,6 +544,7 @@ __ufid_open(dbenv, txn, dbpp, inufid, name, lsnp)
 		DB_UNKNOWN, DB_ODDFILESIZE, __db_omode("rw----"), 0)) != 0) {
 		logmsg(LOGMSG_INFO, "__dbreg_fid_to_fname error opening db:%s: %d %s\n",
 		    name, ret, db_strerror(ret));
+		(void)__db_close(dbp, txn, DB_NOSYNC);
 		ret = ENOENT;
 	}
 	if (!ret) (*dbpp) = dbp;

@@ -1,0 +1,141 @@
+#!/usr/bin/env bash
+bash -n "$0" || exit 1
+
+[ -z "${CLUSTER}" ] && { echo "Test requires a cluster"; exit 0; }
+
+dbnm=$1
+
+# With ufid_log off, backward recovery resolves dbreg ids through the lsn
+# ranges in fileid_track, which own the DB_AM_RECOVER handles they open until
+# the next recovery frees them. An instant alter on a replicant closes every
+# recovery handle on the table's files. If the range kept its pointer, the
+# replicant used the freed handle: it segfaulted soon after the alter, or the
+# next recovery (the verify-match after a master swing) closed it again.
+#
+# Every recovery frees the previous one's ranges, so the handles must come from
+# the last recovery before the alter. Downgrading the master during a large
+# insert aborts it (the downgrade's write lock ends the bplog early), and each
+# replicant's verify-match recovery then undoes its records on t1. (Killing a
+# replicant doesn't work: its log buffer holds the uncommitted txn, so nothing
+# of it is on disk for startup recovery to undo.)
+
+fail() { echo "Failed: $*" >&2; exit 1; }
+
+sql() { cdb2sql ${CDB2_OPTIONS} $dbnm "$@" || fail "cdb2sql $*"; }
+
+getmaster() {
+    cdb2sql --tabs ${CDB2_OPTIONS} $dbnm default "select host from comdb2_cluster where is_master='Y'"
+}
+
+alive() {
+    cdb2sql ${CDB2_OPTIONS} $dbnm --host $1 'SELECT 1' >/dev/null 2>&1
+}
+
+logof() { echo ${TESTDIR}/logs/${DBNAME}.$1.db; }
+nbackward() { grep -c "running backward pass" $(logof $1); }
+
+swing() {
+    local master=`getmaster` newmaster= node i
+    sql --host $master 'EXEC PROCEDURE sys.cmd.send("downgrade")'
+    for i in $(seq 1 60); do
+        newmaster=`getmaster`
+        [[ -n "$newmaster" && "$newmaster" != "$master" ]] && break
+        sleep 1
+    done
+    [[ -n "$newmaster" && "$newmaster" != "$master" ]] || fail "master $master did not swing"
+    for node in $CLUSTER; do
+        for i in $(seq 1 120); do
+            alive $node && break
+            sleep 1
+        done
+        alive $node || fail "$node not responding after swing"
+    done
+}
+
+sql default "CREATE TABLE t1 (i INT)"
+sql default "INSERT INTO t1 VALUES(1)"
+sql default 'EXEC PROCEDURE sys.cmd.send("bdb checkpoint")'
+sleep 2
+
+master=`getmaster`
+[[ -n "$master" ]] || fail "no master"
+watch=
+for node in $CLUSTER; do
+    [[ "$node" != "$master" ]] && { watch=$node; break; }
+done
+[[ -n "$watch" ]] || fail "no replicant"
+
+watchlsn() {
+    cdb2sql --tabs ${CDB2_OPTIONS} $dbnm --host $master "select logfile, logoffset from comdb2_cluster where host='$watch'" | tr '\t' ' '
+}
+
+read basefile baseoff <<< "$(watchlsn)"
+[[ -n "$basefile" ]] || fail "no lsn for $watch"
+
+declare -A nrec
+for node in $CLUSTER; do nrec[$node]=`nbackward $node`; done
+
+cdb2sql ${CDB2_OPTIONS} $dbnm default - >/dev/null 2>&1 <<'EOF2' &
+SET maxtransize 10000000
+INSERT INTO t1 SELECT value FROM generate_series(1, 3000000)
+EOF2
+inspid=$!
+
+# The insert spends a while in osql before the master writes any of its log;
+# swing only once replicants hold a good part of the open txn
+for i in $(seq 1 600); do
+    kill -0 $inspid 2>/dev/null || fail "insert finished before the swing"
+    read file off <<< "$(watchlsn)"
+    [[ -n "$file" ]] && (( file > basefile || off - baseoff > 4000000 )) && break
+    sleep 0.1
+done
+(( file > basefile || off - baseoff > 4000000 )) || fail "$watch got none of the insert's log"
+kill -0 $inspid 2>/dev/null || fail "insert finished before the swing"
+echo "master $master, $watch at $file:$off (from $basefile:$baseoff) at swing"
+swing
+wait $inspid
+
+master=`getmaster`
+echo "new master $master"
+recovered=
+for node in $CLUSTER; do
+    [[ "$node" != "$master" && `nbackward $node` -gt ${nrec[$node]} ]] && recovered="$recovered $node"
+done
+[[ -n "$recovered" ]] || fail "no replicant ran recovery across the swing"
+
+declare -A nline
+for node in $recovered; do nline[$node]=`wc -l < $(logof $node)`; done
+
+sql default "ALTER TABLE t1 ADD COLUMN j INT NULL"
+sql default "INSERT INTO t1(i) VALUES(2)"
+sleep 2
+hit=
+for node in $recovered; do
+    tail -n +$((nline[$node] + 1)) $(logof $node) | grep -q "closing recovery DB handle to .*t1_" && hit="$hit $node"
+done
+[[ -n "$hit" ]] || fail "alter closed no recovery handle on$recovered"
+echo "alter closed range handles on$hit"
+for node in $hit; do
+    alive $node || fail "$node died after the alter"
+    nrec[$node]=`nbackward $node`
+done
+
+reran() {
+    local node
+    for node in $hit; do
+        [[ `nbackward $node` -gt ${nrec[$node]} ]] && return 0
+    done
+    return 1
+}
+
+for swing in 1 2 3; do
+    swing
+    reran && break
+done
+reran || fail "no node ran recovery after the alter"
+
+for node in $CLUSTER; do
+    alive $node || fail "$node not responding"
+done
+sql default "INSERT INTO t1(i) VALUES(3)"
+echo "Success"

@@ -1,0 +1,72 @@
+#!/usr/bin/env bash
+bash -n "$0" || exit 1
+
+[ -z "${CLUSTER}" ] && { echo "Test requires a cluster"; exit 0; }
+
+dbnm=$1
+
+# debug_fail_recover_dbp_close makes every recovery-handle close in
+# __db_close_recover_dbps report failure after __db_close has freed the handle.
+# The error path must not touch the freed handle. Exercised via the schema
+# change clear (instant alter on replicants) and via environment close at exit.
+
+fail() { echo "Failed: $*" >&2; exit 1; }
+
+sql() { cdb2sql ${CDB2_OPTIONS} $dbnm "$@" || fail "cdb2sql $*"; }
+
+sql default "CREATE TABLE t1 (i INT)"
+sql default "INSERT INTO t1 VALUES(1)"
+sql default "ALTER TABLE t1 ADD COLUMN j INT NULL"
+sql default "INSERT INTO t1(i) VALUES(2)"
+sleep 2
+sql default "ALTER TABLE t1 ADD COLUMN k INT NULL"
+sql default "INSERT INTO t1(i) VALUES(3)"
+sleep 2
+
+failed=0
+for node in $CLUSTER ; do
+    if ! cdb2sql ${CDB2_OPTIONS} $dbnm --host $node 'SELECT 1' >/dev/null 2>&1; then
+        echo "$node: not responding after alter"
+        failed=1
+    fi
+done
+
+# Replicants close at alter time while applying it, which has finished once
+# they see the new column
+declare -A nline
+for node in $CLUSTER ; do
+    for i in $(seq 1 60); do
+        cdb2sql ${CDB2_OPTIONS} $dbnm --host $node 'SELECT k FROM t1 LIMIT 1' >/dev/null 2>&1 && break
+        sleep 1
+    done
+    cdb2sql ${CDB2_OPTIONS} $dbnm --host $node 'SELECT k FROM t1 LIMIT 1' >/dev/null 2>&1 || fail "$node did not apply the alter"
+    nline[$node]=`wc -l < ${TESTDIR}/logs/${DBNAME}.${node}.db`
+done
+
+for node in $CLUSTER ; do
+    cdb2sql ${CDB2_OPTIONS} $dbnm --host $node 'EXEC PROCEDURE sys.cmd.send("exit")'
+done
+
+alter_errs=0
+exit_errs=0
+for node in $CLUSTER ; do
+    log=${TESTDIR}/logs/${DBNAME}.${node}.db
+    for i in $(seq 1 120); do
+        grep -q "goodbye" $log && break
+        sleep 1
+    done
+    if ! grep -q "goodbye" $log; then
+        echo "$node: shutdown did not complete"
+        failed=1
+    fi
+    a=`head -n ${nline[$node]} $log | grep -c "__db_close(.*t1_"`
+    e=`tail -n +$((nline[$node] + 1)) $log | grep -c "__db_close(.*t1_"`
+    echo "$node: $a injected close errors at alter, $e at exit"
+    alter_errs=$((alter_errs + a))
+    exit_errs=$((exit_errs + e))
+done
+
+[[ $alter_errs -gt 0 ]] || fail "close error path never ran at alter"
+[[ $exit_errs -gt 0 ]] || fail "close error path never ran at exit"
+[[ $failed -eq 0 ]] || fail "node down or shutdown incomplete"
+echo "Success"
