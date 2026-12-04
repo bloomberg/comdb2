@@ -939,6 +939,7 @@ char *sqlite3Normalize_alternate(
     }
     n = sqlite3GetToken((unsigned char*)zSql+i, &tokenType);
     if( NEVER(n<=0) ) break;
+    if( tokenType==TK_COMMENT ) tokenType = TK_SPACE;
     
     /* If the SQL string is an EXEC PROCEDURE statement and the first "(" 
     ** is encountered, append "()" and stop parsing */
@@ -1121,6 +1122,7 @@ char *sqlite3Normalize(
     n = sqlite3GetToken((unsigned char*)zSql+i, &tokenType);
     if( NEVER(n<=0) ) break;
 #if defined(SQLITE_BUILDING_FOR_COMDB2)
+    if( tokenType==TK_COMMENT ) tokenType = TK_SPACE;
     /* If the SQL string is executing a procedure and the first "("
     is encountered, append "()" and stop parsing */
     if (isProcedure && tokenType == TK_LP && nParen == 0) {
