@@ -797,6 +797,11 @@ Select *sqlite3MultiValues(Parse *pParse, Select *pLeft, ExprList *pRow){
           pParse->nMem += 2 + dest.nSdst;
 
           pLeft->selFlags |= SF_MultiValue;
+#if defined(SQLITE_BUILDING_FOR_COMDB2)
+          /* The INSERT has not pushed its AST node yet, and it must be first
+          ** for a write to a remote table to be pushed to the remote db. */
+          pLeft->selFlags |= SF_ASTIncluded;
+#endif /* defined(SQLITE_BUILDING_FOR_COMDB2) */
           sqlite3Select(pParse, pLeft, &dest);
           pSubq->regResult = dest.iSdst;
           assert( pParse->nErr || dest.iSdst>0 );
