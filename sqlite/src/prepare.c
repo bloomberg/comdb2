@@ -205,7 +205,10 @@ int sqlite3InitCallback(void *pInit, int argc, char **argv, char **NotUsed){
     }else
     if( sqlite3GetUInt32(argv[3],&pIndex->tnum)==0
      || pIndex->tnum<2
+#if !defined(SQLITE_BUILDING_FOR_COMDB2)
+     /* comdb2's sqlite3BtreeLastPage() returns 0: there is no page limit */
      || pIndex->tnum>pData->mxPage
+#endif /* !defined(SQLITE_BUILDING_FOR_COMDB2) */
      || sqlite3IndexHasDuplicateRootPage(pIndex)
     ){
       if( sqlite3Config.bExtraSchemaChecks ){
