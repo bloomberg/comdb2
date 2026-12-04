@@ -1048,11 +1048,7 @@ static int verify_sc_resumed_for_all_shards(void *obj, void *arg)
                tpt_sc->s->tablename);
         sc = tpt_sc->s;
         while (sc) {
-            mark_schemachange_over(sc->tablename);
-            struct dbtable *tbl = get_dbtable_by_name(sc->tablename);
-            if (tbl) {
-                sc_del_unused_files(tbl);
-            }
+            cancel_resume_schemachange(sc->tablename, "Partition merge cannot be resumed");
             sc->sc_rc = SC_ABORTED;
             sc = sc->sc_next;
         }
@@ -1094,9 +1090,26 @@ extern const uint8_t *osqlcomm_scl_get(struct sc_list *scl,
         const uint8_t *p_buf, const uint8_t *p_buf_end);
 /* osqlblockproc.h/osqlsession.h pull in sqliteInt.h, which schemachange can't include */
 extern int resume_sc_multiddl_txn(sc_list_t *scl, hash_t *tables);
-extern void _sc_list_mark_over(sc_list_t *scl);
+extern int _sc_list_mark_over(sc_list_t *scl, const char *reason);
 extern void osql_resume_2pc_retry(uuid_t uuid);
 extern int osql_delete_sc_list_int(uuid_t uuid, tran_type *trans, const char *f, int l);
+
+/* scabort: cancel every interrupted schema change instead of resuming it;
+ * the sc lists alone are not enough: a partition sc is stored once under the
+ * partition name and only expanded into per shard sc-s when it runs.
+ * Tables in 'tables' belong to prepared 2pc schema changes, left to their
+ * coordinators.  Returns -1 if any cancel failed */
+static int cancel_resume_all_tables(hash_t *tables)
+{
+    int rc = 0;
+    for (int i = 0; i < thedb->num_dbs; ++i) {
+        if (hash_find_readonly(tables, thedb->dbs[i]->tablename))
+            continue;
+        if (cancel_resume_schemachange(thedb->dbs[i]->tablename, SC_ABORT_MARKER_REASON) < 0)
+            rc = -1;
+    }
+    return rc;
+}
 
 /* .scabort drops a pending sc_list; a prepared 2pc participant is left to its coordinator */
 static int abort_sc_list(sc_list_t *scl, hash_t *tables)
@@ -1123,12 +1136,16 @@ static int abort_sc_list(sc_list_t *scl, hash_t *tables)
                        "%s: cancelling 2pc schema change %s, which never voted, without its coordinator %s\n", __func__,
                        us, scl->dist->coordinator_dbname);
             }
-            /* clear its per-table records */
-            _sc_list_mark_over(scl);
         }
-        /* tell a coordinator still collecting votes; past the votes it keeps its decision */
-        disttxn_ddl_resume_aborted(scl->dist);
     }
+    /* clear its per-table records first; on failure keep the sc_list, so the next master retries */
+    if (_sc_list_mark_over(scl, SC_ABORT_MARKER_REASON)) {
+        logmsg(LOGMSG_ERROR, "%s: failed to cancel schema change %s, keeping it\n", __func__, us);
+        return -1;
+    }
+    /* tell a coordinator still collecting votes; past the votes it keeps its decision */
+    if (scl->dist)
+        disttxn_ddl_resume_aborted(scl->dist);
     logmsg(LOGMSG_WARN, "%s: cancelling %sschema change %s\n", __func__, scl->dist ? "2pc " : "", us);
     return osql_delete_sc_list_int(scl->uuid, NULL, __func__, __LINE__);
 }
@@ -1309,6 +1326,14 @@ void resume_2pc_sc_list_aborted(const char *dist_txnid)
         logmsg(LOGMSG_ERROR, "%s: could not resume 2pc schema change %s, rc %d\n", __func__, dist_txnid, rc);
 }
 
+/* the marker applies to the schema changes interrupted so far, not future ones */
+static void remove_scabort_marker(const char *abort_filename)
+{
+    logmsg(LOGMSG_WARN, "Cancelled interrupted schema changes, removing %s\n", abort_filename);
+    if (unlink(abort_filename))
+        logmsg(LOGMSG_ERROR, "Can't delete abort marker file %s - future sc may abort\n", abort_filename);
+}
+
 static int free_sc_2pc_table(void *obj, void *arg)
 {
     free(obj);
@@ -1345,8 +1370,28 @@ int resume_schema_change(void)
     }
 
     /* this path is able to handle multi table ddl in a single transaction */
-    if (gbl_multitable_ddl)
-        return resume_sc_multiddl(scabort, 0, NULL);
+    if (gbl_multitable_ddl) {
+        if (!scabort) {
+            free(abort_filename);
+            return resume_sc_multiddl(scabort, 0, NULL);
+        }
+        /* the tables of prepared 2pc schema changes, which keep resuming */
+        hash_t *tables = hash_init_strcase(0);
+        if (!tables) {
+            logmsg(LOGMSG_FATAL, "%s: ran out of memory\n", __func__);
+            abort();
+        }
+        rc = resume_sc_multiddl(scabort, 0, tables);
+        /* shards of partition sc-s, and anything an unreadable sc list missed */
+        if (cancel_resume_all_tables(tables))
+            rc = -1;
+        hash_for(tables, free_sc_2pc_table, NULL);
+        hash_free(tables);
+        if (rc == 0) /* else keep it, so the next master retries */
+            remove_scabort_marker(abort_filename);
+        free(abort_filename);
+        return rc;
+    }
 
     /* 2pc sc_lists are saved without multitable_ddl too: resume them first */
     hash_t *sc_2pc_tables = hash_init_strcase(0);
@@ -1354,8 +1399,12 @@ int resume_schema_change(void)
         logmsg(LOGMSG_FATAL, "%s: ran out of memory\n", __func__);
         abort();
     }
-    if (resume_sc_multiddl(scabort, 1, sc_2pc_tables))
-        logmsg(LOGMSG_ERROR, "%s: failed to resume 2pc schema changes\n", __func__);
+    /* scabort: whether every interrupted schema change got cancelled */
+    int cancel_failed = 0;
+    if (resume_sc_multiddl(scabort, 1, sc_2pc_tables)) {
+        logmsg(LOGMSG_ERROR, "%s: failed to %s 2pc schema changes\n", __func__, scabort ? "cancel" : "resume");
+        cancel_failed |= scabort;
+    }
 
     hash_t *tpt_sc_hash = hash_init_strcaseptr(offsetof(struct timepart_sc_resuming, viewname));
     if (!tpt_sc_hash) {
@@ -1385,6 +1434,7 @@ int resume_schema_change(void)
                    "resume_schema_change: failed to discover "
                    "whether table: %s is in the middle of a schema change\n",
                    thedb->dbs[i]->tablename);
+            cancel_failed |= scabort;
             continue;
         }
 
@@ -1421,6 +1471,9 @@ int resume_schema_change(void)
                                           packed_sc_data_len)) {
                 sc_errf(s, "could not unpack the schema change data retrieved "
                            "from the low level meta table\n");
+                /* cancelling does not need it unpacked */
+                if (scabort && cancel_resume_schemachange(thedb->dbs[i]->tablename, SC_ABORT_MARKER_REASON) < 0)
+                    cancel_failed = 1;
                 free(packed_sc_data);
                 free_schema_change_type(s);
                 continue;
@@ -1433,12 +1486,9 @@ int resume_schema_change(void)
                     ? "%s: Cancelling resume of schema change.\n"
                     : "%s: Cancelling resume of schema change because it is a bulk import.\n",
                     __func__);
-                rc = bdb_set_in_schema_change(NULL, thedb->dbs[i]->tablename,
-                                              NULL, 0, &bdberr);
-                if (rc)
-                    logmsg(LOGMSG_ERROR,
-                           "Failed to cancel resuming schema change %d %d\n",
-                           rc, bdberr);
+                if (cancel_resume_schemachange(thedb->dbs[i]->tablename,
+                                               scabort ? SC_ABORT_MARKER_REASON : "Bulk import cannot be resumed") < 0)
+                    cancel_failed = 1;
                 free_schema_change_type(s);
                 continue; /* unmark all ongoing schema changes */
             }
@@ -1456,10 +1506,8 @@ int resume_schema_change(void)
                        "%s: Cancelling resume of retroactive partitioning of "
                        "'%s', multitable_ddl is not set\n",
                        __func__, thedb->dbs[i]->tablename);
-                rc = bdb_set_in_schema_change(NULL, thedb->dbs[i]->tablename, NULL, 0, &bdberr);
-                if (rc)
-                    logmsg(LOGMSG_ERROR, "Failed to cancel resuming schema change %d %d\n", rc, bdberr);
-                sc_del_unused_files(thedb->dbs[i]);
+                cancel_resume_schemachange(thedb->dbs[i]->tablename,
+                                           "Retroactive partitioning cannot be resumed without multitable_ddl");
                 free_schema_change_type(s);
                 continue;
             }
@@ -1568,12 +1616,10 @@ int resume_schema_change(void)
     hash_free(sc_2pc_tables);
 
     if (scabort) {
-        logmsg(LOGMSG_WARN, "Cancelling schema change\n");
-        rc = unlink(abort_filename);
-        if (rc)
-            logmsg(LOGMSG_ERROR,
-                   "Can't delete abort marker file %s - future sc may abort\n",
-                   abort_filename);
+        if (cancel_failed) /* keep it, so the next master retries */
+            logmsg(LOGMSG_ERROR, "%s: failed to cancel some schema changes, keeping %s\n", __func__, abort_filename);
+        else
+            remove_scabort_marker(abort_filename);
     }
 
     free(abort_filename);
