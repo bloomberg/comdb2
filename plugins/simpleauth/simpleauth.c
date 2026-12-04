@@ -1,6 +1,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <pthread.h>
+#include <time.h>
 
 #include "comdb2_plugin.h"
 #include "comdb2_initializer.h"
@@ -21,7 +22,6 @@ int simpleAuthCheck(const char *principal, const char *verb, const char *resourc
 
 typedef struct simpleAuthnResultT {
     char *principal;
-    int rc;
 } simpleAuthnResult;
 
 typedef struct authenticationDataT {
@@ -32,9 +32,10 @@ typedef struct authenticationDataT {
     int dta_size;
     void *dta;
     CDB2SQLQUERY__IdentityBlob *id;
+    pthread_mutex_t oldAuthnLock; /* oldAuthnResult is shared with dohsql shards */
 } authenticationData;
 
-static void setOldAuthnResult(authenticationData *authData, const char *principal, int rc)
+static void setOldAuthnResult(authenticationData *authData, const char *principal)
 {
     if (gbl_allow_old_authn && cdb2_in_client_trans()) {
         if (!authData->oldAuthnResult) {
@@ -45,12 +46,21 @@ static void setOldAuthnResult(authenticationData *authData, const char *principa
         }
         free(authData->oldAuthnResult->principal);
         authData->oldAuthnResult->principal = strdup(principal);
-        authData->oldAuthnResult->rc = rc;
-    } else if (authData->oldAuthnResult) {
-        free(authData->oldAuthnResult->principal);
-        free(authData->oldAuthnResult);
-        authData->oldAuthnResult = NULL;
     }
+}
+
+/* Identity data may be "exp:<epoch>"; once past it, or if malformed, authentication fails */
+static int simpleIdentityExpired(const authenticationData *authData)
+{
+    char buf[32], *end;
+    if (authData->dta_size < 4 || strncmp(authData->dta, "exp:", 4) != 0)
+        return 0;
+    if ((size_t)authData->dta_size >= sizeof(buf))
+        return 1;
+    memcpy(buf, authData->dta, authData->dta_size);
+    buf[authData->dta_size] = 0;
+    long long exp = strtoll(buf + 4, &end, 10);
+    return end == buf + 4 || *end != 0 || exp <= time(NULL);
 }
 
 static int simpleCheckTableAccess(void *ID, const char *tablename, const char *argv0, const char *action)
@@ -60,24 +70,32 @@ static int simpleCheckTableAccess(void *ID, const char *tablename, const char *a
     const char *principal;
     int rc;
 
+    if (tablename && strncasecmp(tablename, "sqlite_", 7) == 0)
+        return 0;
+
     /* No identity blob sent - check if anonymous access is allowed */
     if (!ID) {
         principal = "bpi:anonymous";
     } else {
         authenticationData *authData = (authenticationData *)ID;
-        principal = authData->principal;
 
-        if (gbl_allow_old_authn && authData->oldAuthnResult && cdb2_in_client_trans()) {
-            logmsg(LOGMSG_USER, "simpleauth: reusing old authn for principal='%s' action='%s'\n", principal, action);
-            return authData->oldAuthnResult->rc;
+        pthread_mutex_lock(&authData->oldAuthnLock);
+        principal = authData->principal;
+        if (gbl_allow_old_authn && authData->oldAuthnResult && cdb2_in_client_trans() && principal &&
+            authData->oldAuthnResult->principal && strcmp(authData->oldAuthnResult->principal, principal) == 0) {
+            logmsg(LOGMSG_DEBUG, "simpleauth: reusing old authn for principal='%s' action='%s'\n", principal, action);
+        } else if (simpleIdentityExpired(authData)) {
+            pthread_mutex_unlock(&authData->oldAuthnLock);
+            logmsg(LOGMSG_USER, "simpleauth: expired identity for principal='%s' action='%s'\n", principal, action);
+            return -1;
+        } else {
+            setOldAuthnResult(authData, principal);
         }
+        pthread_mutex_unlock(&authData->oldAuthnLock);
     }
 
     off = snprintf(resource, sizeof(resource), "bri:comdb2:database:%s", gbl_dbname);
     if (tablename) {
-        if (strncasecmp(tablename, "sqlite_", 7) == 0) {
-            return 0;
-        }
         int len = strlen(tablename);
         if (len >= 3 && tablename[len - 2] == '(' && tablename[len - 1] == ')') {
             snprintf(resource + off, sizeof(resource) - off, ":stored-procedure:%.*s", len - 2, tablename);
@@ -89,10 +107,6 @@ static int simpleCheckTableAccess(void *ID, const char *tablename, const char *a
     logmsg(LOGMSG_USER, "simpleauth: principal='%s' client_info='%s' action='%s'\n", principal,
            argv0 ? argv0 : "(null)", action);
     rc = simpleAuthCheck(principal, action, resource);
-
-    if (ID) {
-        setOldAuthnResult((authenticationData *)ID, principal, rc);
-    }
 
     return rc;
 }
@@ -128,6 +142,7 @@ static void *simpleNewsqlAuthData(void *buf, CDB2SQLQUERY__IdentityBlob *id)
         authenticationData *authData = NULL;
         if (buf) {
             authData = (authenticationData *)buf;
+            pthread_mutex_lock(&authData->oldAuthnLock);
             if (authData->oldAuthnResult && !cdb2_in_client_trans()) {
                 free(authData->oldAuthnResult->principal);
                 free(authData->oldAuthnResult);
@@ -138,6 +153,8 @@ static void *simpleNewsqlAuthData(void *buf, CDB2SQLQUERY__IdentityBlob *id)
             if (!authData)
                 return NULL;
             authData->oldAuthnResult = NULL;
+            pthread_mutex_init(&authData->oldAuthnLock, NULL);
+            pthread_mutex_lock(&authData->oldAuthnLock);
         }
         authData->principal = id->principal;
         authData->major_version = id->majorversion;
@@ -145,6 +162,7 @@ static void *simpleNewsqlAuthData(void *buf, CDB2SQLQUERY__IdentityBlob *id)
         authData->dta_size = id->data.len;
         authData->dta = id->data.data;
         authData->id = id;
+        pthread_mutex_unlock(&authData->oldAuthnLock);
         return authData;
     }
     return NULL;
@@ -158,6 +176,7 @@ static void simpleFreeNewsqlAuthData(void *buf)
             free(authData->oldAuthnResult->principal);
             free(authData->oldAuthnResult);
         }
+        pthread_mutex_destroy(&authData->oldAuthnLock);
         free(buf);
     }
 }
@@ -190,7 +209,7 @@ static int simpleDeSerializeIdentity(void **ID, int length, unsigned char *dta)
         authenticationData *id_data = (authenticationData *)*ID;
         protobuf_c_message_free_unpacked((ProtobufCMessage *)id_data->id, NULL);
         id_data->id = NULL;
-        free(id_data);
+        simpleFreeNewsqlAuthData(id_data);
         *ID = NULL;
     }
     if (dta) {

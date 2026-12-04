@@ -2760,6 +2760,9 @@ REGISTER_TUNABLE("allow_old_authn", "Reuse old successful authentication for the
                  TUNABLE_BOOLEAN, &gbl_allow_old_authn, NOARG | READEARLY,
                  NULL, NULL, NULL, NULL);
 
+REGISTER_TUNABLE("allow_old_authn_statement", "With allow_old_authn, also reuse it for the rest of a running statement",
+                 TUNABLE_BOOLEAN, &gbl_allow_old_authn_statement, NOARG | READEARLY, NULL, NULL, NULL, NULL);
+
 REGISTER_TUNABLE("externalauth", NULL, TUNABLE_BOOLEAN, &gbl_uses_externalauth, NOARG | READEARLY, NULL, NULL,
                  externalauth_update, NULL);
 

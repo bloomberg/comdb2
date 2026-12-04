@@ -1,0 +1,6 @@
+simpleauth
+allow_old_authn 1
+allow_old_authn_statement 1
+dohsql_disable 0
+dohast_disable 0
+authz_cache 0
