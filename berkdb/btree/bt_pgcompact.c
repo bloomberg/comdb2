@@ -39,7 +39,6 @@
 #include "dbinc/txn.h"
 
 /* precious */
-#include "bt_cache.h"
 #include "bt_prefix.h"
 
 #include <lz4.h>
@@ -1000,8 +999,6 @@ retry:
 		   the rest. We swap the keys back using the same function when undoing. */
 		if (direct == P_R2L)
 			__bam_swap_parent_keys(dbc, ph, epg->indx);
-
-		++GET_BH_GEN(h);
 
 		if ((ret = __db_relink(dbc, DB_REM_PAGE, dupcp->csp->page, NULL, 0)) != 0)
 			goto err_zero_h;

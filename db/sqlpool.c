@@ -21,8 +21,8 @@
 #include <util.h>
 #include "comdb2_query_preparer.h"
 
-extern void rcache_init(size_t, size_t);
-extern void rcache_destroy(void);
+#include <btree/bt_cache.h>
+#include <comdb2_atomic.h>
 
 typedef struct pool_foreach_data {
     thdpool_foreach_fn callback; /* in: foreach_all_sql_pools */
@@ -35,6 +35,7 @@ static struct thdpool *sqlengine_pool = NULL;
 static hash_t *sqlengine_pool_hash = NULL;
 static pthread_mutex_t sqlengine_pool_mutex = PTHREAD_MUTEX_INITIALIZER;
 
+/* Initialize SQL worker thd of pool, running as thread type; allocates the root cache when rcache is on. */
 void sqlengine_thd_start(struct thdpool *pool, struct sqlthdstate *thd,
                          enum thrtype type)
 {
@@ -53,10 +54,13 @@ void sqlengine_thd_start(struct thdpool *pool, struct sqlthdstate *thd,
     start_sql_thread();
 
     thd->sqlthd = pthread_getspecific(query_info_key);
-    rcache_init(bdb_attr_get(thedb->bdb_attr, BDB_ATTR_RCACHE_COUNT),
-                bdb_attr_get(thedb->bdb_attr, BDB_ATTR_RCACHE_PGSZ));
+    if (ATOMIC_LOAD32(gbl_rcache)) {
+        rcache_init(bdb_attr_get(thedb->bdb_attr, BDB_ATTR_RCACHE_COUNT),
+                    bdb_attr_get(thedb->bdb_attr, BDB_ATTR_RCACHE_PGSZ));
+    }
 }
 
+/* Release SQL worker state thd for pool, including its root cache. */
 void sqlengine_thd_end(struct thdpool *pool, struct sqlthdstate *thd)
 {
     rcache_destroy();

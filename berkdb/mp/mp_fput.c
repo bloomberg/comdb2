@@ -23,6 +23,7 @@ static const char revid[] = "$Id: mp_fput.c,v 11.48 2003/09/30 17:12:00 sue Exp 
 
 #include <string.h>
 #include "comdb2_atomic.h"
+#include "btree/bt_cache.h"
 
 extern int gbl_enable_cache_internal_nodes;
 
@@ -170,6 +171,9 @@ __memp_fput_internal(dbmfp, pgaddr, flags, pgorder)
 		if (dbenv->tx_perfect_ckp)
 			bhp->first_dirty_tx_begin_lsn = __txn_get_first_dirty_begin_lsn(LSN(pgaddr));
 	}
+	/* A page-1 (B-tree root) change invalidates cached root copies. */
+	if (LF_ISSET(DB_MPOOL_DIRTY) && bhp->pgno == 1)
+		rcache_root_changed(dbmfp->fileid);
 	if (LF_ISSET(DB_MPOOL_DISCARD))
 		F_SET(bhp, BH_DISCARD);
 
