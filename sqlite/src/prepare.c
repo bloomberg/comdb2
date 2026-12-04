@@ -298,6 +298,9 @@ int sqlite3InitOne(sqlite3 *db, int iDb, char **pzErrMsg, u32 mFlags){
     initData.iDb = iDb;
     initData.rc = SQLITE_OK;
     initData.pzErrMsg = pzErrMsg;
+    initData.mInitFlags = mFlags;
+    initData.nInitRow = 0;
+    initData.mxPage = 0;
   }
 #endif /* defined(SQLITE_BUILDING_FOR_COMDB2) */
 
