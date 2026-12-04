@@ -1,5 +1,5 @@
-#include <build/db_config.h>
-#include <build/db_int.h>
+#include <dbinc/db_config.h>
+#include <dbinc/db_int.h>
 #include <dbinc/db_page.h>
 #include <dbinc/db_shash.h>
 #include <dbinc/log.h>

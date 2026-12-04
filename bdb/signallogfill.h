@@ -17,7 +17,7 @@
 #ifndef SIGNALLOGFILL_H
 #define SIGNALLOGFILL_H
 
-#include <build/db.h>
+#include <dbinc/db.h>
 
 void comdb2_signal_logfill(DB_ENV *dbenv, DB_LSN *wlsn);
 

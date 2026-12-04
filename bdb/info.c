@@ -28,7 +28,7 @@
 #include "bdb_int.h"
 #include "locks.h"
 #include "sys_wrap.h"
-#include <build/db.h>
+#include <dbinc/db.h>
 #include <str0.h>
 #include <ctrace.h>
 #include <endian_core.h>
@@ -2066,7 +2066,7 @@ int dump_llmeta(bdb_state_type *bdb_state, int *bdberr)
     return 0;
 }
 
-#include <build/db_int.h>
+#include <dbinc/db_int.h>
 #include "dbinc/log.h"
 
 static void dump_dbreg(DB *dbp)

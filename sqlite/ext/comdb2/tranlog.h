@@ -17,7 +17,7 @@
 #ifndef INCLUDED_TRANLOG_H
 #define INCLUDED_TRANLOG_H
 
-#include "build/db.h"
+#include "dbinc/db.h"
 #include "logrecord.h"
 
 /* Define flags for the third argument */

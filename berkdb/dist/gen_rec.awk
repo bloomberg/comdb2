@@ -68,7 +68,7 @@ BEGIN {
 	printf("/* Do not edit: automatically built by gen_rec.awk. */\n") \
 	    > CFILE
 
-	printf("#include \"db_config.h\"\n\n") >> CFILE
+	printf("#include \"dbinc/db_config.h\"\n\n") >> CFILE
 	printf("extern int gbl_ufid_log;\n") >> CFILE
 	printf("extern int gbl_utxnid_log;\n") >> CFILE
 	printf("extern int gbl_log_cksum_prev;\n") >> CFILE
@@ -78,8 +78,8 @@ BEGIN {
 		printf("#include <errno.h>\n") >> CFILE
 		printf("#include <stdlib.h>\n") >> CFILE
 		printf("#include <string.h>\n") >> CFILE
-		printf("#include \"db.h\"\n") >> CFILE
-		printf("#include \"db_int.h\"\n") >> CFILE
+		printf("#include \"dbinc/db.h\"\n") >> CFILE
+		printf("#include \"dbinc/db_int.h\"\n") >> CFILE
 		printf("#include \"dbinc/db_swap.h\"\n") >> CFILE
 		printf("#include <alloca.h>\n") >> CFILE
 		printf("#include <fsnapf.h>\n") >> CFILE
@@ -96,12 +96,12 @@ BEGIN {
 
 	# Write recovery template file headers
 	# This assumes we're doing DB recovery.
-	printf("#include \"db_config.h\"\n\n") > TFILE
+	printf("#include \"dbinc/db_config.h\"\n\n") > TFILE
 	printf("#ifndef NO_SYSTEM_INCLUDES\n") >> TFILE
 	printf("#include <sys/types.h>\n\n") >> TFILE
 	printf("#include <string.h>\n") >> TFILE
 	printf("#endif\n\n") >> TFILE
-	printf("#include \"db_int.h\"\n") >> TFILE
+	printf("#include \"dbinc/db_int.h\"\n") >> TFILE
 	printf("#include \"dbinc/db_page.h\"\n") >> TFILE
 	printf("#include \"dbinc/%s.h\"\n", prefix) >> TFILE
 	printf("#include \"dbinc/log.h\"\n\n") >> TFILE

@@ -29,7 +29,7 @@
 #include <ctrace.h>
 #include <alloca.h>
 
-#include <build/db.h>
+#include <dbinc/db.h>
 
 #include "bdb_int.h"
 #include "bdb_cursor.h"

@@ -19,7 +19,7 @@
 #include <stddef.h>
 #include "comdb2.h"
 #include "bdb_int.h"
-#include <build/db.h>
+#include <dbinc/db.h>
 #include "comdb2systblInt.h"
 #include "sql.h"
 #include "ezsystables.h"

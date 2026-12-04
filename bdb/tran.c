@@ -37,7 +37,7 @@
 #include <unistd.h>
 #include <stddef.h>
 
-#include <build/db.h>
+#include <dbinc/db.h>
 #include <epochlib.h>
 #include <lockmacros.h>
 
@@ -61,7 +61,7 @@
 
 #include "logmsg.h"
 #include "txn_properties.h"
-#include <build/db.h>
+#include <dbinc/db.h>
 
 static unsigned int curtran_counter = 0;
 int gbl_flush_on_prepare = 1;

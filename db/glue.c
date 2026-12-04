@@ -43,7 +43,7 @@
 #include <pthread.h>
 #include <netinet/in.h>
 #include <netdb.h>
-#include <build/db.h>
+#include <dbinc/db.h>
 #include <portmuxapi.h>
 #include <bb_oscompat.h>
 

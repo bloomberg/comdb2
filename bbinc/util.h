@@ -22,7 +22,7 @@
 #include <netinet/in.h>
 #include <stdarg.h>
 #include <logmsg.h>
-#include <build/db_dbt.h>
+#include <dbinc/db_dbt.h>
 
 #ifndef YESNO
 #define YESNO(x) ((x) ? "yes" : "no")

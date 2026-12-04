@@ -21,7 +21,7 @@
 #include <string.h>
 #include "comdb2.h"
 #include "sql.h"
-#include "build/db.h"
+#include "dbinc/db.h"
 #include "dbinc/db_swap.h"
 #include "dbinc_auto/txn_auto.h"
 #include "comdb2systbl.h"

@@ -23,7 +23,7 @@
 #include <comdb2.h>
 #include <assert.h>
 #include <dbinc/rep_types.h>
-#include <build/db_int.h>
+#include <dbinc/db_int.h>
 
 /* Flags for comdb2_transaction_logs table-valued function */
 #define TRANLOG_FLAGS_BLOCK 0x01    /* Wait for new log records */

@@ -35,13 +35,13 @@
 
 #include <str0.h>
 
-#include <build/db.h>
+#include <dbinc/db.h>
 
 #include <net.h>
 #include "bdb_int.h"
 #include "locks.h"
 
-#include <build/db_int.h>
+#include <dbinc/db_int.h>
 #include "llog_auto.h"
 #include "llog_ext.h"
 #include "llog_handlers.h"

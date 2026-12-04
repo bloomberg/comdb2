@@ -5,7 +5,7 @@
  *	Sleepycat Software.  All rights reserved.
  */
 
-#include "build/db_config.h"
+#include "dbinc/db_config.h"
 
 #if 0
 static const char copyright[] =
@@ -34,7 +34,7 @@ static const char revid[] =
 #include <unistd.h>
 #endif
 
-#include "build/db_int.h"
+#include "dbinc/db_int.h"
 #include "dbinc/db_page.h"
 #include "dbinc/txn.h"
 #include <crc32c.h>

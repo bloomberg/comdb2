@@ -30,8 +30,8 @@
 #include <errno.h>
 #include <alloca.h>
 
-#include <build/db.h>
-#include <build/db_int.h>
+#include <dbinc/db.h>
+#include <dbinc/db_int.h>
 #include <dbinc/btree.h>
 #include <dbinc/db_am.h>
 #include <dbinc/db_page.h>

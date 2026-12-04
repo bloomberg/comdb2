@@ -38,7 +38,7 @@
 #include "crc32c.h"
 #include "gettimeofday_ms.h"
 
-#include <build/db_int.h>
+#include <dbinc/db_int.h>
 #include "dbinc/log.h"
 #include "dbinc/mp.h"
 #include "dbinc/db_swap.h"

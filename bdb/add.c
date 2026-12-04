@@ -34,7 +34,7 @@
 #include <stddef.h>
 #include <assert.h>
 
-#include <build/db.h>
+#include <dbinc/db.h>
 #include <epochlib.h>
 
 #include <ctrace.h>

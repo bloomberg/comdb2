@@ -6,7 +6,7 @@ INCLUDE #include <stdlib.h>
 INCLUDE #include <string.h>
 INCLUDE #include <sys/types.h>
 INCLUDE 
-INCLUDE #include <db.h>
+INCLUDE #include <dbinc/db.h>
 INCLUDE 
 INCLUDE #include "llog_auto.h"
 /* 

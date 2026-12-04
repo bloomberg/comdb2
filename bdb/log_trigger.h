@@ -1,7 +1,7 @@
 #ifndef LOG_TRIGGER_H
 #define LOG_TRIGGER_H
 
-#include <build/db.h>
+#include <dbinc/db.h>
 
 #define LOG_TRIGGER_VERBOSE 1
 

@@ -21,7 +21,7 @@
 #include <string.h>
 #include <unistd.h>
 
-#include <build/db.h> /* berk db.h */
+#include <dbinc/db.h> /* berk db.h */
 #include <net.h>
 #include <comdb2buf.h>
 #include "bdb_int.h"

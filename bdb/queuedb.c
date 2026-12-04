@@ -13,7 +13,7 @@
 #include <inttypes.h>
 #include <flibc.h>
 #include "endian_core.h"
-#include <build/db.h>
+#include <dbinc/db.h>
 #include "bdb_cursor.h"
 #include "bdb_int.h"
 #include "locks.h"

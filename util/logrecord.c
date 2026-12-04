@@ -24,7 +24,7 @@
 
 #include "logrecord.h"
 
-#include "build/db.h"
+#include "dbinc/db.h"
 #include "dbinc/db_swap.h"
 #include "dbinc_auto/txn_auto.h"
 #include "logmsg.h"

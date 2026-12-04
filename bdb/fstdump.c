@@ -39,7 +39,7 @@
 #include <sys/select.h>
 
 #include <epochlib.h>
-#include <build/db.h>
+#include <dbinc/db.h>
 #include "debug_switches.h"
 
 #include <ctrace.h>
