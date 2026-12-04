@@ -1,0 +1,6 @@
+insert into LOCAL_REMDB.t09 values (1)
+insert into LOCAL_REMDB.t09 values (2)
+update LOCAL_REMDB.t09 set i = i + 10 where i = 1
+delete from LOCAL_REMDB.t09 where i = 2
+insert into LOCAL_REMDB.t09 values (3), (4)
+select 'source db is still up' as status

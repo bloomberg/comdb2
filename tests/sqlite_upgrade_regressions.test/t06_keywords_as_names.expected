@@ -1,0 +1,14 @@
+(rows inserted=1)
+(returning=1, nulls=2, first=3, last=4, materialized=5, generated=6)
+(returning=1)
+(returning=1)
+(nulls=2)
+(first=3, last=4)
+(nulls=1, first=2, last=3, materialized=4)
+(last=4)
+[INSERT INTO t06(returning) VALUES(7) RETURNING returning] failed with rc -3 near "RETURNING": syntax error
+[UPDATE t06 SET returning = 8 RETURNING returning] failed with rc -3 near "RETURNING": syntax error
+[DELETE FROM t06 RETURNING returning] failed with rc -3 near "RETURNING": syntax error
+(returning=1)
+(rows inserted=1)
+(a=9)
