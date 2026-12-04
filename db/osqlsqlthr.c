@@ -1600,6 +1600,9 @@ static int osql_send_insidx_logic(struct BtCursor *pCur,
         if (gbl_partial_indexes && pCur->db->ix_partial &&
             !(clnt->ins_keys & (1ULL << i)))
             continue;
+        /* disabled (key too large): hidden from sqlite, so it has no key */
+        if (pCur->db->ix_disabled[i])
+            continue;
         rc = osql_send_index(osql->target_host, osql->rqid, osql->uuid, pCur->genid,
                              0, i, (char *)clnt->idxInsert[i],
                              getkeysize(pCur->db, i), nettype);
@@ -1628,6 +1631,9 @@ static int osql_send_delidx_logic(struct BtCursor *pCur,
         /* only send delete keys when told */
         if (gbl_partial_indexes && pCur->db->ix_partial &&
             !(clnt->del_keys & (1ULL << i)))
+            continue;
+        /* disabled (key too large): hidden from sqlite, so it has no key */
+        if (pCur->db->ix_disabled[i])
             continue;
 
         rc = osql_send_index(osql->target_host, osql->rqid, osql->uuid, pCur->genid,

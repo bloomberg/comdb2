@@ -470,6 +470,9 @@ static shad_tbl_t *create_shadtbl(struct BtCursor *pCur,
     tbl->nix = db->nix;
     tbl->ix_expr = db->ix_expr;
     tbl->ix_partial = db->ix_partial;
+    for (int ix = 0; ix < db->nix; ix++)
+        if (db->ix_disabled[ix])
+            tbl->ix_disabled_mask |= 1ULL << ix;
 
     /* create table add and its cursor */
     rc = create_tablecursor(env->bdb_env, &tbl->add_tbl, &tbl->add_cur, &bdberr,
@@ -1353,6 +1356,8 @@ int osql_save_index(struct BtCursor *pCur, struct sql_thread *thd,
     }
 
     for (i = 0; i < pCur->db->nix && rc == SQLITE_OK; i++) {
+        if (pCur->db->ix_disabled[i])
+            continue; /* key too large, see log_oversized_index */
         index_key_t key;
         key.seq = tmp;
         key.ixnum = i;
@@ -2045,6 +2050,8 @@ static int process_local_shadtbl_index(struct sqlclntstate *clnt,
     }
 
     for (i = 0; i < tbl->nix; i++) {
+        if (tbl->ix_disabled_mask & (1ULL << i))
+            continue; /* key too large, see log_oversized_index */
         index_key_t key = {.seq = seq, .ixnum = i};
         if (gbl_partial_indexes && tbl->ix_partial && !(dk & (1ULL << i)))
             continue;
@@ -2351,6 +2358,8 @@ static int insert_record_indexes(BtCursor *pCur, struct sql_thread *thd,
 
     /* Add all the keys to the shadow indices */
     for (ix = 0; ix < pCur->db->nix; ix++) {
+        if (pCur->db->ix_disabled[ix])
+            continue; /* key too large, see log_oversized_index */
         /* only add keys when told */
         if (gbl_partial_indexes && pCur->db->ix_partial &&
             !(thd->clnt->ins_keys & (1ULL << ix)))
@@ -2457,6 +2466,8 @@ static int delete_record_indexes(BtCursor *pCur, char *pdta, int dtasize,
 
     /* delete the keys */
     for (ix = 0; ix < db->nix; ix++) {
+        if (db->ix_disabled[ix])
+            continue; /* key too large, see log_oversized_index */
         /* only delete keys when told */
         if (gbl_partial_indexes && db->ix_partial &&
             !(thd->clnt->del_keys & (1ULL << ix)))

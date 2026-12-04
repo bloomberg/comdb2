@@ -69,6 +69,7 @@ struct shad_tbl {
     int nix;
     int ix_expr;
     int ix_partial;
+    unsigned long long ix_disabled_mask; /* indexes of db with ix_disabled set */
     struct dbtable *db; /* TODO: db has dbenv, chop it */
     int dbnum;
     int nblobs;

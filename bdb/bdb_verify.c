@@ -491,6 +491,8 @@ static int bdb_verify_data_stripe(verify_common_t *par, int dtastripe,
         for (int ix = 0; ix < bdb_state->numix; ix++) {
             if (par->target_ix != VERIFY_ALL_IXNUM && ix != par->target_ix)
                 continue;
+            if (par->skip_ix_mask & (1ULL << ix))
+                continue;
 
             rc = bdb_state->dbp_ix[ix]->paired_cursor_from_lid(
                 bdb_state->dbp_ix[ix], lid, &ckey, 0);
@@ -1212,6 +1214,8 @@ static int bdb_verify_sequential(verify_common_t *par, unsigned int lid)
          ix < par->bdb_state->numix && !par->client_dropped_connection; ix++) {
         if (par->target_ix != VERIFY_ALL_IXNUM && ix != par->target_ix)
             continue;
+        if (par->skip_ix_mask & (1ULL << ix))
+            continue;
         par->records_processed = 0;
         par->nrecs_progress = 0;
         char header[256];
@@ -1374,6 +1378,8 @@ void bdb_verify_enqueue(td_processing_info_t *info, thdpool *verify_thdpool)
         /* scan 2: scan each key, verify data exists */
         for (int ix = 0; ix < par->bdb_state->numix; ix++) {
             if (par->target_ix != VERIFY_ALL_IXNUM && ix != par->target_ix)
+                continue;
+            if (par->skip_ix_mask & (1ULL << ix))
                 continue;
             td_processing_info_t *work = malloc(sizeof(*work));
             memcpy(work, info, sizeof(*work));

@@ -210,6 +210,12 @@ struct dbtable *do_add_table_newdb(const char *table, const char *csc2, struct s
         return NULL;
     }
 
+    if (sc_check_index_sizes(s, newdb)) {
+        backout_schemas(newdb->tablename);
+        cleanup_newdb(newdb);
+        return NULL;
+    }
+
     newdb->dtastripe = gbl_dtastripe;
     newdb->iq = iq;
     newdb->timepartition_name = timepartition_name;

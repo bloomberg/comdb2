@@ -3179,8 +3179,21 @@ int stag_to_stag_buf_blobs(const struct dbtable *table, const char *fromtag,
     return rc;
 }
 
+/* Safeguard for paths that do not skip disabled indexes themselves: forming a
+ * key for an index whose key is too large would overrun the key buffers. */
+static int ix_key_disabled(const struct dbtable *db, int ixnum, const char *func)
+{
+    if (ixnum < 0 || ixnum >= MAXINDEX || !db->ix_disabled[ixnum])
+        return 0;
+    logmsg(LOGMSG_ERROR, "%s: table %s index %d is disabled (key too large), not forming key\n", func, db->tablename,
+           ixnum);
+    return 1;
+}
+
 int stag_ondisk_to_ix(const struct dbtable *db, int ixnum, const char *inbuf, char *outbuf)
 {
+    if (ix_key_disabled(db, ixnum, __func__))
+        return -1;
     return _stag_to_stag_buf_flags_blobs(db, get_schema(db, -1), get_schema(db, ixnum),
                                          inbuf, outbuf, 0, NULL, NULL, NULL,
                                          0, NULL);
@@ -3191,6 +3204,9 @@ int stag_ondisk_to_ix_blobs(const struct dbtable *db, int ixnum, const char *inb
 {
     int rc;
     blob_buffer_t newblobs[MAXBLOBS];
+
+    if (ix_key_disabled(db, ixnum, __func__))
+        return -1;
     blob_buffer_t *p_newblobs;
 
     if (blobs != NULL) { /* if we were given blobs */
@@ -5729,6 +5745,8 @@ static int try_fetch_highest_sequence_key(dbtable *db, int idx_in_table, tran_ty
     int ix_sequence = -1;
     int rc, bdberr;
     for (int ix = 0; ix < db->nix; ix++) {
+        if (db->ix_disabled[ix])
+            continue; /* not maintained */
         *valid_idx = db->ixschema[ix];
         struct field *first = &(*valid_idx)->member[0];
         if (!(*valid_idx)->where && first->idx == idx_in_table && !(first->flags & INDEX_DESCEND)) {
@@ -6641,6 +6659,9 @@ int create_key_from_schema(const struct dbtable *db, struct schema *schema, int 
     struct schema *fromsch, *tosch;
     const char *fromtag, *totag;
 
+    if (ix_key_disabled(db, ixnum, __func__))
+        return -1;
+
     if (inblobs == NULL)
         maxblobs = 0;
 
@@ -6742,6 +6763,9 @@ int create_key_from_ireq(struct ireq *iq, int ixnum, int isDelete, char **tail,
 {
     int rc = 0;
     dbtable *db = iq->usedb;
+
+    if (ix_key_disabled(db, ixnum, __func__))
+        return -1;
 
     if (isDelete)
         memcpy(outbuf, iq->idxDelete[ixnum], db->ix_keylen[ixnum]);
