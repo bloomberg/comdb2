@@ -155,7 +155,10 @@ echo "PASSED: greet_name in WHERE only executed on remote cluster via FDB push"
 # When local and remote tables appear in the same query the FDB push
 # path is never set up (remoteIdb is cleared on the first local table).
 # The query executes on the local node; remote rows are fetched via a
-# cursor.  All Lua functions are evaluated locally.
+# cursor.  Functions in the SELECT list are evaluated locally.  WHERE
+# terms that use only the remote table's columns are sent to the remote
+# cursor as a cursor hint, so a function in such a term runs on the
+# remote.
 #
 # greet_name is registered locally only.
 # ---------------------------------------------------------------------------
@@ -175,34 +178,32 @@ got:      $out"
 
 echo "  3a PASSED: greet_name in SELECT evaluated locally"
 
-# 3b: greet_name in WHERE, plain JOIN — whether the cursor hint fires depends
-#     on the planner's join order.  With the plain JOIN the planner picks the
-#     remote table as the outer loop; the codeCursorHint check then exits early
-#     (it indexes pTabList by loop level, which hits the local table's NULL
-#     zDatabase).  No hint is emitted, greet_name is evaluated locally on the
-#     fetched remote rows.  greet_name must be registered locally only.
-out=$(L "SELECT l.dept AS dept \
-         FROM ldepts l JOIN ${RPREFIX}.rpersons r ON l.id = r.id \
-         WHERE greet_name(r.sex, r.fname, r.lname) LIKE 'Mr.%'" 2>&1)
-rc=$?
-[[ $rc -ne 0 ]] && failexit "Test 3b: mixed join WHERE (no hint) failed: $out"
+# 3b: greet_name in WHERE, plain JOIN — the planner scans the remote table
+#     in the outer loop whichever order the FROM clause lists the tables in.
+#     The remote cursor gets the greet_name term as a hint in both cases, and
+#     the remote has no greet_name, so both queries fail.
+for from in "ldepts l JOIN ${RPREFIX}.rpersons r" \
+            "${RPREFIX}.rpersons r JOIN ldepts l"; do
+    q="SELECT l.dept AS dept FROM $from ON l.id = r.id \
+       WHERE greet_name(r.sex, r.fname, r.lname) LIKE 'Mr.%'"
 
-exp3b="(dept='Engineering')"
-[[ "$out" != "$exp3b" ]] && failexit "Test 3b: wrong output:
-expected: $exp3b
-got:      $out"
+    plan=$(L_tabs "EXPLAIN QUERY PLAN $q" 2>&1)
+    first=$(echo "$plan" | head -1)
+    [[ "$first" == *"SCAN TABLE rpersons"* ]] \
+        || failexit "Test 3b: expected rpersons in the outer loop for '$from', got plan: $plan"
 
-echo "  3b PASSED: greet_name in WHERE, no cursor hint — evaluated locally"
+    out=$(L "$q" 2>&1)
+    rc=$?
+    [[ $rc -eq 0 ]] && failexit "Test 3b: plain JOIN '$from' with local-only greet_name should fail (cursor hint routes to remote), but succeeded"
+    echo "$out" | grep -qi "greet_name" \
+        || failexit "Test 3b: expected a function-related error for '$from', got: $out"
+done
+
+echo "  3b PASSED: cursor hint fired for both FROM orders — greet_name absent on remote caused failure"
 
 # 3c: greet_name in WHERE, CROSS JOIN with rpersons as outer loop —
-#     Placing the remote table first forces SQLite to make it the outer loop
-#     (cursor 0) without building an auto-index.  OP_CursorHint is then emitted
-#     for cursor 0, which is the actual FDB cursor.  The hint serialises the Lua
-#     predicate and sends it to the remote cursor as a WHERE filter.
-#
-#     With greet_name registered locally only (not on the remote), the remote
-#     cursor fails with "no such function: greet_name".  This failure proves the
-#     hint is routing the predicate evaluation to the remote.
+#     CROSS JOIN pins the join order, so this hints the remote cursor without
+#     depending on the planner.  The query fails for the same reason as 3b.
 #
 #     greet_name is still registered locally (from the top of Test 3).
 out=$(L "SELECT l.dept AS dept \
@@ -215,19 +216,23 @@ echo "$out" | grep -qi "greet_name" \
 
 echo "  3c PASSED: cursor hint fired — greet_name absent on remote caused failure, proving remote execution"
 
-# 3d: same CROSS JOIN with greet_name registered on BOTH clusters —
-#     the remote cursor hint fires and the remote evaluates greet_name successfully.
+# 3d: the same queries with greet_name registered on BOTH clusters —
+#     the remote evaluates the hinted greet_name term and every query succeeds.
 register_greet_name_remote
 
-out=$(L "SELECT l.dept AS dept \
-         FROM ${RPREFIX}.rpersons r CROSS JOIN ldepts l \
-         WHERE l.id = r.id AND greet_name(r.sex, r.fname, r.lname) LIKE 'Mr.%'" 2>&1)
-rc=$?
-[[ $rc -ne 0 ]] && failexit "Test 3d: CROSS JOIN with both-cluster greet_name failed: $out"
+exp3d="(dept='Engineering')"
+for from in "ldepts l JOIN ${RPREFIX}.rpersons r ON l.id = r.id WHERE" \
+            "${RPREFIX}.rpersons r JOIN ldepts l ON l.id = r.id WHERE" \
+            "${RPREFIX}.rpersons r CROSS JOIN ldepts l WHERE l.id = r.id AND"; do
+    out=$(L "SELECT l.dept AS dept FROM $from \
+             greet_name(r.sex, r.fname, r.lname) LIKE 'Mr.%'" 2>&1)
+    rc=$?
+    [[ $rc -ne 0 ]] && failexit "Test 3d: '$from' with both-cluster greet_name failed: $out"
 
-[[ "$out" != "$exp3b" ]] && failexit "Test 3d: wrong output:
-expected: $exp3b
+    [[ "$out" != "$exp3d" ]] && failexit "Test 3d: wrong output for '$from':
+expected: $exp3d
 got:      $out"
+done
 
 drop_greet_name_remote
 
