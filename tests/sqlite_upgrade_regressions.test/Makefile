@@ -1,3 +1,5 @@
+export SECONDARY_DB_PREFIX=remdb
+
 ifeq ($(TESTSROOTDIR),)
   include ../testcase.mk
 else
