@@ -267,7 +267,7 @@ endforeach()
 
 add_library(db ${BERK_C} ${GEN_C} ${GEN_EXT_H})
 include_directories(
-  build
+  dbinc
   ${CMAKE_CURRENT_SOURCE_DIR}
   ${CMAKE_CURRENT_BINARY_DIR}
   ${PROJECT_BINARY_DIR}/bbinc

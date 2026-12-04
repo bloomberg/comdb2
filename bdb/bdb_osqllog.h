@@ -27,7 +27,7 @@
 
 #include <list.h>
 
-#include <build/db.h>
+#include <dbinc/db.h>
 #include "bdb_int.h"
 #include "llog_auto.h"
 

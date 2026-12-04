@@ -33,7 +33,7 @@
 #include <unistd.h>
 #include <stddef.h>
 
-#include <build/db.h>
+#include <dbinc/db.h>
 #include <epochlib.h>
 
 #include <ctrace.h>

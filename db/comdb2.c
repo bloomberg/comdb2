@@ -132,7 +132,7 @@ void berk_memp_sync_alarm_ms(int);
 #include "cron.h"
 #include "metrics.h"
 #include "time_accounting.h"
-#include <build/db.h>
+#include <dbinc/db.h>
 #include "comdb2_ruleset.h"
 #include <hostname_support.h>
 #include "string_ref.h"

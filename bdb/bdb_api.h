@@ -1380,7 +1380,7 @@ const struct berkdb_thread_stats *bdb_get_process_stats(void);
  * [0][1] SQL execution, [2][3] master write-apply, [4][5] replicant apply. */
 #define BDB_FINGERPRINT_RTSTATS_NCOUNTS 6
 
-/* Mirrors BB_BERKDB_FP_ROLE_* (berkdb/build/db.h), asserted equal in bdb.c. Picks
+/* Mirrors BB_BERKDB_FP_ROLE_* (berkdb/dbinc/db.h), asserted equal in bdb.c. Picks
  * the page-in counter pair to bill and the role comdb2_locks reports. */
 #define BDB_FP_ROLE_NONE 0
 #define BDB_FP_ROLE_SQL 1   /* 'R' -- SQL statement execution */

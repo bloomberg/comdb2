@@ -1,4 +1,4 @@
-#include "build/db_config.h"
+#include "dbinc/db_config.h"
 #include "list.h"
 #include <errno.h>
 #include <stdio.h>
@@ -7,8 +7,8 @@
 #include <assert.h>
 #include <string.h>
 #include <strings.h>
-#include "build/db.h"
-#include "build/db_int.h"
+#include "dbinc/db.h"
+#include "dbinc/db_int.h"
 #include "dbinc/db_swap.h"
 #include "dbinc/printlog_hooks.h"
 #include "flibc.h"

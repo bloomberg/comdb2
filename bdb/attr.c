@@ -34,7 +34,7 @@
 #include <unistd.h>
 #include <stddef.h>
 
-#include <build/db.h>
+#include <dbinc/db.h>
 // #include <peutil.h> /* for time_epoch() */
 
 #include <ctrace.h>

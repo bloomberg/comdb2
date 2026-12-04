@@ -17,7 +17,7 @@
 #ifndef INCLUDE_SC_RECORDS_H
 #define INCLUDE_SC_RECORDS_H
 
-#include <build/db.h>
+#include <dbinc/db.h>
 #include <bdb/bdb_int.h>
 
 extern int gbl_logical_live_sc;

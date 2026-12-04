@@ -3,9 +3,9 @@
 #include <log_queue_trigger.h>
 #include <bdb_int.h>
 #include <assert.h>
-#include <db_int.h>
+#include <dbinc/db_int.h>
 #include <dbinc/btree.h>
-#include <build/db.h>
+#include <dbinc/db.h>
 #include <epochlib.h>
 #include <dbinc_auto/btree_auto.h>
 

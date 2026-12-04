@@ -28,7 +28,7 @@
    */
 
 #include <string.h>
-#include <build/db.h>
+#include <dbinc/db.h>
 #include <ctrace.h>
 
 /* This is very, very verbose even at level 1.  Default to level 0. */

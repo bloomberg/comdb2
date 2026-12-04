@@ -17,7 +17,7 @@
 #include "bdb_api.h"
 #include "bdb_int.h"
 
-#include <build/db_int.h>
+#include <dbinc/db_int.h>
 #include "dbinc_auto/txn_auto.h"
 #include "llog_auto.h"
 #include "llog_ext.h"

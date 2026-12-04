@@ -36,8 +36,8 @@
 #include <bdb_osqlcur.h>
 #include <flibc.h>
 
-#include <build/db.h>
-#include <build/db_int.h>
+#include <dbinc/db.h>
+#include <dbinc/db_int.h>
 #include <dbinc_auto/db_auto.h>
 #include <dbinc_auto/dbreg_auto.h>
 #include <dbinc/txn.h>

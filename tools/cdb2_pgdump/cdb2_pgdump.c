@@ -15,8 +15,8 @@
 #include <ctype.h>
 
 #include <flibc.h>
-#include <build/db.h>
-#include <build/db_int.h>
+#include <dbinc/db.h>
+#include <dbinc/db_int.h>
 #include <dbinc/db_swap.h>
 #include <dbinc/db_page.h>
 #include <dbinc/btree.h>
@@ -25,7 +25,7 @@
 
 #include <btree/bt_prefix.c>
 #include <btree/bt_prefix.h>
-#include <build/db_dbt.h>
+#include <dbinc/db_dbt.h>
 
 int get_bh_gen;
 static char *passwd = NULL;

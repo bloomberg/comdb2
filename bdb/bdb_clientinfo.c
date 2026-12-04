@@ -24,7 +24,7 @@
 #include <stdlib.h>
 #include <string.h>
 
-#include <build/db.h>
+#include <dbinc/db.h>
 
 #include "bdb_int.h"
 

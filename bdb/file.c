@@ -69,7 +69,7 @@
 
 #include <str0.h>
 
-#include <build/db.h>
+#include <dbinc/db.h>
 #include <epochlib.h>
 
 #include <net.h>
@@ -94,7 +94,7 @@
 #include <bb_oscompat.h>
 #include <logmsg.h>
 
-#include <build/db_int.h>
+#include <dbinc/db_int.h>
 #include <dbinc/db_page.h>
 #include "dbinc/db_swap.h"
 

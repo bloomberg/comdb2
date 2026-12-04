@@ -31,7 +31,7 @@ typedef unsigned int u_int;
 #define BDB5RET 0
 #endif
 
-#include <build/db.h>
+#include <dbinc/db.h>
 #include <unistd.h>
 #include <string.h>
 #include <strings.h>

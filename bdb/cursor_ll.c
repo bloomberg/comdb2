@@ -83,7 +83,7 @@
 #include <strings.h>
 #include <assert.h>
 
-#include <build/db.h>
+#include <dbinc/db.h>
 
 #include "bdb_cursor.h"
 #include "bdb_int.h"

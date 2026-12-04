@@ -35,7 +35,7 @@
 
 #include <str0.h>
 
-#include <build/db.h>
+#include <dbinc/db.h>
 #include <epochlib.h>
 
 #include <net.h>

@@ -26,7 +26,7 @@
 #include "comdb2uuid.h"
 
 #include "sql.h"
-#include "build/db.h"
+#include "dbinc/db.h"
 #include <bdb/bdb_api.h>
 
 extern int blkseq_get_rcode(void *data, int datalen);

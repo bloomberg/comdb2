@@ -20,8 +20,8 @@
 #include <string.h>
 #include "comdb2.h"
 #include "sql.h"
-#include "build/db.h"
-#include "build/db_int.h"
+#include "dbinc/db.h"
+#include "dbinc/db_int.h"
 #include "dbinc/db_swap.h"
 #include "dbinc/txn.h"
 #include "dbinc_auto/txn_ext.h"

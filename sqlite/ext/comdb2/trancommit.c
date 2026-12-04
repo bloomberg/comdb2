@@ -21,7 +21,7 @@
 
 #include "comdb2.h"
 #include "sql.h"
-#include "build/db.h"
+#include "dbinc/db.h"
 #include "comdb2systblInt.h"
 #include "ezsystables.h"
 #include "types.h"

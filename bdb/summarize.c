@@ -52,8 +52,8 @@
 #include "locks.h"
 
 /* need access to berkeley innards here */
-#include <build/db.h>
-#include <build/db_int.h>
+#include <dbinc/db.h>
+#include <dbinc/db_int.h>
 #include <dbinc/db_page.h>
 #include <dbinc/btree.h>
 #include "dbinc/db_swap.h"
