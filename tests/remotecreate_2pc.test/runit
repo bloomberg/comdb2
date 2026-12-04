@@ -1778,6 +1778,10 @@ function test_prepared_participant_yields_mastership
 
     set_tunable $QUATERNARY_DBNAME "$QUATERNARY_CDB2_OPTIONS" disttxn_ddl_timeout_ms 60000
     set_tunable $DBNAME "$CDB2_OPTIONS" debug_sleep_coordinator_before_commit 1
+    local coord_abort="aborting resumed 2pc schema change .* as coordinator"
+    local part_abort="aborting resumed 2pc schema change .* as participant"
+    local coord_aborts=$(cat $LOGDIR/${DBNAME}*.db 2>/dev/null | grep -c "$coord_abort")
+    local part_aborts=$(cat $LOGDIR/${QUATERNARY_DBNAME}*.db 2>/dev/null | grep -c "$part_abort")
     $C_SQL "drop table t" > yields_mastership_drop.out 2>&1 &
     local drop_pid=$!
     # the coordinator sleeps 5s once every participant prepared
@@ -1812,10 +1816,39 @@ function test_prepared_participant_yields_mastership
         return
     fi
     # it voted yes before it yielded: its new master must take the
-    # coordinator's decision (commit, once it resumes), not abort on its own
-    if ! verify_table_gone t; then
-        fail_exit "test_prepared_participant_yields_mastership: drop of t not committed on every shard after ${QUATERNARY_DBNAME} yielded mastership while prepared"
+    # coordinator's decision, not abort on its own.  Thawed, the coordinator
+    # may find its replicas silent and downgrade before deciding; its new
+    # master then aborts the drop, which is a valid outcome too.
+    local waited=0 decided=""
+    while (( waited++ < 60 )); do
+        if (( $(cat $LOGDIR/${DBNAME}*.db 2>/dev/null | grep -c "$coord_abort") > coord_aborts )); then
+            decided=abort
+            break
+        fi
+        if [[ $(has_table $DBNAME "$CDB2_OPTIONS" t)$(has_table $SECONDARY_DBNAME "$SECONDARY_CDB2_OPTIONS" t)$(has_table $TERTIARY_DBNAME "$TERTIARY_CDB2_OPTIONS" t)$(has_table $QUATERNARY_DBNAME "$QUATERNARY_CDB2_OPTIONS" t) == 0000 ]]; then
+            decided=commit
+            break
+        fi
+        sleep 1
+    done
+    echo "coordinator decision on the drop: ${decided:-none}"
+    if [[ -z "$decided" ]]; then
+        fail_exit "test_prepared_participant_yields_mastership: drop of t neither committed on every shard nor aborted by ${DBNAME} after ${QUATERNARY_DBNAME} yielded mastership while prepared"
         return
+    fi
+    if [[ "$decided" == "abort" ]]; then
+        waited=0
+        while (( $(cat $LOGDIR/${QUATERNARY_DBNAME}*.db 2>/dev/null | grep -c "$part_abort") <= part_aborts )); do
+            if (( waited++ >= 60 )); then
+                fail_exit "test_prepared_participant_yields_mastership: ${DBNAME} aborted the drop, ${QUATERNARY_DBNAME} never aborted its resumed drop"
+                return
+            fi
+            sleep 1
+        done
+        if ! verify_table t; then
+            fail_exit "test_prepared_participant_yields_mastership: ${DBNAME} aborted the drop of t, but not every shard kept t"
+            return
+        fi
     fi
     echo "test_prepared_participant_yields_mastership PASSED"
 }
