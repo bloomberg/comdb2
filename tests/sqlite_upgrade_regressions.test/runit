@@ -17,4 +17,17 @@ for script in *.stepper; do
     fi
     echo "passed $testname"
 done
+
+# A write to a remote table must be pushed to the remote db. The remote db
+# name is only known at run time, so it is substituted into the script here.
+testname=t09_fdb_push_write
+cdb2sql ${SECONDARY_CDB2_OPTIONS} $SECONDARY_DBNAME default "create table t09 (i int)" > /dev/null
+sed "s/REMDB/$SECONDARY_DBNAME/g" $testname.fdb |
+    cdb2sql -s ${CDB2_OPTIONS} $1 default - > $testname.output 2>&1
+cdb2sql ${SECONDARY_CDB2_OPTIONS} $SECONDARY_DBNAME default "select i from t09 order by i" >> $testname.output 2>&1
+if ! diff -u $testname.expected $testname.output; then
+    echo "failed $testname"
+    exit 1
+fi
+echo "passed $testname"
 exit 0
