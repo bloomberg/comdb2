@@ -57,7 +57,7 @@ extern uint64_t gbl_prefault_lock_giveups;
 /* Totals since start, printed by `stat prefault`, to tell whether osql
  * prefault does useful work or drops everything */
 static uint64_t pf_slots, pf_noslot, pf_drop_txn, pf_drop_applied, pf_drop_sc, pf_lookups, pf_bpk_rows, pf_bpk_busy,
-    pf_bpk_lookahead, pf_bpr_queued, pf_bpr_changed, pf_bpk_warm;
+    pf_bpk_lookahead, pf_bpr_queued, pf_bpr_changed, pf_bpk_warm, pf_stop_op;
 
 /* osqlpf_skip_cached_ix: an index whose last OSQLPF_IX_CACHED prefault
  * lookups all found their pages cached gains nothing from them: its lookups
@@ -143,8 +143,10 @@ void osqlpf_stats(void)
 {
     logmsg(LOGMSG_USER, "osqlpf transactions with a slot %llu, without (all slots in use) %llu\n", PF_LOAD(pf_slots),
            PF_LOAD(pf_noslot));
-    logmsg(LOGMSG_USER, "osqlpf requests dropped: transaction gone %llu, already applied %llu, schema change %llu\n",
-           PF_LOAD(pf_drop_txn), PF_LOAD(pf_drop_applied), PF_LOAD(pf_drop_sc));
+    logmsg(LOGMSG_USER,
+           "osqlpf requests dropped: transaction gone %llu, already applied %llu, schema change %llu; batched ops "
+           "stopped part way %llu\n",
+           PF_LOAD(pf_drop_txn), PF_LOAD(pf_drop_applied), PF_LOAD(pf_drop_sc), PF_LOAD(pf_stop_op));
     logmsg(LOGMSG_USER, "osqlpf lookups done %llu, given up on a lock in use %llu\n", PF_LOAD(pf_lookups),
            PF_LOAD(gbl_prefault_lock_giveups));
     logmsg(LOGMSG_USER, "osqlpf block processor rows prefetched %llu, skipped: pool busy %llu, lookahead done %llu\n",
@@ -158,6 +160,7 @@ void osqlpf_stats(void)
            "cached indexes that read a page again %llu\n",
            osqlpf_ix_counted() ? "on" : "off", PF_LOAD(pf_ix_skipped), PF_LOAD(pf_ix_probes), PF_LOAD(pf_ix_cold));
     bdb_prefault_nolock_stats();
+    bdb_prefetch_leaves_stats();
 }
 
 static void osqlpf_set_table(osqlpf_rq_t *req, struct dbtable *db)
@@ -241,14 +244,19 @@ void osqlpfthdpool_env_closing(void)
     Pthread_mutex_unlock(&env_lk);
 }
 
+static void osqlpf_batch_free(void);
+
 /* A worker keeps a locker for its lookups (see bdb_fetch_prefault_int):
- * free it when the thread ends, unless the environment is closing */
+ * free it when the thread ends, unless the environment is closing. Its
+ * batch and io_uring ring (osqlpf_async_io) do not use the environment:
+ * always freed */
 static void osqlpfault_thd_end(struct thdpool *pool, void *thddata)
 {
     if (osqlpf_env_enter()) {
         bdb_prefault_locker_free();
         osqlpf_env_leave();
     }
+    osqlpf_batch_free();
 }
 
 int osqlpfthdpool_init(void)
@@ -321,6 +329,25 @@ static int osqlpf_slot_mine(osqlpf_rq_t *req, int slot)
 {
     osqlpf_step *s = &gbl_osqlpf_step[slot];
     return ATOMIC_LOAD64(s->rqid) != 0 && ATOMIC_LOAD32(s->lookahead_gen) == req->gen;
+}
+
+/* The request is stale: the transaction of its slot (if any) is gone (counted
+ * in *gone), or, for a lookahead request, the block processor started
+ * applying it (counted in *applied): too late, its lookups would only be
+ * refused locks and pages the block processor reads itself. The owner is
+ * checked first: a returned slot keeps "applying" until its next owner
+ * clears it */
+static int osqlpf_stale(osqlpf_rq_t *req, int slot, uint64_t *gone, uint64_t *applied)
+{
+    if (slot >= 0 && !osqlpf_slot_mine(req, slot)) {
+        ATOMIC_ADD64(*gone, 1);
+        return 1;
+    }
+    if (req->i >= 0 && ATOMIC_LOAD32(gbl_osqlpf_step[req->i].applying)) {
+        ATOMIC_ADD64(*applied, 1);
+        return 1;
+    }
+    return 0;
 }
 
 /* add v to, or lower (0 is none) or raise to v, the value of generation g:
@@ -485,6 +512,160 @@ static int osqlpf_key_lookup(struct ireq *iq, int ix, void *key, int len)
     return rc;
 }
 
+/* Tunable osqlpf_async_io (default off): a worker forms the keys of its
+ * request (and for an op, adds its old row), looks them all up at once with
+ * bdb_prefetch_leaves, which reads the leaves not cached in one batch of
+ * asynchronous reads, then queues as before the keys the batch could not
+ * look up. The keys, and the indexes skipped (osqlpf_skip_cached_ix), are
+ * those of osqlpf_queue_keys. Off: each key is a request of its own, as
+ * before. */
+int gbl_osqlpf_async_io; /* 1: io_uring in use when set; the tunable shows it live */
+
+struct osqlpf_batch {
+    int n;
+    int dropped; /* a lookup failed or gave up on a lock */
+    unsigned long long genid;
+    /* indexes whose skip was decided for the request, and those skipped */
+    uint64_t ix_seen, ix_skip;
+    struct bdb_pfleaf k[BDB_PFLEAF_MAX];
+    struct osqlpf_key key[BDB_PFLEAF_MAX];
+};
+typedef char osqlpf_batch_ix_mask[MAXINDEX <= 64 ? 1 : -1];
+static __thread struct osqlpf_batch *osqlpf_batch_buf;
+
+/* the worker's empty batch for a request of table db, or NULL if
+ * osqlpf_async_io is off or cannot run on this thread now; the batch finds
+ * its leaves without page locks, so it is off with osqlpf_nolock_walk */
+static struct osqlpf_batch *osqlpf_batch_get(struct dbtable *db)
+{
+    struct osqlpf_batch *b;
+    if (!gbl_osqlpf_nolock_walk || !bdb_prefetch_leaves_ready())
+        return NULL;
+    if ((b = osqlpf_batch_buf) == NULL && (b = osqlpf_batch_buf = malloc(sizeof(*b))) == NULL)
+        return NULL;
+    b->n = 0;
+    b->dropped = 0;
+    b->ix_seen = b->ix_skip = 0;
+    return b;
+}
+
+static void osqlpf_batch_free(void)
+{
+    bdb_prefetch_leaves_thread_end();
+    free(osqlpf_batch_buf);
+    osqlpf_batch_buf = NULL;
+}
+
+/* add the row of genid to an empty batch */
+static void osqlpf_batch_row(struct osqlpf_batch *b, unsigned long long genid)
+{
+    b->genid = genid;
+    b->k[0].ixnum = -1;
+    b->k[0].key = &b->genid;
+    b->k[0].keylen = sizeof(b->genid);
+    b->n = 1;
+}
+
+/* osqlpf_ix_skip for nlookups lookups of index ix: decided once per index of
+ * the request, as osqlpf_queue_keys decides it once per row, though the
+ * request adds the old and the new key of an index in two calls */
+static int osqlpf_batch_skip(const osqlpf_rq_t *k, struct osqlpf_batch *b, int ix, int nlookups)
+{
+    uint64_t bit = 1ULL << ix;
+
+    if (!(b->ix_seen & bit)) {
+        b->ix_seen |= bit;
+        if (osqlpf_ix_skip(k->db, ix, nlookups, k->probe))
+            b->ix_skip |= bit;
+    } else if (b->ix_skip & bit) {
+        ATOMIC_ADD64(pf_ix_skipped, nlookups);
+    }
+    return (b->ix_skip & bit) != 0;
+}
+
+/* Add to b the key of each index from first_ix on formed from the ondisk row
+ * rec, but a key equal to the one formed from the row other (if not NULL).
+ * With oldrec, newrec, the calls (oldrec, NULL) then (newrec, oldrec), or
+ * (newrec, NULL) then (oldrec, newrec), add the keys osqlpf_queue_keys
+ * queues. A key b has no room for is queued. */
+static void osqlpf_batch_keys(osqlpf_rq_t *k, struct osqlpf_batch *b, int first_ix, const void *rec, const void *other)
+{
+    char ko[MAXKEYLEN + 1];
+    struct dbtable *db = k->db;
+    struct osqlpf_key *e;
+    int ix, ksz;
+
+    if (rec == NULL)
+        return;
+    k->type = OSQLPFRQ_KEY;
+    k->genid = -1;
+    for (ix = first_ix; ix < db->nix; ix++) {
+        if ((ksz = ix_prefault_keysize(db, ix)) == 0)
+            continue;
+        if (stag_ondisk_to_ix(db, ix, (char *)rec, (char *)k->key) == -1)
+            continue;
+        if (other && stag_ondisk_to_ix(db, ix, (char *)other, ko) != -1 && memcmp(k->key, ko, ksz) == 0)
+            continue;
+        if (osqlpf_batch_skip(k, b, ix, 1))
+            continue;
+        k->index = ix;
+        k->len = ksz;
+        if (b->n >= BDB_PFLEAF_MAX) {
+            osqlpf_submit(k, NULL, NULL, 0);
+            continue;
+        }
+        e = &b->key[b->n];
+        e->ix = ix;
+        e->len = ksz;
+        memcpy(e->key, k->key, ksz);
+        b->k[b->n].ixnum = ix;
+        b->k[b->n].key = e->key;
+        b->k[b->n].keylen = ksz;
+        b->n++;
+    }
+}
+
+/* Look up the batch of the worker's request k at once, and empty it. A key
+ * the batch did not look up is queued as before (the caller reads the row
+ * itself). A key looked up counts for osqlpf_skip_cached_ix as the lookup
+ * of a key request does: whether it read a page (its leaf) */
+static void osqlpf_batch_run(struct ireq *iq, osqlpf_rq_t *k, struct osqlpf_batch *b)
+{
+    struct bdb_pfleaf *e;
+    int i, ixc = osqlpf_ix_counted();
+
+    if (b->n == 0)
+        return;
+    bdb_prefetch_leaves(iq->usedb->handle, b->k, b->n);
+    for (i = 0; i < b->n; i++) {
+        e = &b->k[i];
+        if (e->ixnum < 0)
+            continue;
+        switch (e->status) {
+        case BDB_PFLEAF_SYNC:
+        case BDB_PFLEAF_INTERIOR:
+            k->type = OSQLPFRQ_KEY;
+            k->genid = -1;
+            k->index = e->ixnum;
+            k->len = e->keylen;
+            memcpy(k->key, e->key, e->keylen);
+            osqlpf_submit(k, NULL, NULL, 0);
+            break;
+        case BDB_PFLEAF_FAILED:
+        case BDB_PFLEAF_LOCKED:
+            ATOMIC_ADD64(pf_lookups, 1);
+            b->dropped = 1;
+            break;
+        default:
+            ATOMIC_ADD64(pf_lookups, 1);
+            if (ixc)
+                osqlpf_ix_count(iq->usedb, e->ixnum, e->status == BDB_PFLEAF_READ);
+            break;
+        }
+    }
+    b->n = 0;
+}
+
 static void osqlpfault_do_work(struct thdpool *pool, void *work, void *thddata)
 {
     int rc = 0;
@@ -509,16 +690,10 @@ static void osqlpfault_do_work(struct thdpool *pool, void *work, void *thddata)
         goto done;
 
     /* the slot fields are read without a lock while their owner writes them (atomics); a request
-       that is stale by the time it runs only costs one lookup */
-    if (slot >= 0 && !osqlpf_slot_mine(req, slot)) {
-        ATOMIC_ADD64(pf_drop_txn, 1);
+       that turns stale after a check only costs its work up to the next check: one lookup, or one
+       step of a batched op (osqlpf_async_io) */
+    if (osqlpf_stale(req, slot, &pf_drop_txn, &pf_drop_applied))
         goto done;
-    }
-    /* the block processor started applying the transaction: too late */
-    if (req->i >= 0 && ATOMIC_LOAD32(gbl_osqlpf_step[req->i].applying)) {
-        ATOMIC_ADD64(pf_drop_applied, 1);
-        goto done;
-    }
 
     /* A schema change closes or replaces table handles under the schema
        write lock: skip the work while one runs, and use the table only if it
@@ -548,8 +723,18 @@ static void osqlpfault_do_work(struct thdpool *pool, void *work, void *thddata)
     osqlpf_rq_t k = *req;
     osqlpf_set_table(&k, db);
 
+    struct osqlpf_batch *b = osqlpf_batch_get(db);
+
     if (req->type == OSQLPFRQ_BPROW) {
         struct osqlpf_key own;
+
+        if (b) { /* look all its keys up here, at once */
+            osqlpf_batch_keys(&k, b, 1, req->oldrec, NULL);
+            osqlpf_batch_keys(&k, b, 1, req->newrec, req->oldrec);
+            osqlpf_batch_run(&iq, &k, b);
+            done_ok = 1;
+            goto done;
+        }
 
         /* queue all keys but one, so that their leaves are read in parallel,
            then look that one up here */
@@ -562,6 +747,18 @@ static void osqlpfault_do_work(struct thdpool *pool, void *work, void *thddata)
     }
 
     /* a row op: read the old row (update, delete), then queue its keys */
+    if (b) { /* first the leaves of the old row and of the new row's keys, at once */
+        if (req->newrec && req->len < getdatsize(db))
+            goto done;
+        if (req->genid != -1)
+            osqlpf_batch_row(b, req->genid);
+        osqlpf_batch_keys(&k, b, 0, req->newrec, NULL);
+        osqlpf_batch_run(&iq, &k, b);
+        /* one request does the whole op here: stop if the block processor
+           started meanwhile, as its queued key requests would be dropped */
+        if (osqlpf_stale(req, slot, &pf_stop_op, &pf_stop_op))
+            goto done;
+    }
     if (req->genid != -1) {
         int fndlen = 0;
         int od_len = getdatsize(db);
@@ -575,10 +772,16 @@ static void osqlpfault_do_work(struct thdpool *pool, void *work, void *thddata)
     /* the new row is read with the table's layout: it must be that long */
     if (req->newrec && req->len < getdatsize(db))
         goto done;
-    osqlpf_queue_keys(&k, 0, oldrow, req->newrec, NULL);
+    if (b) { /* then those of the old row's keys that differ */
+        if (osqlpf_stale(req, slot, &pf_stop_op, &pf_stop_op))
+            goto done;
+        osqlpf_batch_keys(&k, b, 0, oldrow, req->newrec);
+        osqlpf_batch_run(&iq, &k, b);
+    } else
+        osqlpf_queue_keys(&k, 0, oldrow, req->newrec, NULL);
     /* the master fills sequence columns of a new row: its keys may differ */
     struct schema *ondisk = get_schema(db, -1);
-    done_ok = !(req->newrec && ondisk && ondisk->has_nextseq);
+    done_ok = !(b && b->dropped) && !(req->newrec && ondisk && ondisk->has_nextseq);
 
 done:
     /* after the key requests were queued (they hold the count up) */

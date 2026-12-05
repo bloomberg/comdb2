@@ -212,6 +212,36 @@ void bdb_prefault_nolock_stats(void);
 void bdb_prefault_nolock_fuzz(bdb_state_type *bdb_state, int iters, unsigned seed);
 #endif
 
+/* Batched leaf prefetch (tunable osqlpf_async_io): a prefault worker looks up
+ * several keys of a table at once, and the leaves it does not find in the
+ * cache are read with one batch of asynchronous reads */
+#define BDB_PFLEAF_MAX 32
+enum {
+    BDB_PFLEAF_CACHED,   /* the leaf is cached, or being read */
+    BDB_PFLEAF_READ,     /* the leaf was read into the cache */
+    BDB_PFLEAF_FAILED,   /* the read failed: dropped */
+    BDB_PFLEAF_SYNC,     /* not done: look the key up as before */
+    BDB_PFLEAF_INTERIOR, /* not done: a page above the leaf is not cached */
+    BDB_PFLEAF_LOCKED    /* gave up on a lock in use: dropped */
+};
+struct bdb_pfleaf {
+    int ixnum; /* -1: the data row of the genid in key */
+    const void *key;
+    int keylen;
+    int status; /* out: BDB_PFLEAF_* */
+};
+void bdb_prefetch_leaves(bdb_state_type *bdb_state, struct bdb_pfleaf *k, int n);
+/* 1 if io_uring is in use, else 0 */
+int bdb_prefetch_leaves_on(void);
+/* the calling thread can run a batch now: its io_uring ring is set up (before
+ * the batch locks any buffer) */
+int bdb_prefetch_leaves_ready(void);
+/* use io_uring (on 1) if it works here, or not (0): 1 if it is in use */
+int bdb_prefetch_leaves_set(int on);
+void bdb_prefetch_leaves_stats(void);
+/* free the calling thread's batch resources (prefault worker exit) */
+void bdb_prefetch_leaves_thread_end(void);
+
 int bdb_fetch_genid_prefault(bdb_state_type *bdb_state, void *ix, int ixnum,
                              int ixlen, void *dta, int dtalen, int *reqdtalen,
                              void *ixfound, int *rrn, unsigned long long *genid,

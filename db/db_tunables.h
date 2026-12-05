@@ -1038,6 +1038,12 @@ REGISTER_TUNABLE("osqlprefaultthreads",
                  "Number of master threads that read the pages of osql ops as they arrive, before the block "
                  "processor applies them; 0 disables. (Default: 16)",
                  TUNABLE_INTEGER, &gbl_osqlpfault_threads, READONLY, NULL, NULL, NULL, NULL);
+REGISTER_TUNABLE("osqlpf_async_io",
+                 "Prefetch reads of osqlprefaultthreads and osqlpf_bp_keys: off, or io_uring (Linux, RHEL 9 or newer) "
+                 "to look up all the keys of a request at once and read the leaf pages not in the cache in one "
+                 "batch, with osqlpf_nolock_walk. Falls back to off where io_uring does not work. (Default: off)",
+                 TUNABLE_ENUM, &gbl_osqlpf_async_io, EXPERIMENTAL, osqlpf_async_io_value, NULL, osqlpf_async_io_update,
+                 NULL);
 REGISTER_TUNABLE("osqlpf_bp_keys",
                  "With osqlprefaultthreads, the block processor looks up the old and new keys of each row it changes "
                  "in the prefault pool, so that their leaf pages are read in parallel. (Default: on)",

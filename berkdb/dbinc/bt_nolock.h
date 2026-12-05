@@ -28,6 +28,7 @@ enum {
 };
 
 int __bam_nolock_touch(DB *, const DBT *);
+int __bam_nolock_leaf(DB *, const DBT *, db_pgno_t *);
 
 #ifdef COMDB2_TEST
 int __bam_nolock_fuzz(DB *, int, unsigned int, u_int64_t *);

@@ -256,6 +256,59 @@ __bam_nolock_touch(dbp, key)
 	return (ret);
 }
 
+/*
+ * __bam_nolock_leaf --
+ *	The page number of the leaf of btree dbp where key is, or would be
+ *	inserted, found as __bam_nolock_touch finds it but through the pages
+ *	the buffer pool has (DB_MPOOL_PROBE): it reads no page, and stops
+ *	above the leaf.  BT_NOLOCK_OK with *leafp set, or PGNO_INVALID if the
+ *	root is the leaf (so it is cached); DB_FIRST_MISS if a page above the
+ *	leaf is not cached; else the reason the descent gave up.  A torn page
+ *	can make *leafp a page that is not that leaf.
+ *
+ * PUBLIC: int __bam_nolock_leaf __P((DB *, const DBT *, db_pgno_t *));
+ */
+int
+__bam_nolock_leaf(dbp, key, leafp)
+	DB *dbp;
+	const DBT *key;
+	db_pgno_t *leafp;
+{
+	BTREE *t;
+	DB_MPOOLFILE *mpf;
+	PAGE *h;
+	db_pgno_t pg;
+	u_int8_t level, lvl;
+	int ret;
+
+	t = dbp->bt_internal;
+	mpf = dbp->mpf;
+	*leafp = PGNO_INVALID;
+	if (dbp->type != DB_BTREE || t->bt_compare != __bam_defcmp)
+		return (BT_NOLOCK_UNSUPPORTED);
+
+	pg = t->bt_root;
+	level = 0;
+	for (;;) {
+		if ((ret = __memp_fget(mpf, &pg, DB_MPOOL_PROBE, &h)) != 0)
+			return (ret == DB_FIRST_MISS ?
+			    DB_FIRST_MISS : BT_NOLOCK_NOPAGE);
+		if (level == 0 && nl_is_leaf(h)) {
+			(void)__memp_fput(mpf, h, 0);
+			return (BT_NOLOCK_OK);
+		}
+		ret = nl_child(dbp, h, level, key, &pg, &lvl);
+		(void)__memp_fput(mpf, h, 0);
+		if (ret != 0)
+			return (ret);
+		if (lvl == LEAFLEVEL + 1) {
+			*leafp = pg;
+			return (BT_NOLOCK_OK);
+		}
+		level = lvl - 1;
+	}
+}
+
 #ifdef COMDB2_TEST
 #define	NL_FUZZ_PAGES	16
 
