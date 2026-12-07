@@ -25,6 +25,8 @@ static const char revid[] = "$Id: log.c,v 11.133 2003/09/13 19:20:37 bostic Exp 
 #include "dbinc/log.h"
 #include "dbinc/db_swap.h"
 #include "dbinc/txn.h"
+#include "dbinc/db_shash.h"
+#include "dbinc/mp.h"
 #include <logmsg.h>
 
 #include <plhash_glue.h>
@@ -1209,6 +1211,11 @@ __log_vtruncate(dbenv, lsn, ckplsn, trunclsn)
 	lp->len = c_len;
 	lp->last_cksum = c_chksum;
 	lp->lsn.offset += lp->len;
+
+	/* Reset the cache's synced LSN in the same critical section that moves the log end, so
+	 * nothing sees the new end with the old synced LSN.  Takes the mpool lock inside ours. */
+	if (MPOOL_ON(dbenv))
+		__memp_reset_lsn(dbenv);
 
 	/*
 	 * I am going to assume that the number of bytes written since
