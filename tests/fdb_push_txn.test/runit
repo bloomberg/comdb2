@@ -3,9 +3,10 @@
 # Client transactions with remote writes pushed over cdb2api; every scenario
 # runs on the source db and checks the data on both dbs.
 #
-# DBNAME is the remote db, SECONDARY_DBNAME is the source db
+# DBNAME is the remote db, SECONDARY_DBNAME is the source db, TERTIARY_DBNAME
+# is a second remote db
 
-vars="DBNAME CDB2_CONFIG SECONDARY_DBNAME SECONDARY_CDB2_CONFIG"
+vars="DBNAME CDB2_CONFIG SECONDARY_DBNAME SECONDARY_CDB2_CONFIG TERTIARY_DBNAME TERTIARY_CDB2_CONFIG"
 for required in $vars; do
     if [[ -z "${!required}" ]]; then
         echo "$required not set" >&2
@@ -15,6 +16,7 @@ done
 
 REM="${CDB2SQL_EXE} --tabs --cdb2cfg ${CDB2_CONFIG} ${DBNAME}"
 SRC="${CDB2SQL_EXE} --tabs --cdb2cfg ${SECONDARY_CDB2_CONFIG} ${SECONDARY_DBNAME}"
+REM2="${CDB2SQL_EXE} --tabs --cdb2cfg ${TERTIARY_CDB2_CONFIG} ${TERTIARY_DBNAME}"
 RTBL="LOCAL_${DBNAME}.t"
 
 failexit()
@@ -186,6 +188,377 @@ EOF
 echo "commit effects: $eff"
 [[ "$eff" != "3 0 0 0 3" ]] && failexit "remote-only commit effects '$eff', expected '3 0 0 0 3'"
 expect "effects remote-only" REM "select count(*) from t where id between 130 and 132" 3
+
+# The same transactions run from stored procedures on the source db: outside
+# a client transaction (implicit parent transaction, or db:begin/db:commit in
+# the procedure), and inside a client transaction. All the checks run, and
+# the mismatches are reported at the end.
+spfail=""
+
+# $1: name, $2: SRC|REM, $3: sql, $4: expected
+sp_expect()
+{
+    local got
+    if [[ "$2" == "SRC" ]]; then
+        got=$($SRC default "$3" | xargs)
+    else
+        got=$($REM default "$3" | xargs)
+    fi
+    if [[ "$got" != "$4" ]]; then
+        echo "MISMATCH $1: '$3' on $2 got '$got', expected '$4'"
+        spfail="$spfail\n$1: '$3' on $2 got '$got', expected '$4'"
+    fi
+}
+
+# create stored procedure $1 on the source db, with main() body from stdin
+create_sp()
+{
+    local body out
+    body=$(cat)
+    out=$($SRC default - 2>&1 <<EOF
+create procedure $1 version 'fdb_push_txn' {
+local function main()
+$body
+end
+}\$\$
+EOF
+)
+    echo "$out" | grep -q "failed with rc" && failexit "create procedure $1: $out"
+}
+
+# run sql (stdin) on source db; $1: name, $2: "ok" or "error" (expected outcome)
+run_sp()
+{
+    local out rc failed=0
+    echo "== $1"
+    out=$($SRC default - 2>&1)
+    rc=$?
+    echo "$out"
+    if [[ $rc -ne 0 ]] || echo "$out" | grep -q "failed with rc"; then
+        failed=1
+    fi
+    if [[ "$2" == "ok" && $failed -eq 1 ]]; then
+        spfail="$spfail\n$1: unexpected error"
+    elif [[ "$2" == "error" && $failed -eq 0 ]]; then
+        spfail="$spfail\n$1: expected an error"
+    fi
+}
+
+create_sp sp_remote_local_update <<EOF
+    db:exec("insert into ${RTBL} values (200)")
+    db:exec("update t set id=1012 where id=12")
+EOF
+run_sp "sp: remote insert, local update" ok <<EOF
+exec procedure sp_remote_local_update()
+EOF
+sp_expect "sp: remote insert, local update" SRC "select count(*) from t where id=1012" 1
+sp_expect "sp: remote insert, local update" REM "select count(*) from t where id=200" 1
+
+create_sp sp_remote_local_delete <<EOF
+    db:exec("insert into ${RTBL} values (201)")
+    db:exec("delete from t where id=13")
+EOF
+run_sp "sp: remote insert, local delete" ok <<EOF
+exec procedure sp_remote_local_delete()
+EOF
+sp_expect "sp: remote insert, local delete" SRC "select count(*) from t where id=13" 0
+sp_expect "sp: remote insert, local delete" REM "select count(*) from t where id=201" 1
+
+create_sp sp_remote_local_insert <<EOF
+    db:exec("insert into ${RTBL} values (202)")
+    db:exec("insert into t values (700)")
+EOF
+run_sp "sp: remote insert, local insert" ok <<EOF
+exec procedure sp_remote_local_insert()
+EOF
+sp_expect "sp: remote insert, local insert" SRC "select count(*) from t where id=700" 1
+sp_expect "sp: remote insert, local insert" REM "select count(*) from t where id=202" 1
+
+create_sp sp_remote_local_remote <<EOF
+    db:exec("insert into ${RTBL} values (203)")
+    db:exec("update t set id=1014 where id=14")
+    db:exec("insert into ${RTBL} values (204)")
+EOF
+run_sp "sp: remote insert, local update, remote insert" ok <<EOF
+exec procedure sp_remote_local_remote()
+EOF
+sp_expect "sp: remote insert, local update, remote insert" SRC "select count(*) from t where id=1014" 1
+sp_expect "sp: remote insert, local update, remote insert" REM "select count(*) from t where id in (203, 204)" 2
+
+create_sp sp_local_remote <<EOF
+    db:exec("update t set id=1015 where id=15")
+    db:exec("insert into ${RTBL} values (205)")
+EOF
+run_sp "sp: local update, remote insert" ok <<EOF
+exec procedure sp_local_remote()
+EOF
+sp_expect "sp: local update, remote insert" SRC "select count(*) from t where id=1015" 1
+sp_expect "sp: local update, remote insert" REM "select count(*) from t where id=205" 1
+
+create_sp sp_txn_rollback <<EOF
+    db:begin()
+    db:exec("insert into ${RTBL} values (206)")
+    db:exec("update t set id=1016 where id=16")
+    db:rollback()
+EOF
+run_sp "sp: begin, remote insert, local update, rollback" ok <<EOF
+exec procedure sp_txn_rollback()
+EOF
+sp_expect "sp: begin, remote insert, local update, rollback" SRC "select count(*) from t where id=16" 1
+sp_expect "sp: begin, remote insert, local update, rollback" REM "select count(*) from t where id=206" 0
+
+create_sp sp_txn_remote_commit <<EOF
+    db:begin()
+    db:exec("insert into ${RTBL} values (207)")
+    db:commit()
+EOF
+run_sp "sp: begin, remote-only, commit" ok <<EOF
+exec procedure sp_txn_remote_commit()
+EOF
+sp_expect "sp: begin, remote-only, commit" REM "select count(*) from t where id=207" 1
+
+create_sp sp_txn_remote_rollback <<EOF
+    db:begin()
+    db:exec("insert into ${RTBL} values (208)")
+    db:rollback()
+EOF
+run_sp "sp: begin, remote-only, rollback" ok <<EOF
+exec procedure sp_txn_remote_rollback()
+EOF
+sp_expect "sp: begin, remote-only, rollback" REM "select count(*) from t where id=208" 0
+
+# the procedure fails after its writes: its implicit transaction is rolled back
+create_sp sp_error <<EOF
+    db:exec("insert into ${RTBL} values (209)")
+    db:exec("update t set id=1017 where id=17")
+    error("forced failure")
+EOF
+run_sp "sp: remote insert, local update, error" error <<EOF
+exec procedure sp_error()
+EOF
+sp_expect "sp: remote insert, local update, error" SRC "select count(*) from t where id=17" 1
+sp_expect "sp: remote insert, local update, error" REM "select count(*) from t where id=209" 0
+
+# procedures inside a client transaction
+create_sp sp_in_client_txn <<EOF
+    db:exec("insert into ${RTBL} values (210)")
+    db:exec("update t set id=1018 where id=18")
+EOF
+run_sp "client transaction, sp: remote insert, local update, commit" ok <<EOF
+begin
+exec procedure sp_in_client_txn()
+commit
+EOF
+sp_expect "client transaction, sp: remote insert, local update, commit" SRC "select count(*) from t where id=1018" 1
+sp_expect "client transaction, sp: remote insert, local update, commit" REM "select count(*) from t where id=210" 1
+
+create_sp sp_in_client_txn_rollback <<EOF
+    db:exec("insert into ${RTBL} values (211)")
+    db:exec("update t set id=1019 where id=19")
+EOF
+run_sp "client transaction, sp: remote insert, local update, rollback" ok <<EOF
+begin
+exec procedure sp_in_client_txn_rollback()
+rollback
+EOF
+sp_expect "client transaction, sp: remote insert, local update, rollback" SRC "select count(*) from t where id=19" 1
+sp_expect "client transaction, sp: remote insert, local update, rollback" REM "select count(*) from t where id=211" 0
+
+# effects of a procedure transaction count each pushed write once, with the
+# local writes
+create_sp sp_txn_effects <<EOF
+    db:begin()
+    db:exec("insert into ${RTBL} select value from generate_series(212, 213)")
+    db:exec("insert into t values (701)")
+    db:exec("insert into ${RTBL} values (214)")
+    db:commit()
+EOF
+echo "== sp: begin, remote insert, local insert, remote insert, commit, effects"
+eff=$(commit_effects <<EOF
+exec procedure sp_txn_effects()
+EOF
+)
+echo "sp commit effects: $eff"
+[[ "$eff" != "4 0 0 0 4" ]] && spfail="$spfail\nsp transaction effects '$eff', expected '4 0 0 0 4'"
+sp_expect "sp: transaction effects" SRC "select count(*) from t where id=701" 1
+sp_expect "sp: transaction effects" REM "select count(*) from t where id between 212 and 214" 3
+
+# a remote write cannot be pushed in a procedure transaction that is not
+# socksql, like in a client transaction
+create_sp sp_txn_rc <<EOF
+    db:begin()
+    db:exec("insert into t values (702)")
+    local _, rc = db:exec("insert into ${RTBL} values (215)")
+    if rc ~= 0 then
+        db:emit(db:error())
+        db:rollback()
+        return 0
+    end
+    db:commit()
+EOF
+echo "== sp: read committed, begin, local insert, remote insert"
+out=$($SRC default - 2>&1 <<EOF
+set transaction read committed
+exec procedure sp_txn_rc()
+EOF
+)
+echo "$out"
+echo "$out" | grep -q "cannot be pushed in a READ COMMITTED transaction" ||
+    spfail="$spfail\nsp read committed transaction: remote write was not rejected"
+sp_expect "sp: read committed transaction" SRC "select count(*) from t where id=702" 0
+sp_expect "sp: read committed transaction" REM "select count(*) from t where id=215" 0
+
+[[ -n "$spfail" ]] && failexit "stored procedure transactions:$(echo -e "$spfail")"
+
+# A failed remote write fails the whole transaction. The remote reports the
+# error at commit (duplicate key) or on the statement (bad value). Either
+# way nothing commits on any db, even if a procedure ignores the error.
+# u has a unique key, on both remote dbs.
+UTBL="LOCAL_${DBNAME}.u"
+UTBL2="LOCAL_${TERTIARY_DBNAME}.u"
+
+$REM default "create table u(id int primary key)" || failexit "create remote table u"
+$REM2 default "create table u(id int primary key)" || failexit "create second remote table u"
+$REM default "insert into u values (1)" || failexit "populate remote u"
+$REM2 default "insert into u values (1)" || failexit "populate second remote u"
+$SRC default "select count(*) from ${UTBL2}" > /dev/null || failexit "second remote select"
+
+# $1: name, $2: SRC|REM|REM2, $3: sql, $4: expected
+expect3()
+{
+    local got
+    got=$(${!2} default "$3" | xargs)
+    [[ "$got" != "$4" ]] && failexit "$1: '$3' on $2 got '$got', expected '$4'"
+}
+
+# run sql (stdin) on source db, expecting an error matching $2; $1: name
+run_fail()
+{
+    local out
+    echo "== $1"
+    out=$($SRC default - 2>&1)
+    echo "$out"
+    echo "$out" | grep -q "$2" || failexit "$1: expected error '$2'"
+}
+
+# a duplicate on the second remote is reported, whatever the order of the
+# remote writes, and the local writes are rolled back. The remotes commit in
+# reverse order of their first write, and stop at the first failure: when the
+# failing remote is written last, it commits first, and the other remote is
+# rolled back; when it is written first, the other remote commits before it
+# (without 2pc, the commits of the remotes are not atomic)
+create_sp sp_two_remotes_dup_last <<EOF
+    db:exec("insert into t values (800)")
+    local _, rc = db:exec("insert into ${UTBL} values (10)")
+    if rc ~= 0 then error("first remote failed") end
+    _, rc = db:exec("insert into ${UTBL2} values (1)")
+    if rc ~= 0 then error("second remote failed") end
+EOF
+run_fail "sp: local, remote, second remote duplicate" "duplicate key" <<EOF
+exec procedure sp_two_remotes_dup_last()
+EOF
+expect3 "sp: second remote duplicate last" SRC "select count(*) from t where id=800" 0
+expect3 "sp: second remote duplicate last" REM "select count(*) from u where id=10" 0
+
+create_sp sp_two_remotes_dup_first <<EOF
+    db:exec("insert into t values (801)")
+    local _, rc = db:exec("insert into ${UTBL2} values (1)")
+    if rc ~= 0 then error("second remote failed") end
+    _, rc = db:exec("insert into ${UTBL} values (11)")
+    if rc ~= 0 then error("first remote failed") end
+EOF
+run_fail "sp: local, second remote duplicate, remote" "duplicate key" <<EOF
+exec procedure sp_two_remotes_dup_first()
+EOF
+expect3 "sp: second remote duplicate first" SRC "select count(*) from t where id=801" 0
+
+run_fail "local, remote, second remote duplicate, commit" "duplicate key" <<EOF
+begin
+insert into t values (802)
+insert into ${UTBL} values (12)
+insert into ${UTBL2} values (1)
+commit
+EOF
+expect3 "second remote duplicate last" SRC "select count(*) from t where id=802" 0
+expect3 "second remote duplicate last" REM "select count(*) from u where id=12" 0
+
+run_fail "local, second remote duplicate, remote, commit" "duplicate key" <<EOF
+begin
+insert into t values (803)
+insert into ${UTBL2} values (1)
+insert into ${UTBL} values (13)
+commit
+EOF
+expect3 "second remote duplicate first" SRC "select count(*) from t where id=803" 0
+
+# a remote write fails after an earlier write to the same remote: the remote
+# transaction is gone, so the procedure cannot commit, even if it ignores the
+# error
+create_sp sp_remote_fail_ignored <<EOF
+    db:exec("insert into ${RTBL} values (220)")
+    db:exec("insert into t values (804)")
+    db:exec("insert into ${RTBL} values ('notanumber')")
+EOF
+run_fail "sp: remote insert, local insert, failed remote insert ignored" "failed with rc" <<EOF
+exec procedure sp_remote_fail_ignored()
+EOF
+expect3 "sp: failed remote insert ignored" SRC "select count(*) from t where id=804" 0
+expect3 "sp: failed remote insert ignored" REM "select count(*) from t where id=220" 0
+
+# same, with db:begin/db:commit, and the local write after the failure (it
+# starts the local transaction after the error was recorded)
+create_sp sp_remote_fail_ignored_txn <<EOF
+    db:begin()
+    db:exec("insert into ${RTBL} values (221)")
+    db:exec("insert into ${RTBL} values ('notanumber')")
+    db:exec("insert into t values (805)")
+    local rc = db:commit()
+    if rc ~= 0 then error("commit failed") end
+EOF
+run_fail "sp: begin, remote insert, failed remote insert ignored, local insert, commit" "failed with rc" <<EOF
+exec procedure sp_remote_fail_ignored_txn()
+EOF
+expect3 "sp: begin, failed remote insert ignored" SRC "select count(*) from t where id=805" 0
+expect3 "sp: begin, failed remote insert ignored" REM "select count(*) from t where id=221" 0
+
+# the failure is cleared by the rollback; the next transaction commits
+create_sp sp_remote_fail_rollback_next <<EOF
+    db:begin()
+    db:exec("insert into ${RTBL} values (223)")
+    db:exec("insert into ${RTBL} values ('notanumber')")
+    db:rollback()
+    db:begin()
+    db:exec("insert into ${RTBL} values (224)")
+    db:exec("insert into t values (808)")
+    local rc = db:commit()
+    if rc ~= 0 then error("commit after rollback failed") end
+EOF
+run "sp: failed remote insert, rollback, next transaction commits" <<EOF
+exec procedure sp_remote_fail_rollback_next()
+EOF
+expect3 "sp: next transaction commits" SRC "select count(*) from t where id=808" 1
+expect3 "sp: next transaction commits" REM "select count(*) from t where id in (223, 224)" 1
+
+# the failed remote write is the first one to the remote: nothing is lost, and
+# a procedure ignoring the error commits
+create_sp sp_first_remote_fail_ignored <<EOF
+    db:exec("insert into t values (806)")
+    db:exec("insert into ${RTBL} values ('notanumber')")
+EOF
+run "sp: local insert, first remote insert fails, ignored" <<EOF
+exec procedure sp_first_remote_fail_ignored()
+EOF
+expect3 "sp: first remote insert fails, ignored" SRC "select count(*) from t where id=806" 1
+
+run_fail "remote insert, local insert, failed remote insert, commit" "failed with rc" <<EOF
+begin
+insert into ${RTBL} values (222)
+insert into t values (807)
+insert into ${RTBL} values ('notanumber')
+commit
+EOF
+expect3 "failed remote insert" SRC "select count(*) from t where id=807" 0
+expect3 "failed remote insert" REM "select count(*) from t where id=222" 0
 
 if cat ${TESTDIR}/logs/${SECONDARY_DBNAME}*.db 2>/dev/null | grep -q "wrong sql transaction"; then
     failexit "source db ran a local write without a local transaction"

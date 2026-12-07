@@ -540,7 +540,9 @@ $R "SELECT * FROM t WHERE id=620" >> $output 2>&1
 # ============================================================
 echo "Test 24: dbtable:insert remote error" >> $output
 
-# duplicate key on remote (id 600 inserted by test 20)
+# duplicate key on remote (id 600 inserted by test 20); the push write joins
+# the transaction of the procedure, so the remote reports the duplicate when
+# the procedure commits
 $S - >> /dev/null 2>&1 <<EOF
 create procedure test_dbtable_error version 'test24' {
 local function main()
@@ -552,7 +554,7 @@ end
 }\$\$
 EOF
 out=$($Q "exec procedure test_dbtable_error()" 2>&1)
-echo "$out" | grep -q "dbtable push failed"
+echo "$out" | grep -q "duplicate key"
 if [[ $? -ne 0 ]] ; then
     echo "FAILED: expected error from dbtable push write, got: $out" >> $output
     exit 1
