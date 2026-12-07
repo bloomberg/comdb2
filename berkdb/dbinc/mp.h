@@ -118,6 +118,7 @@ struct __mpool {
 	 * by the region lock.
 	 */
 	DB_LSN	  lsn;			/* Maximum checkpoint LSN. */
+	u_int32_t lsn_gen;		/* Bumped when a log truncate resets lsn. */
 
 	SH_TAILQ_HEAD(__mpfq, __mpoolfile) mpfq;	/* List of MPOOLFILEs. */
 	hash_t *mpfhash;

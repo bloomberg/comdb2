@@ -238,6 +238,20 @@ void set_stop_mempsync_thread()
 	}
 }
 
+/* Truncate generation of the cache's synced LSN; see __memp_reset_lsn. */
+static u_int32_t
+__memp_lsn_gen(DB_ENV *dbenv)
+{
+	DB_MPOOL *dbmp = dbenv->mp_handle;
+	MPOOL *mp = dbmp->reginfo[0].primary;
+	u_int32_t gen;
+
+	R_LOCK(dbenv, dbmp->reginfo);
+	gen = mp->lsn_gen;
+	R_UNLOCK(dbenv, dbmp->reginfo);
+	return gen;
+}
+
 void *mempsync_thd(void *p)
 {
 	int rc;
@@ -245,6 +259,7 @@ void *mempsync_thd(void *p)
 	DBT data_dbt;
 	DB_LSN lsn, sync_lsn;
 	DB_ENV *dbenv = p;
+	u_int32_t gen, rectype;
 	int rep_check = 0;
 
 	struct bdb_state_tag *bdb_state = gbl_bdb_state;
@@ -270,6 +285,7 @@ void *mempsync_thd(void *p)
 		lsn = mempsync_lsn;
 		sync_lsn = lsn;
 		Pthread_mutex_unlock(&mempsync_lk);
+		gen = __memp_lsn_gen(dbenv);
 		BDB_RELLOCK();
 
 		/*
@@ -322,21 +338,29 @@ void *mempsync_thd(void *p)
 			 * Not sure if it safe to sync beyond ckp->ckp_lsn all the way to ckp lsn though */
             BDB_READLOCK("mempsync_thd_ckp");
             rc = __log_flush_pp(dbenv, NULL);
-            if ((rc = __log_cursor(dbenv, &logc)) != 0)
-                goto err;
-
-            memset(&data_dbt, 0, sizeof(data_dbt));
-            data_dbt.flags = DB_DBT_REALLOC;
-
-            if ((rc = __log_c_get(logc, &sync_lsn, &data_dbt, DB_SET)) == 0) {
-                __txn_updateckp(dbenv, &sync_lsn);
-                __os_free(dbenv, data_dbt.data);
+            /* A truncate since we latched sync_lsn may have discarded that checkpoint and put another
+             * record at its offset; only record it if it is still a checkpoint in this log.  Held in
+             * rep_enter (truncate waits for it), so no internal call here may re-enter. */
+            if (rep_check)
+                __env_rep_enter(dbenv);
+            if (__memp_lsn_gen(dbenv) == gen && __log_cursor(dbenv, &logc) == 0) {
+                memset(&data_dbt, 0, sizeof(data_dbt));
+                data_dbt.flags = DB_DBT_REALLOC;
+                if (__log_c_get(logc, &sync_lsn, &data_dbt, DB_SET) == 0) {
+                    LOGCOPY_32(&rectype, data_dbt.data);
+                    normalize_rectype(&rectype);
+                    if (rectype == DB___txn_ckp)
+                        __txn_updateckp(dbenv, &sync_lsn);
+                }
+                if (data_dbt.data)
+                    __os_free(dbenv, data_dbt.data);
+                __log_c_close(logc);
             }
-            __log_c_close(logc);
+            if (rep_check)
+                __env_rep_exit(dbenv);
             BDB_RELLOCK();
 
 		} else {
-err:
 			logmsg(LOGMSG_ERROR, "__memp_sync rc %d\n", rc);
 		}
 	}
@@ -395,6 +419,8 @@ __memp_sync_restartable(dbenv, lsnp, restartable, fixed)
 {
 	DB_MPOOL *dbmp;
 	MPOOL *mp;
+	DB_LSN last_lsn, synced;
+	u_int32_t gen = 0, mbytes, bytes;
 	int ret;
 
 	dbmp = dbenv->mp_handle;
@@ -403,6 +429,7 @@ __memp_sync_restartable(dbenv, lsnp, restartable, fixed)
 	/* If we've flushed to the requested LSN, return that information. */
 	if (lsnp != NULL) {
 		R_LOCK(dbenv, dbmp->reginfo);
+		gen = mp->lsn_gen;
 		if (log_compare(lsnp, &mp->lsn) <= 0) {
 			*lsnp = mp->lsn;
 
@@ -414,6 +441,12 @@ __memp_sync_restartable(dbenv, lsnp, restartable, fixed)
 			return (0);
 		}
 		R_UNLOCK(dbenv, dbmp->reginfo);
+
+		/* A replicant's sync LSN may predate a truncate; never record more than the log holds.
+		 * Read it after the generation: a truncate in between then fails the gen check below. */
+		ZERO_LSN(last_lsn);
+		if (LOGGING_ON(dbenv))
+			__log_txn_lsn(dbenv, &last_lsn, &mbytes, &bytes);
 	}
 
 	if ((ret =
@@ -422,15 +455,41 @@ __memp_sync_restartable(dbenv, lsnp, restartable, fixed)
 		 return (ret);
 
 	if (lsnp != NULL) {
+		synced = *lsnp;
+		if (!IS_ZERO_LSN(last_lsn) && log_compare(&synced, &last_lsn) > 0)
+			synced = last_lsn;
 		R_LOCK(dbenv, dbmp->reginfo);
-		if (log_compare(lsnp, &mp->lsn) > 0)
-			mp->lsn = *lsnp;
+		/* Skip it if a truncate reset mp->lsn while we were syncing */
+		if (mp->lsn_gen == gen && log_compare(&synced, &mp->lsn) > 0)
+			mp->lsn = synced;
 		R_UNLOCK(dbenv, dbmp->reginfo);
 	}
 
 	return (0);
 }
 
+
+/*
+ * __memp_reset_lsn --
+ *	Forget how far the cache has been synced.  After a log truncate that
+ *	LSN no longer bounds what is dirty, so the next checkpoint must flush.
+ *
+ * PUBLIC: void __memp_reset_lsn __P((DB_ENV *));
+ */
+void
+__memp_reset_lsn(dbenv)
+	DB_ENV *dbenv;
+{
+	DB_MPOOL *dbmp;
+	MPOOL *mp;
+
+	dbmp = dbenv->mp_handle;
+	mp = dbmp->reginfo[0].primary;
+	R_LOCK(dbenv, dbmp->reginfo);
+	ZERO_LSN(mp->lsn);
+	mp->lsn_gen++;
+	R_UNLOCK(dbenv, dbmp->reginfo);
+}
 
 /*
  * __memp_sync --
