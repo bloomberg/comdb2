@@ -1,0 +1,45 @@
+#!/usr/bin/env bash
+# A full rebuild converts every row to the current init_with_odh2 format; an alter keeping the data keeps it.
+# Updated odh2 rows keep an older insert time, odh1 rows report both as their genid time.
+bash -n "$0" || exit 1
+source ${TESTSROOTDIR}/tools/runit_common.sh
+
+dbname=$1
+[[ -z "$dbname" ]] && failexit "dbname missing"
+master=$(getmaster)
+[[ -z "$master" ]] && failexit "could not find master"
+
+sql() { cdb2sql --tabs ${CDB2_OPTIONS} $dbname default "$@" || failexit "failed: $*"; }
+put() { cdb2sql ${CDB2_OPTIONS} $dbname --host $master "put tunable init_with_odh2 $1" || failexit "put failed"; }
+odh2rows() { sql "select count(*) from t where comdb2_insert_timestamp < comdb2_update_timestamp"; }
+touchrows() { sleep 2; sql "update t set c = c + 1" > /dev/null; }
+
+sql "create table t { `cat t.csc2` }"
+sql "insert into t(a, c) select value, value from generate_series(1, 100)"
+touchrows
+assertres "$(odh2rows)" "100" "updated odh2 rows show insert < update"
+
+# An index-only alter reuses the data file, so its rows stay odh2.
+put 0
+sql "alter table t { `cat t2.csc2` }"
+assertres "$(odh2rows)" "100" "alter keeping the data keeps odh2"
+touchrows
+assertres "$(odh2rows)" "100" "table kept writing odh2 after the alter"
+
+# A full rebuild downgrades every row, and later writes stay odh1.
+sql "rebuild t"
+assertres "$(odh2rows)" "0" "rebuild downgraded every row to odh1"
+touchrows
+assertres "$(odh2rows)" "0" "writes after the downgrade are odh1"
+do_verify t
+
+# A full rebuild upgrades every row back.
+put 1
+sql "rebuild t"
+touchrows
+assertres "$(odh2rows)" "100" "rebuild upgraded every row to odh2"
+do_verify t
+assertcnt t 100
+
+echo "passed"
+exit 0
