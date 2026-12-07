@@ -1,0 +1,93 @@
+#!/usr/bin/env bash
+bash -n "$0" || exit 1
+
+source ${TESTSROOTDIR}/tools/runit_common.sh
+source ${TESTSROOTDIR}/tools/cluster_utils.sh
+
+[[ -z "$CLUSTER" ]] && failexit "This test requires a CLUSTER"
+nodes=($CLUSTER)
+[[ ${#nodes[@]} -lt 3 ]] && failexit "This test requires at least 3 nodes"
+
+CUT_SECS=${CUT_SECS:-60}
+TIMEOUT=/usr/bin/timeout
+
+sqlh() { local h=$1; shift; $TIMEOUT 30 $CDB2SQL_EXE $CDB2_OPTIONS --tabs $DBNAME --host $h "$@"; }
+node_log() { echo ${TESTDIR}/logs/${DBNAME}.$1.db; }
+master_seen_by() { sqlh $1 "select host from comdb2_cluster where is_master='Y'" 2>/dev/null; }
+
+$CDB2SQL_EXE $CDB2_OPTIONS $DBNAME default "create table t1(a int unique)" || failexit "create table"
+
+old=$(get_master)
+[[ -z "$old" ]] && failexit "no master"
+others=()
+for n in ${nodes[@]}; do [[ $n != $old ]] && others+=($n); done
+cut=$(IFS=,; echo "${others[*]}")
+oldlog=$(node_log $old)
+oldoff=$(stat -c %s $oldlog)
+
+cleanup() {
+    for n in ${nodes[@]}; do
+        sqlh $n "put tunable debug_net_drop_from ''" >/dev/null 2>&1
+        sqlh $n "put tunable reset_on_unelectable_cluster 1" >/dev/null 2>&1
+    done
+}
+trap cleanup EXIT
+
+# Cut $old off but keep it master, so the pages it allocates in t1's untouched
+# data and index files exist only in its log
+for n in ${nodes[@]}; do
+    sqlh $n "put tunable debug_net_drop_secs $CUT_SECS" >/dev/null || failexit "set debug_net_drop_secs on $n"
+done
+sqlh $old "put tunable reset_on_unelectable_cluster 0" >/dev/null || failexit "set reset_on_unelectable_cluster"
+sqlh $old "put tunable debug_net_drop_from '$cut'" >/dev/null || failexit "cut $old"
+for n in ${others[@]}; do
+    sqlh $n "put tunable debug_net_drop_from '$old'" >/dev/null || failexit "cut $n"
+done
+# Connections close on their next read: let heartbeats close them before writing
+sleep 3
+
+echo "writing on isolated master $old"
+sqlh $old "insert into t1 select value from generate_series(1, 2000)" >/dev/null 2>&1
+[[ "$(sqlh $old "select count(*) from t1")" == "2000" ]] || failexit "insert on isolated $old did not land"
+
+new=""
+for ((i = 0; i < 60; i++)); do
+    m=$(master_seen_by ${others[0]})
+    [[ -n "$m" && "$m" != "$old" ]] && new=$m && break
+    sleep 1
+done
+[[ -z "$new" ]] && failexit "${others[*]} did not elect a new master"
+echo "new master $new"
+[[ "$(sqlh $new "select count(*) from t1")" == "0" ]] || failexit "$old's insert reached $new"
+
+# An abort of fresh allocations frees the pages in a compensating txn, logging
+# their header with a zero LSN and the meta page's not-logged LSN
+out=$(sqlh $new "insert into t1 select value from generate_series(1, 2000) union all select 1" 2>&1)
+echo "$out" | grep -qi "dup" || failexit "expected a duplicate key abort on $new: $out"
+# Reallocate the freed pages
+sqlh $new "insert into t1 select value from generate_series(1, 2000)" >/dev/null || failexit "insert on $new"
+
+# Once reconnected $old rolls back its own allocations with a truncate, leaving
+# those pages at INIT_LSN, then catches up from $new
+echo "waiting for $old to rejoin $new"
+for ((i = 0; i < CUT_SECS + 240; i++)); do
+    tail -c +$((oldoff + 1)) $oldlog | grep -q "Log sequence error" && break
+    [[ "$(master_seen_by $old)" == "$new" ]] &&
+        [[ "$(sqlh $old "select count(*) from t1" 2>/dev/null)" == "2000" ]] && break
+    sleep 1
+done
+
+if tail -c +$((oldoff + 1)) $oldlog | grep -q "Log sequence error"; then
+    tail -c +$((oldoff + 1)) $oldlog | grep "Log sequence error\|pgdump>"
+    failexit "$old hit a log sequence error replaying $new's log"
+fi
+tail -c +$((oldoff + 1)) $oldlog | grep -q "TRUNCATING to" ||
+    failexit "$old never truncated its log; the test did not set up the divergence"
+[[ "$(master_seen_by $old)" == "$new" ]] || failexit "$old did not rejoin $new"
+
+for n in ${nodes[@]}; do
+    c=$(sqlh $n "select count(*) from t1")
+    [[ "$c" == "2000" ]] || failexit "$n has $c rows, expected 2000"
+done
+
+echo "Success"
