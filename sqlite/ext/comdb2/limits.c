@@ -35,6 +35,8 @@ struct limit_t {
     {"max_blob_fields", "Maximum number of blob/vutf8 fields per table",
      MAXBLOBS},
     {"max_blob_length", "Maximum blob length", MAXBLOBLENGTH},
+    {"max_blob_length_odh2", "Maximum blob length (odh2 tables)",
+     SQLITE_MAX_LENGTH},
     {"max_bounded_parameters",
      "Maximum number of bounded parameters per prepared statement",
      MAXDYNTAGCOLUMNS},

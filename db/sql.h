@@ -1322,6 +1322,13 @@ struct BtCursor {
     char sqlrrn[5];
     int sqlrrnlen;
     unsigned long long genid;
+    /* odh2 timestamps of the current row (0 when the row is not odh2 or the
+     * fetch path carries none -> callers fall back to the genid-based time) */
+    uint32_t insert_secs;
+    uint32_t update_secs;
+    /* index cursors: odh2 times last fetched from the data record, keyed by genid */
+    unsigned long long odh2_genid;
+    uint32_t odh2_ins, odh2_upd;
 
     struct KeyInfo *pKeyInfo;
 
