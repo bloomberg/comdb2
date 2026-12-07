@@ -1,0 +1,48 @@
+#!/usr/bin/env bash
+bash -n "$0" || exit 1
+source ${TESTSROOTDIR}/tools/runit_common.sh
+source ${TESTSROOTDIR}/tools/cluster_utils.sh
+
+# A log truncate must not leave the cache believing it is synced past the new end of log, or the next
+# checkpoint is written without flushing anything, and a crash after it loses the pages it skipped.
+
+dbnm=$1
+sql() { cdb2sql --tabs ${CDB2_OPTIONS} $dbnm default "$1"; }
+lsn() { sql 'exec procedure sys.cmd.send("bdb cluster")' | grep MASTER | sed 's/.*lsn //; s/ .*//'; }
+
+sql "create table t(a int)" > /dev/null
+sql "create table filler(a int, b cstring(256))" > /dev/null
+sql "insert into t select value from generate_series(1, 100)" > /dev/null
+sql 'exec procedure sys.cmd.send("flush")' > /dev/null
+low=$(lsn)
+[[ -n "$low" ]] || failexit "could not read the current lsn"
+
+# Push the log well past 'low' and checkpoint there: the cache records it has synced to that lsn
+for i in $(seq 1 20); do
+    sql "insert into filler select value, printf('%0200d', value) from generate_series(1, 1000)" > /dev/null
+done
+sql 'exec procedure sys.cmd.send("bdb checkpoint")' > /dev/null
+high=$(lsn)
+echo "low $low, checkpointed at $high"
+[[ "$high" != "$low" ]] || failexit "the log did not move past $low"
+
+# Rewind the log, as a replicant or physrep does; the cache survives
+sql "exec procedure sys.cmd.truncate_log(\"{$low}\")" > /dev/null || failexit "truncate_log failed"
+echo "truncated to $(lsn)"
+
+# These writes land below the old checkpoint lsn; the next checkpoints must still flush them.
+# Recovery starts a checkpoint or two back, so take several, as a node would in a few minutes.
+sql "insert into t select value from generate_series(101, 200)" > /dev/null
+for i in 1 2 3 4; do
+    sql 'exec procedure sys.cmd.send("bdb checkpoint")' > /dev/null
+    sql "insert into filler select value, printf('%0200d', value) from generate_series(1, 1000)" > /dev/null
+done
+sql 'exec procedure sys.cmd.send("bdb checkpoint")' > /dev/null
+
+# Crash and recover from that checkpoint
+kill_restart_node $(hostname) 1
+
+n=$(sql "select count(*) from t")
+[[ "$n" == "200" ]] || failexit "expected 200 rows in t after recovery, got '$n'"
+do_verify t
+echo "Success"

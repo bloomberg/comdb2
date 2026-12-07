@@ -1,0 +1,4 @@
+# keep dirty pages in the cache, so only a checkpoint writes them
+setattr MEMPTRICKLEPERCENT 1
+# we take checkpoints by hand
+setattr CHECKPOINTTIME 3600
