@@ -2636,10 +2636,10 @@ int fdb_rempush_set(sqlclntstate *clnt, fdb_t *fdb, cdb2_hndl_tp *hndl)
         return -1;
     }
 
-    if (!clnt->in_client_trans)
+    if (!in_sql_trans(clnt))
         return 0;
 
-    /* one txnid for the client transaction, shared by all remote dbs */
+    /* one txnid for the transaction, shared by all remote dbs */
     if (!clnt->rempush_txnid_registered) {
         comdb2uuid(clnt->rempush_txnid);
         if (_rempush_txn_register(clnt)) {
@@ -4554,7 +4554,11 @@ int fdb_trans_commit(sqlclntstate *clnt, enum trans_clntcomm sideeffects, int *i
                 assert(tran->fcon.hndl);
                 fdb_client_set_identityBlob(clnt, tran->fcon.hndl);
                 rc = cdb2_run_statement(tran->fcon.hndl, "commit");
-                if (!rc) {
+                if (rc) {
+                    /* report the remote error, e.g. a duplicate key */
+                    free(tran->errstr);
+                    tran->errstr = strdup(cdb2_errstr(tran->fcon.hndl));
+                } else {
                     cdb2_effects_tp effects;
                     int irc;
                     if ((irc = cdb2_get_effects(tran->fcon.hndl, &effects))) {
@@ -4590,6 +4594,11 @@ int fdb_trans_commit(sqlclntstate *clnt, enum trans_clntcomm sideeffects, int *i
                    __func__, tran->fdb->dbname, rc);
 
             fdb_trans_set_remote_error(clnt, tran, rc);
+            /* stop at the first failure: a later successful commit would
+             * overwrite rc and the error would be lost; the remotes not
+             * committed yet are rolled back when their handles are closed
+             */
+            break;
         }
 
         if (clnt->use_2pc && tran->writes_status == FDB_TRAN_WRITES) {

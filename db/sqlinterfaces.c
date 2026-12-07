@@ -2358,6 +2358,9 @@ static int do_commitrollback(struct sqlthdstate *thd, struct sqlclntstate *clnt,
                         clnt->osql.xerr.errval = ERR_BLOCK_FAILED + ERR_VERIFY;
                         errstat_cat_str(&(clnt->osql.xerr),
                                         "verify error on master swing");
+                    } else if (clnt->early_retry == EARLY_ERR_REMOTE && !clnt->osql.xerr.errval) {
+                        /* the error was reset, e.g. by a later osql_sock_start */
+                        errstat_set_rcstrf(&clnt->osql.xerr, ERR_DIST_ABORT, "remote write failed in transaction");
                     }
                     clnt->early_retry = 0;
                     rc = SQLITE_ABORT;
@@ -2402,6 +2405,9 @@ static int do_commitrollback(struct sqlthdstate *thd, struct sqlclntstate *clnt,
             } else {
                 reset_query_effects(clnt, 1, 0);
                 rc = osql_sock_abort(clnt, OSQL_SOCK_REQ);
+                /* a failed remote write fails only this transaction */
+                if (clnt->early_retry == EARLY_ERR_REMOTE)
+                    clnt->early_retry = 0;
                 sql_debug_logf(clnt, __func__, __LINE__,
                                "'%s' socksql abort rc=%d replay=%d\n",
                                clnt->sql ? clnt->sql : "(?)", rc,
