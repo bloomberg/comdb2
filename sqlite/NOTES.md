@@ -1123,7 +1123,7 @@ until the tree builds.
 - Upstream doesn't keep `sqlite3.h` in its source tree. It generates it from
   `src/sqlite.h.in` using `tool/mksqlite3h.tcl`, and we now do the same. We
   patch `src/sqlite.h.in`. The generated `sqlite3.h` is written to
-  `${PROJECT_BINARY_DIR}/sqlite` and is **not** checked in. We used to check
+  `${PROJECT_BINARY_DIR}/sqlite/include` and is **not** checked in. We used to check
   in the generated header and patch it directly, which meant keeping the same
   patches in two files, and the two had drifted apart by thirteen changes.
 
@@ -1151,6 +1151,13 @@ until the tree builds.
   that don't, such as `bdb`, `schemachange` and the five plugins, link
   `sqlite3_header` directly. (Every plugin includes `bbinc/comdb2_plugin.h`,
   so for plugins the link is in `cmake/plugin.cmake`.)
+
+- `sqlite3.h` is alone in `${PROJECT_BINARY_DIR}/sqlite/include`, away from
+  the private headers generated in `${PROJECT_BINARY_DIR}/sqlite`
+  (`parse.h`, `opcodes.h`, `keywordhash.h`). bb-plugins' sqlitex is an older
+  SQLite that generates its own copies of those. When `add_plugin` put
+  `${PROJECT_BINARY_DIR}/sqlite` first on its include path, sqlitex compiled
+  against comdb2's 3.51 copies instead.
 
 - `tests/tools` and `tools/pmux` use the *system* SQLite, not ours.
 
