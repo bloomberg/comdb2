@@ -144,6 +144,12 @@ int __log_flush(DB_ENV *dbenv, const DB_LSN *);
 	(void)mpf;							\
 } while (0)
 
+/* Test hook: widen the window between finding a snapshot rollback's dbp and closing its cursor */
+#define SNAP_DEBUG_SLEEP(dbenv) do {					\
+	if ((dbenv)->attr.mempv_snap_recover_sleep_ms > 0)		\
+		poll(NULL, 0, (dbenv)->attr.mempv_snap_recover_sleep_ms); \
+} while (0)
+
 #define	REC_CLOSE {							\
 	int __t_ret;							\
 	if (argp != NULL)						\

@@ -8,6 +8,7 @@ static const char revid[] = "$Id: bt_rec.c,v 11.64 2003/09/13 18:48:58 bostic Ex
 #include <sys/types.h>
 
 #include <string.h>
+#include <poll.h>
 #endif
 
 #include "db_int.h"
@@ -67,6 +68,7 @@ __bam_split_snap_recover(dbenv, dbtp, lsnp, op, pagep)
 
 	ret = 0;
 	REC_INTRO_PANIC(__bam_split_read, 1);
+	SNAP_DEBUG_SLEEP(dbenv);
 
 	pgno_in = PGNO(pagep);
 	rootsplit = argp->root_pgno != PGNO_INVALID;
@@ -123,6 +125,7 @@ __bam_rsplit_snap_recover(dbenv, dbtp, lsnp, op, pagep)
 
 	ret = 0;
 	REC_INTRO_PANIC(__bam_rsplit_read, 1);
+	SNAP_DEBUG_SLEEP(dbenv);
 
 	pgno_in = PGNO(pagep);
 
@@ -165,6 +168,7 @@ __bam_adj_snap_recover(dbenv, dbtp, lsnp, op, pagep)
 
 	ret = 0;
 	REC_INTRO_PANIC(__bam_adj_read, 1);
+	SNAP_DEBUG_SLEEP(dbenv);
 
 	__bam_adj_undo(dbc, pagep, argp);
 
@@ -196,6 +200,7 @@ __bam_cadjust_snap_recover(dbenv, dbtp, lsnp, op, pagep)
 
 	ret = 0;
 	REC_INTRO_PANIC(__bam_cadjust_read, 1);
+	SNAP_DEBUG_SLEEP(dbenv);
 
 	__bam_cadjust_undo(file_dbp, pagep, argp);
 
@@ -225,6 +230,7 @@ __bam_cdel_snap_recover(dbenv, dbtp, lsnp, op, pagep)
 	DB_MPOOLFILE *mpf;
 	int ret = 0;
 	REC_INTRO_PANIC(__bam_cdel_read, 1);
+	SNAP_DEBUG_SLEEP(dbenv);
 
 	__bam_cdel_undo(file_dbp, pagep, argp, 0 /* Snapshot rollback should not affect other cursors */);
 
@@ -256,6 +262,7 @@ __bam_repl_snap_recover(dbenv, dbtp, lsnp, op, pagep)
 
 	ret = 0;
 	REC_INTRO_PANIC(__bam_repl_read, 1);
+	SNAP_DEBUG_SLEEP(dbenv);
 
 	bk = GET_BKEYDATA(file_dbp, pagep, argp->indx);
 
@@ -287,6 +294,7 @@ __bam_prefix_snap_recover(dbenv, dbtp, lsnp, op, pagep)
 	DB_MPOOLFILE *mpf;
 	int ret = 0;
 	REC_INTRO(__bam_prefix_read, 1);
+	SNAP_DEBUG_SLEEP(dbenv);
 
 	ret = __bam_prefix_undo(dbenv, dbc, pagep, argp);
 

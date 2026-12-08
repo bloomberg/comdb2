@@ -8,6 +8,7 @@ static const char revid[] = "$Id: db_rec.c,v 11.48 2003/08/27 03:54:18 ubell Exp
 #include <sys/types.h>
 
 #include <string.h>
+#include <poll.h>
 #endif
 
 #include "db_int.h"
@@ -57,6 +58,7 @@ __db_addrem_snap_recover(dbenv, dbtp, lsnp, op, pagep)
 
 	ret = 0;
 	REC_INTRO(__db_addrem_read, 1);
+	SNAP_DEBUG_SLEEP(dbenv);
 
 	if (IS_REM_OPCODE(argp->opcode)) {
  		if ((ret = __db_addrem_redo_add_undo_del(dbc, argp, pagep, op, NULL)) != 0) {
@@ -95,6 +97,7 @@ __db_ovref_snap_recover(dbenv, dbtp, lsnp, op, pagep)
 
 	ret = 0;
 	REC_INTRO(__db_ovref_read, 1);
+	SNAP_DEBUG_SLEEP(dbenv);
 
 	__db_ovref_undo(pagep, argp);
 
@@ -124,6 +127,7 @@ __db_big_snap_recover(dbenv, dbtp, lsnp, op, pagep)
 
 	ret = 0;
 	REC_INTRO(__db_big_read, 1);
+	SNAP_DEBUG_SLEEP(dbenv);
 	pgno_in = PGNO(pagep);
 
 	if (pgno_in == argp->pgno) {
@@ -166,6 +170,7 @@ __db_relink_snap_recover(dbenv, dbtp, lsnp, op, pagep)
 
 	ret = 0;
 	REC_INTRO(__db_relink_read, 1);
+	SNAP_DEBUG_SLEEP(dbenv);
 
 	pgno_in = PGNO(pagep);
 
@@ -215,6 +220,7 @@ __db_pg_freedata_snap_recover(dbenv, dbtp, lsnp, op, pagep)
 
 	ret = 0;
 	REC_INTRO(__db_pg_freedata_read, 1);
+	SNAP_DEBUG_SLEEP(dbenv);
 	pgno_in = PGNO(pagep);
 
 	if (argp->pgno == pgno_in) {
@@ -252,6 +258,7 @@ __db_pg_free_snap_recover(dbenv, dbtp, lsnp, op, pagep)
 
 	ret = 0;
 	REC_INTRO(__db_pg_free_read, 1);
+	SNAP_DEBUG_SLEEP(dbenv);
 	pgno_in = PGNO(pagep);
 
 	if (argp->pgno == pgno_in) {
@@ -289,6 +296,7 @@ __db_pg_alloc_snap_recover(dbenv, dbtp, lsnp, op, pagep)
 
 	ret = 0;
 	REC_INTRO(__db_pg_alloc_read, 1);
+	SNAP_DEBUG_SLEEP(dbenv);
 	pgno_in = PGNO(pagep);
 
 	if (argp->pgno == pgno_in) {

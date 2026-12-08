@@ -241,7 +241,10 @@ __db_close_cq(db)
 		Pthread_mutex_lock(&h->lk);
 		if ((cq = hash_find(h->h, &db)) != NULL) {
 			/* Comdb2 shouldn't close dbhandles with active cursors */
-			DB_ASSERT(TAILQ_EMPTY(&cq->aq));
+			if (!TAILQ_EMPTY(&cq->aq)) {
+				logmsg(LOGMSG_FATAL, "%s: closing dbp %p with active cursors\n", __func__, db);
+				abort();
+			}
 
 			while ((dbc = TAILQ_FIRST(&cq->fq)) != NULL) {
 				TAILQ_REMOVE(&cq->fq, dbc, links);
@@ -1209,7 +1212,13 @@ __db_refresh(dbp, txn, flags, deferred_closep)
 			ret = t_ret;
 	} else {
 		/* Comdb2 shouldn't close dbhandles with active cursors */
-		DB_ASSERT(TAILQ_FIRST(&dbp->active_queue) == NULL);
+		MUTEX_THREAD_LOCK(dbenv, dbp->mutexp);
+		int active = TAILQ_FIRST(&dbp->active_queue) != NULL;
+		MUTEX_THREAD_UNLOCK(dbenv, dbp->mutexp);
+		if (active) {
+			logmsg(LOGMSG_FATAL, "%s: closing dbp %p with active cursors\n", __func__, dbp);
+			abort();
+		}
 
 		while ((dbc = TAILQ_FIRST(&dbp->free_queue)) != NULL)
 			if ((t_ret = __db_c_destroy(dbc)) != 0) {

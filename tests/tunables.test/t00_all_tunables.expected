@@ -626,6 +626,7 @@
 (name='memptricklepercent', description='Try to keep at least this percentage of the buffer pool clean. Write pages periodically until that's achieved.', type='INTEGER', value='99', read_only='N')
 (name='mempv_debug', description='Produce debug output in versioned memory pool', type='BOOLEAN', value='OFF', read_only='N')
 (name='mempv_max_cache_entries', description='Maximum number of cache entries in versioned memory pool', type='INTEGER', value='50', read_only='N')
+(name='mempv_snap_recover_sleep_ms', description='Debug: sleep this long inside each snapshot page rollback step', type='INTEGER', value='0', read_only='N')
 (name='memstat_autoreport_freq', description='Dump memory usage to trace files at this frequency (in secs). (Default: 180 secs)', type='INTEGER', value='300', read_only='Y')
 (name='merge_table_enabled', description='Allow syntax create/alter table ... merge ...', type='BOOLEAN', value='ON', read_only='N')
 (name='mifid2_datetime_range', description='Extend datetime range to meet mifid2 requirements', type='BOOLEAN', value='ON', read_only='N')
