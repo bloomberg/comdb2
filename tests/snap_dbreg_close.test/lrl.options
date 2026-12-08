@@ -1,0 +1,6 @@
+sql_tranlevel_default snapshot
+durable_lsns on
+setattr REP_PROCESSORS 0
+setattr REP_WORKERS 0
+# Widen the window in each snapshot page rollback step
+setattr MEMPV_SNAP_RECOVER_SLEEP_MS 20

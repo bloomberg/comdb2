@@ -1,0 +1,75 @@
+#!/usr/bin/env bash
+bash -n "$0" || exit 1
+# Snapshot page rollback on replicants while master changes reassign dbreg ids
+set -x
+source ${TESTSROOTDIR}/tools/runit_common.sh
+source ${TESTSROOTDIR}/tools/cluster_utils.sh
+
+[[ -z "$CLUSTER" ]] && { echo "needs a cluster"; exit 0; }
+
+N=10
+ROWS=2000
+RUNSECS=${RUNSECS:-240}
+for ((i = 0; i < N; i++)); do
+    cdb2sql ${CDB2_OPTIONS} ${DBNAME} default "create table tt${i} (i int primary key, j int, s cstring(64))" ||
+        failexit "create tt${i}"
+    cdb2sql ${CDB2_OPTIONS} ${DBNAME} default \
+        "insert into tt${i} select value, 0, 'x' from generate_series(1, ${ROWS})" || failexit "fill tt${i}"
+done
+
+end=$((SECONDS + RUNSECS))
+
+# Writers keep changing every page, so replicant snapshots must roll pages back
+writer() {
+    local t=$1
+    while ((SECONDS < end)); do
+        for ((k = 0; k < 50; k++)); do echo "update tt${t} set j = j + 1 where i % 7 = $((k % 7))"; done |
+            cdb2sql ${CDB2_OPTIONS} --maxretries 1000 ${DBNAME} default >/dev/null 2>&1
+    done
+}
+
+# Long snapshot transactions on one replicant, each reading every table twice
+reader() {
+    local node=$1 out=$2
+    while ((SECONDS < end)); do
+        for ((k = 0; k < 20; k++)); do
+            echo "begin"
+            for ((t = 0; t < N; t++)); do echo "select count(*), sum(j) from tt${t}"; done
+            for ((t = 0; t < N; t++)); do echo "select count(*), sum(j) from tt${t}"; done
+            echo "commit"
+        done | cdb2sql ${CDB2_OPTIONS} --host $node ${DBNAME} >>$out 2>&1
+    done
+}
+
+downgrade() {
+    while ((SECONDS < end)); do
+        master=$(get_master)
+        echo "MASTER $master"
+        cdb2sql ${CDB2_OPTIONS} --host $master ${DBNAME} "exec procedure sys.cmd.send('downgrade')"
+        sleep 2
+    done
+}
+
+pids=()
+for ((i = 0; i < N; i++)); do writer $i & pids+=($!); done
+for node in $CLUSTER; do
+    for r in 1 2 3; do reader $node reader_${node}_$r.out & pids+=($!); done
+done
+downgrade &> downgrade.out &
+pids+=($!)
+wait "${pids[@]}"
+
+for node in $CLUSTER; do
+    cdb2sql ${CDB2_OPTIONS} --host $node ${DBNAME} "select 1" >/dev/null || failexit "$node is down"
+done
+
+# Make sure the workload actually ran: writes landed, snapshot reads succeeded, masters changed
+for ((t = 0; t < N; t++)); do
+    sum=$(cdb2sql --tabs ${CDB2_OPTIONS} ${DBNAME} default "select sum(j) from tt${t}")
+    [[ "$sum" -gt 0 ]] || failexit "no updates landed on tt${t}"
+done
+reads=$(cat reader_*.out | grep -c "sum(j)=")
+[[ "$reads" -gt 1000 ]] || failexit "only $reads snapshot reads succeeded"
+swaps=$(grep "^MASTER" downgrade.out | uniq | wc -l)
+[[ "$swaps" -gt 10 ]] || failexit "master only changed $swaps times"
+echo "Success: $reads snapshot reads, $swaps masters"
