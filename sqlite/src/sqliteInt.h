@@ -4107,6 +4107,7 @@ char *sqlite3MAppendf(sqlite3*,char*,const char*,...);
   void sqlite3TreeViewWindow(TreeView*, const Window*, u8);
   void sqlite3TreeViewWinFunc(TreeView*, const Window*, u8);
 #endif
+  void sqlite3ShowSelectAsSql(const Select*);
 #endif /* defined(SQLITE_BUILDING_FOR_COMDB2) || defined(SQLITE_DEBUG) */
 
 
