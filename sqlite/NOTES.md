@@ -397,6 +397,30 @@ I started tracking this when I got to more important files (`where.c`,
 
 - **TODO**: After the upgrade lands on main, remove the `SQLITE_INNOCUOUS` shim near the top of `ext/misc/regexp.c`. It defines the flag as 0 because 3.28 lacks it; 3.51 defines it, so the shim does nothing and its comment is wrong. We leave it alone until then so that rebasing onto main's `regexp.c` changes doesn't conflict.
 
+- **TODO**: After the upgrade, stop passing Lua temp tables to threads by
+  acting out a `CREATE TEMP TABLE`.
+
+  When a stored procedure passes a `db:table()` to `db:create_thread()`, the
+  thread's SQLite connection has to learn about the table. Today
+  `clone_temp_tables()` in `lua/sp.c` runs `CREATE TEMP TABLE` on the thread's
+  connection while the thread-global `tmptbl_clone` in `db/sqlglue.c` is set,
+  and any temp table created during that statement points at the parent's
+  storage. The parent does the same thing with `set_tmptbl()` to attach the
+  shared lock. This depends on `CREATE TABLE` creating exactly one temp table.
+  3.51 broke that: the `UPDATE sqlite_temp_master` inside `CREATE TABLE` now
+  keeps its row IDs in a throwaway temp table instead of a RowSet. For the
+  upgrade we made both globals apply only to the next table created in the
+  connection's temp database.
+
+  The cleaner design is to add the parent's storage to the thread's temp
+  database explicitly, under a new root page, and then register the table the
+  way SQLite does when it opens an existing database: write the
+  `sqlite_temp_master` row and parse its `CREATE` text with `db->init.busy`
+  set, which allocates nothing. Then neither global is needed. Watch schema
+  reloads (the row must be there so the table comes back) and the `DROP TABLE`
+  at the end of the stored procedure (the thread must not free the parent's
+  storage).
+
 ## Post-merge checklist
 
 Loose ends found while merging `sqlite/src`. None of them can be checked
