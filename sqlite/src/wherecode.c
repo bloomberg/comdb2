@@ -924,6 +924,10 @@ static int codeCursorHintFixExpr(Walker *pWalker, Expr *pExpr){
   return rc;
 }
 
+#if defined(SQLITE_BUILDING_FOR_COMDB2)
+int gbl_fdb_set_cursor_hint_by_from_position = 0;
+#endif /* defined(SQLITE_BUILDING_FOR_COMDB2) */
+
 /*
 ** Insert an OP_CursorHint instruction if it is appropriate to do so.
 */
@@ -932,9 +936,6 @@ static void codeCursorHint(
   WhereInfo *pWInfo,    /* The where clause */
   WhereLevel *pLevel,   /* Which loop to provide hints for */
   WhereTerm *pEndRange  /* Hint this end-of-scan boundary term if not NULL */
-#if defined(SQLITE_BUILDING_FOR_COMDB2)
-  ,int iLevel            /* Needed to skip non-remote cursors from hinting */
-#endif /* defined(SQLITE_BUILDING_FOR_COMDB2) */
 ){
   Parse *pParse = pWInfo->pParse;
   sqlite3 *db = pParse->db;
@@ -971,10 +972,16 @@ static void codeCursorHint(
 #endif /* defined(SQLITE_BUILDING_FOR_COMDB2) */
   if( OptimizationDisabled(db, SQLITE_CursorHints) ) return;
 #if defined(SQLITE_BUILDING_FOR_COMDB2)
-  /* Really need to run this only for remote cursors */
-  /* hack, at this point only remcurs have it */
-  if( pWInfo->pTabList->a[iLevel].zDatabase==NULL )
+  if( gbl_fdb_set_cursor_hint_by_from_position ){
+    /* HACK: The FROM-clause item at this loop's level is not the table this
+    ** loop reads once the planner reorders the join. */
+    if( pWInfo->pTabList->a[pLevel - pWInfo->a].zDatabase==NULL ) return;
+  }else if( pTabItem->pTab==0
+         || sqlite3SchemaToIndex(db, pTabItem->pTab->pSchema)<=1 ){
+    /* Only remote cursors act on hints; schema indexes above 1 are remote
+    ** databases. */
     return;
+  }
 
   /* Need this Mask since the code lower ignores TERM_CODED !!!!*/
   iCur = pLevel->iIdxCur;
@@ -1087,11 +1094,7 @@ static void codeCursorHint(
   }
 }
 #else
-#if defined(SQLITE_BUILDING_FOR_COMDB2)
-# define codeCursorHint(A,B,C,D,E)  /* No-op */
-#else /* defined(SQLITE_BUILDING_FOR_COMDB2) */
 # define codeCursorHint(A,B,C,D)  /* No-op */
-#endif /* defined(SQLITE_BUILDING_FOR_COMDB2) */
 #endif /* SQLITE_ENABLE_CURSOR_HINTS */
 
 /*
@@ -1488,11 +1491,7 @@ Bitmask sqlite3WhereCodeOneLoopStart(
       pStart = pEnd;
       pEnd = pTerm;
     }
-#if defined(SQLITE_BUILDING_FOR_COMDB2)
-    codeCursorHint(pTabItem, pWInfo, pLevel, pEnd, iLevel);
-#else /* defined(SQLITE_BUILDING_FOR_COMDB2) */
     codeCursorHint(pTabItem, pWInfo, pLevel, pEnd);
-#endif /* defined(SQLITE_BUILDING_FOR_COMDB2) */
     if( pStart ){
       Expr *pX;             /* The expression that defines the start bound */
       int r1, rTemp;        /* Registers for holding the start boundary */
@@ -1755,7 +1754,7 @@ Bitmask sqlite3WhereCodeOneLoopStart(
 
     /* Seek the index cursor to the start of the range. */
 #if defined(SQLITE_BUILDING_FOR_COMDB2)
-    codeCursorHint(pTabItem, pWInfo, pLevel, pRangeEnd, iLevel);
+    codeCursorHint(pTabItem, pWInfo, pLevel, pRangeEnd);
 #endif /* defined(SQLITE_BUILDING_FOR_COMDB2) */
     nConstraint = nEq;
     if( pRangeStart ){
@@ -2278,11 +2277,7 @@ Bitmask sqlite3WhereCodeOneLoopStart(
       ** a pseudo-cursor.  No need to Rewind or Next such cursors. */
       pLevel->op = OP_Noop;
     }else{
-#if defined(SQLITE_BUILDING_FOR_COMDB2)
-      codeCursorHint(pTabItem, pWInfo, pLevel, 0, iLevel);
-#else /* defined(SQLITE_BUILDING_FOR_COMDB2) */
       codeCursorHint(pTabItem, pWInfo, pLevel, 0);
-#endif /* defined(SQLITE_BUILDING_FOR_COMDB2) */
       pLevel->op = aStep[bRev];
       pLevel->p1 = iCur;
       pLevel->p2 = 1 + sqlite3VdbeAddOp2(v, aStart[bRev], iCur, addrHalt);
