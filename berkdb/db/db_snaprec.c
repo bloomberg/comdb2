@@ -40,15 +40,16 @@ extern void __db_ovref_undo(PAGE *pagep, __db_ovref_args *argp);
 
 /*
  * PUBLIC: int __db_addrem_snap_recover
- * PUBLIC:    __P((DB_ENV *, DBT *, DB_LSN *, db_recops, PAGE *));
+ * PUBLIC:    __P((DB_ENV *, DBT *, DB_LSN *, db_recops, PAGE *, DB *));
  */
 int
-__db_addrem_snap_recover(dbenv, dbtp, lsnp, op, pagep)
+__db_addrem_snap_recover(dbenv, dbtp, lsnp, op, pagep, dbp)
 	DB_ENV *dbenv;
 	DBT *dbtp;
 	DB_LSN *lsnp;
 	db_recops op;
 	PAGE *pagep;
+	DB *dbp;
 {
 	__db_addrem_args *argp;
 	DB *file_dbp;
@@ -57,7 +58,7 @@ __db_addrem_snap_recover(dbenv, dbtp, lsnp, op, pagep)
 	int ret;
 
 	ret = 0;
-	REC_INTRO(__db_addrem_read, 1);
+	REC_INTRO_SNAP(__db_addrem_read, dbp);
 	SNAP_DEBUG_SLEEP(dbenv);
 
 	if (IS_REM_OPCODE(argp->opcode)) {
@@ -79,15 +80,16 @@ done:
 
 /*
  * PUBLIC: int __db_ovref_snap_recover
- * PUBLIC:    __P((DB_ENV *, DBT *, DB_LSN *, db_recops, PAGE *));
+ * PUBLIC:    __P((DB_ENV *, DBT *, DB_LSN *, db_recops, PAGE *, DB *));
  */
 int
-__db_ovref_snap_recover(dbenv, dbtp, lsnp, op, pagep)
+__db_ovref_snap_recover(dbenv, dbtp, lsnp, op, pagep, dbp)
 	DB_ENV *dbenv;
 	DBT *dbtp;
 	DB_LSN *lsnp;
 	db_recops op;
 	PAGE *pagep;
+	DB *dbp;
 {
 	__db_ovref_args *argp;
 	DB *file_dbp;
@@ -96,27 +98,27 @@ __db_ovref_snap_recover(dbenv, dbtp, lsnp, op, pagep)
 	int ret;
 
 	ret = 0;
-	REC_INTRO(__db_ovref_read, 1);
+	REC_INTRO_SNAP(__db_ovref_read, dbp);
 	SNAP_DEBUG_SLEEP(dbenv);
 
 	__db_ovref_undo(pagep, argp);
 
-out:
 done:
 	REC_CLOSE;
 }
 
 /*
  * PUBLIC: int __db_big_snap_recover
- * PUBLIC:    __P((DB_ENV *, DBT *, DB_LSN *, db_recops, PAGE *));
+ * PUBLIC:    __P((DB_ENV *, DBT *, DB_LSN *, db_recops, PAGE *, DB *));
  */
 int
-__db_big_snap_recover(dbenv, dbtp, lsnp, op, pagep)
+__db_big_snap_recover(dbenv, dbtp, lsnp, op, pagep, dbp)
 	DB_ENV *dbenv;
 	DBT *dbtp;
 	DB_LSN *lsnp;
 	db_recops op;
 	PAGE *pagep;
+	DB *dbp;
 {
 	__db_big_args *argp;
 	DB *file_dbp;
@@ -126,7 +128,7 @@ __db_big_snap_recover(dbenv, dbtp, lsnp, op, pagep)
 	db_pgno_t pgno_in;
 
 	ret = 0;
-	REC_INTRO(__db_big_read, 1);
+	REC_INTRO_SNAP(__db_big_read, dbp);
 	SNAP_DEBUG_SLEEP(dbenv);
 	pgno_in = PGNO(pagep);
 
@@ -144,22 +146,22 @@ __db_big_snap_recover(dbenv, dbtp, lsnp, op, pagep)
 		logmsg(LOGMSG_ERROR, "%s:[%d:%d] Page %d is not a valid recovery target\n", __func__, lsnp->file, lsnp->offset, pgno_in);
 	}
 
-out:
 done:
 	REC_CLOSE;
 }
 
 /*
  * PUBLIC: int __db_relink_snap_recover
- * PUBLIC:    __P((DB_ENV *, DBT *, DB_LSN *, db_recops, PAGE *));
+ * PUBLIC:    __P((DB_ENV *, DBT *, DB_LSN *, db_recops, PAGE *, DB *));
  */
 int
-__db_relink_snap_recover(dbenv, dbtp, lsnp, op, pagep)
+__db_relink_snap_recover(dbenv, dbtp, lsnp, op, pagep, dbp)
 	DB_ENV *dbenv;
 	DBT *dbtp;
 	DB_LSN *lsnp;
 	db_recops op;
 	PAGE *pagep;
+	DB *dbp;
 {
 	__db_relink_args *argp;
 	DB *file_dbp;
@@ -169,7 +171,7 @@ __db_relink_snap_recover(dbenv, dbtp, lsnp, op, pagep)
 	db_pgno_t pgno_in;
 
 	ret = 0;
-	REC_INTRO(__db_relink_read, 1);
+	REC_INTRO_SNAP(__db_relink_read, dbp);
 	SNAP_DEBUG_SLEEP(dbenv);
 
 	pgno_in = PGNO(pagep);
@@ -194,22 +196,22 @@ __db_relink_snap_recover(dbenv, dbtp, lsnp, op, pagep)
 		}
 	}
 
-out:
 done:
 	REC_CLOSE;
 }
 
 /*
  * PUBLIC: int __db_pg_freedata_snap_recover
- * PUBLIC:    __P((DB_ENV *, DBT *, DB_LSN *, db_recops, PAGE *));
+ * PUBLIC:    __P((DB_ENV *, DBT *, DB_LSN *, db_recops, PAGE *, DB *));
  */
 int
-__db_pg_freedata_snap_recover(dbenv, dbtp, lsnp, op, pagep)
+__db_pg_freedata_snap_recover(dbenv, dbtp, lsnp, op, pagep, dbp)
 	DB_ENV *dbenv;
 	DBT *dbtp;
 	DB_LSN *lsnp;
 	db_recops op;
 	PAGE *pagep;
+	DB *dbp;
 {
 	__db_pg_freedata_args *argp;
 	DB *file_dbp;
@@ -219,7 +221,8 @@ __db_pg_freedata_snap_recover(dbenv, dbtp, lsnp, op, pagep)
 	db_pgno_t pgno_in;
 
 	ret = 0;
-	REC_INTRO(__db_pg_freedata_read, 1);
+	REC_INTRO_SNAP(__db_pg_freedata_read, dbp);
+	SNAP_PAGESWAP(argp->header);
 	SNAP_DEBUG_SLEEP(dbenv);
 	pgno_in = PGNO(pagep);
 
@@ -232,22 +235,22 @@ __db_pg_freedata_snap_recover(dbenv, dbtp, lsnp, op, pagep)
 		ret = 1;
 	}
 
-out:
 done:
 	REC_CLOSE;
 }
 
 /*
  * PUBLIC: int __db_pg_free_snap_recover
- * PUBLIC:    __P((DB_ENV *, DBT *, DB_LSN *, db_recops, PAGE *));
+ * PUBLIC:    __P((DB_ENV *, DBT *, DB_LSN *, db_recops, PAGE *, DB *));
  */
 int
-__db_pg_free_snap_recover(dbenv, dbtp, lsnp, op, pagep)
+__db_pg_free_snap_recover(dbenv, dbtp, lsnp, op, pagep, dbp)
 	DB_ENV *dbenv;
 	DBT *dbtp;
 	DB_LSN *lsnp;
 	db_recops op;
 	PAGE *pagep;
+	DB *dbp;
 {
 	__db_pg_free_args *argp;
 	DB *file_dbp;
@@ -257,7 +260,8 @@ __db_pg_free_snap_recover(dbenv, dbtp, lsnp, op, pagep)
 	db_pgno_t pgno_in;
 
 	ret = 0;
-	REC_INTRO(__db_pg_free_read, 1);
+	REC_INTRO_SNAP(__db_pg_free_read, dbp);
+	SNAP_PAGESWAP(argp->header);
 	SNAP_DEBUG_SLEEP(dbenv);
 	pgno_in = PGNO(pagep);
 
@@ -270,22 +274,22 @@ __db_pg_free_snap_recover(dbenv, dbtp, lsnp, op, pagep)
 		ret = 1;
 	}
 
-out:
 done:
 	REC_CLOSE;
 }
 
 /*
  * PUBLIC: int __db_pg_alloc_snap_recover
- * PUBLIC:    __P((DB_ENV *, DBT *, DB_LSN *, db_recops, PAGE *));
+ * PUBLIC:    __P((DB_ENV *, DBT *, DB_LSN *, db_recops, PAGE *, DB *));
  */
 int
-__db_pg_alloc_snap_recover(dbenv, dbtp, lsnp, op, pagep)
+__db_pg_alloc_snap_recover(dbenv, dbtp, lsnp, op, pagep, dbp)
 	DB_ENV *dbenv;
 	DBT *dbtp;
 	DB_LSN *lsnp;
 	db_recops op;
 	PAGE *pagep;
+	DB *dbp;
 {
 	__db_pg_alloc_args *argp;
 	DB *file_dbp;
@@ -295,7 +299,7 @@ __db_pg_alloc_snap_recover(dbenv, dbtp, lsnp, op, pagep)
 	db_pgno_t pgno_in;
 
 	ret = 0;
-	REC_INTRO(__db_pg_alloc_read, 1);
+	REC_INTRO_SNAP(__db_pg_alloc_read, dbp);
 	SNAP_DEBUG_SLEEP(dbenv);
 	pgno_in = PGNO(pagep);
 
@@ -311,7 +315,6 @@ __db_pg_alloc_snap_recover(dbenv, dbtp, lsnp, op, pagep)
 		ret = 1;
 	}
 
-out:
 done:
 	REC_CLOSE;
 }

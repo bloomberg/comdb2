@@ -30,7 +30,7 @@ extern int __mempv_cache_init(DB_ENV *, MEMPV_CACHE *cache);
 extern int __mempv_cache_get(DB *dbp, MEMPV_CACHE *cache, u_int8_t file_id[DB_FILE_ID_LEN], db_pgno_t pgno, DB_LSN target_lsn, BH *bhp);
 extern int __mempv_cache_put(DB *dbp, MEMPV_CACHE *cache, u_int8_t file_id[DB_FILE_ID_LEN], db_pgno_t pgno, BH *bhp, DB_LSN target_lsn);
 
-typedef int (*recovery_func_t)(DB_ENV*, DBT*, DB_LSN*, db_recops, PAGE *);
+typedef int (*recovery_func_t)(DB_ENV*, DBT*, DB_LSN*, db_recops, PAGE *, DB *);
 
 int gbl_snapcur_early_lock_release = 1;
 
@@ -386,7 +386,7 @@ int __mempv_fget(mpf, dbc, pgno, ret_page, flags)
 				optostr(rectype), current_lsn.file, current_lsn.offset);
 		}
 
-		if((ret = apply(dbenv, &dbt, &current_lsn, DB_TXN_ABORT, page_image)) != 0) {
+		if((ret = apply(dbenv, &dbt, &current_lsn, DB_TXN_ABORT, page_image, dbp)) != 0) {
 			__mempv_logmsg(LOGMSG_ERROR, caller_id,
 				"Failed to roll back operation record at %"PRIu32":%"PRIu32"\n",
 				current_lsn.file, current_lsn.offset);

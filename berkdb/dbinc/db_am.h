@@ -144,6 +144,33 @@ int __log_flush(DB_ENV *dbenv, const DB_LSN *);
 	(void)mpf;							\
 } while (0)
 
+/* Snapshot rollback uses the reader's own dbp: a dbreg/ufid dbp can be closed under it by log replay */
+#define	REC_INTRO_SNAP(func, dbp) do {					\
+	argp = NULL;							\
+	dbc = NULL;							\
+	file_dbp = (dbp);						\
+	mpf = file_dbp->mpf;						\
+	(void)mpf;							\
+	if ((ret = func##_int(dbenv, dbtp->data, 0, &argp)) != 0)	\
+		goto done;						\
+	if (DB_RECTYPE_HAS_UFID(argp->type) &&				\
+	    memcmp(argp->ufid_fileid, file_dbp->fileid, DB_FILE_ID_LEN) != 0) { \
+		logmsg(LOGMSG_FATAL, "%s: record at %u:%u is for another file\n", \
+		    __func__, lsnp->file, lsnp->offset);			\
+		abort();						\
+	}								\
+	if ((ret = __db_cursor(file_dbp, NULL, &dbc, 0)) != 0)		\
+		goto done;						\
+	F_SET(dbc, DBC_RECOVER);					\
+} while (0)
+
+/* REC_INTRO_SNAP decodes without the registry lookup, so swap logged page images with the reader's dbp */
+#define	SNAP_PAGESWAP(dbt) do {						\
+	if (LOG_SWAPPED() && (dbt).size > 0 &&				\
+	    (ret = __db_pageswap(file_dbp, (dbt).data, (size_t)(dbt).size, 1)) != 0) \
+		goto done;						\
+} while (0)
+
 /* Test hook: widen the window between finding a snapshot rollback's dbp and closing its cursor */
 #define SNAP_DEBUG_SLEEP(dbenv) do {					\
 	if ((dbenv)->attr.mempv_snap_recover_sleep_ms > 0)		\
