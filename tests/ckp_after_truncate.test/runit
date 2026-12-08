@@ -28,7 +28,7 @@ echo "low $low, checkpointed at $high"
 
 # Rewind the log, as a replicant or physrep does; the cache survives
 sql "exec procedure sys.cmd.truncate_log(\"{$low}\")" > /dev/null || failexit "truncate_log failed"
-echo "truncated to $(lsn)"
+echo "truncated to $low"
 
 # These writes land below the old checkpoint lsn; the next checkpoints must still flush them.
 # Recovery starts a checkpoint or two back, so take several, as a node would in a few minutes.
