@@ -21,6 +21,7 @@
 #include <ctype.h>
 #include <datetime.h>
 void comdb2SetWriteFlag(int);
+void comdb2_ix_blob_parsed(const char *zName, int nIdx);
 
 #include "cdb2_constants.h"
 #include <logmsg.h>
@@ -397,6 +398,22 @@ int sqlite3InitOne(sqlite3 *db, int iDb, char **pzErrMsg, u32 mFlags){
     rc = SQLITE_NOMEM_BKPT;
     sqlite3ResetAllSchemasOfConnection(db);
   }
+#if defined(SQLITE_BUILDING_FOR_COMDB2)
+  /* Every CREATE INDEX parsed (not just tolerated by SQLITE_NoSchemaError):
+  ** each table's ix_blob is now exact, see comdb2_ix_blob_parsed(). */
+  if( rc==SQLITE_OK && iDb==0 ){
+    HashElem *k;
+    for(k=sqliteHashFirst(&pDb->pSchema->tblHash); k; k=sqliteHashNext(k)){
+      Table *pTab = sqliteHashData(k);
+      Index *pIdx;
+      int nIdx = 0;
+      for(pIdx=pTab->pIndex; pIdx; pIdx=pIdx->pNext){
+        if( pIdx->idxType==SQLITE_IDXTYPE_APPDEF ) nIdx++;
+      }
+      comdb2_ix_blob_parsed(pTab->zName, nIdx);
+    }
+  }
+#endif /* defined(SQLITE_BUILDING_FOR_COMDB2) */
   if( rc==SQLITE_OK || (db->flags&SQLITE_NoSchemaError)){
     /* Black magic: If the SQLITE_NoSchemaError flag is set, then consider
     ** the schema loaded, even if errors occurred. In this situation the 

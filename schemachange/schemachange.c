@@ -971,8 +971,7 @@ int live_sc_disable_inplace_blobs(struct ireq *iq)
 {
     int rc = 0;
     Pthread_rwlock_rdlock(iq->usedb->sc_live_lk);
-    if (iq->usedb->sc_from == iq->usedb && iq->usedb->sc_live_logical &&
-        iq->usedb->sc_to->ix_blob)
+    if (iq->usedb->sc_from == iq->usedb && iq->usedb->sc_live_logical && dbtable_ix_needs_blobs(iq->usedb->sc_to))
         rc = 1;
     Pthread_rwlock_unlock(iq->usedb->sc_live_lk);
     return rc;

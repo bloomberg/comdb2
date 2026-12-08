@@ -2968,6 +2968,10 @@ REGISTER_TUNABLE(
     "partition_retroactively_start",
     "Block any retroactively time partitioning if start is earlier that that many hours in the future (Default: 24)",
     TUNABLE_INTEGER, &gbl_retro_tpt_start, 0, NULL, NULL, NULL, NULL);
+REGISTER_TUNABLE("debug_new_master_reparse_delay_ms",
+                 "Test only: delay the schema re-read a new master runs in the background (Default: 0)",
+                 TUNABLE_INTEGER, &gbl_debug_new_master_reparse_delay_ms, EXPERIMENTAL | INTERNAL, NULL, NULL, NULL,
+                 NULL);
 REGISTER_TUNABLE("debug_retro_resume_fail_shard",
                  "Test only: fail reopening a shard while resuming a retroactively time partitioning, to exercise the "
                  "schema change unwind (Default: OFF)",
