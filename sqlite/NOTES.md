@@ -416,8 +416,8 @@ until the tree builds.
 
 - [ ] Bring the `ext/misc` files that the sqlite library compiles up to
   3.51.2, keeping their comdb2 changes. `completion.c` and `series.c` are
-  still 3.28 plus comdb2 changes. `carray.c` and `regexp.c` picked up some
-  later upstream changes (e.g. `e166de4ed`) but are not on 3.51. 3.51 moved
+  still 3.28 plus comdb2 changes. `carray.c` picked up some later upstream
+  changes (e.g. `e166de4ed`) but is not on 3.51. 3.51 moved
   carray into `src/carray.c`, and `sqlite/CMakeLists.txt` questions whether
   `completion.c` is used at all.
 
@@ -427,6 +427,10 @@ until the tree builds.
   3.51.2. That check found dead 3.28 leftovers in
   `sqliteInt.h` (`Table.pNextZombie`, the `sqlite3WindowRemoveExpr*`
   declarations) and `sqlite_btree.h`.
+  Exception: `ext/misc/regexp.c` came from a SQLite version newer than 3.51.2
+  in `5a1af56b5`, so it will not match 3.51.2. Do not reset it to 3.51.2:
+  that would drop features such as `X{p,}` and the `\-` escape, which
+  `yast.test/regexp1.test` and `regexp2.test` check.
 
 - [ ] Rename `sqlite/src/sqlite_btree.h` back to `btree.h`. Only
   `db/sqlglue.c` and `sqliteInt.h` include it, but check the include paths,
