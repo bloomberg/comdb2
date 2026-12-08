@@ -345,9 +345,42 @@ get_num_incoherent() {
     echo "${num_incoherent}"
 }
 
+wait_for_coherent_cluster() {
+    local -r func=${FUNCNAME[0]}
+    local -r timeout=$1
+    local -r deadline=$(( SECONDS + timeout ))
+
+    local master num_incoherent
+    while (( SECONDS < deadline )); do
+        if master=$(get_master_and_fail_if_not_found) &&
+           num_incoherent=$(get_num_incoherent ${master}) &&
+           [[ "${num_incoherent}" == "0" ]]; then
+            return 0
+        fi
+        sleep 1
+    done
+
+    echo "${func}: cluster not coherent after ${timeout}s"
+    ${CDB2SQL_EXE} --tabs ${CDB2_OPTIONS} ${DBNAME} default \
+        "select host, is_master, coherent_state from comdb2_cluster"
+    return 1
+}
+
+# Optional $1: give up after this many seconds. Without it a node that never
+# catches up blocks the caller forever.
 downgrade_master() {
     local -r func=${FUNCNAME[0]}
     local -r downgrade_wait_seconds=5
+    local -r timeout=${1:-0}
+    local -r deadline=$(( SECONDS + timeout ))
+
+    _downgrade_master_expired() {
+        if (( timeout > 0 && SECONDS >= deadline )); then
+            echo "${func}: timed out after ${timeout}s waiting for $1"
+            return 0
+        fi
+        return 1
+    }
 
     local master
     if ! master=$(get_master_and_fail_if_not_found); then
@@ -370,6 +403,7 @@ downgrade_master() {
     # Wait for election to start
     next_gen=${gen}
     while (( next_gen == gen )); do
+        _downgrade_master_expired "election to start on old master ${master}" && return 1
         sleep ${downgrade_wait_seconds}
         next_gen=$(get_node_gen ${master})
         if (( $? != 0 )); then
@@ -381,12 +415,14 @@ downgrade_master() {
 
     # Wait for a new master to be elected
     while ! master=$(get_master_and_fail_if_not_found); do
+        _downgrade_master_expired "new master" && return 1
         sleep ${downgrade_wait_seconds}
     done
 
     # Wait for cluster to become coherent
     num_incoherent=$(get_num_incoherent ${master})
     while (( num_incoherent > 0 )); do
+        _downgrade_master_expired "${num_incoherent} incoherent node(s)" && return 1
         sleep ${downgrade_wait_seconds}
         num_incoherent=$(get_num_incoherent ${master})
     done

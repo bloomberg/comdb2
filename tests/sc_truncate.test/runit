@@ -112,6 +112,11 @@ function run_test
         done
     fi
 
+    # Stop the load at endtime even if a downgrade is still waiting: a demoted
+    # master that must replay the whole log (checkpoints are disabled) cannot
+    # catch up while the load keeps running.
+    ( sleep $maxtime; touch $stopfile ) &
+
     i=0
     while [[ $i -lt $truncaters ]]; do
         truncate_thread $i $truncate_sleep $maxtruncatefail &
@@ -126,9 +131,11 @@ function run_test
 
     while [[ "$(date +%s)" -lt $endtime ]]; do
         sleep $downgrade_sleep
+        remaining=$(( endtime - $(date +%s) ))
+        [[ $remaining -le 0 ]] && break
         if [[ $downgrade != 0 ]]; then
             if [[ $dgcount == 0 || $downgrades -lt $dgcount ]]; then
-                downgrade_master
+                downgrade_master $remaining || echo "Downgrade did not settle before end of load"
                 let downgrades=downgrades+1
             fi
         fi
@@ -145,6 +152,10 @@ function run_test
         $CDB2SQL_EXE --admin -tabs $CDB2_OPTIONS --host $node $DBNAME "PUT TUNABLE 'disable_ckp' 0"
     done
 
+    if [[ -n "$CLUSTER" ]] && ! wait_for_coherent_cluster $coherent_timeout; then
+        echo "Cluster did not become coherent after load stopped" >> $failfile
+    fi
+
     # Force a checkpoint
     for node in $CLUSTER ; do
         echo "Flushing $node"
@@ -155,6 +166,7 @@ function run_test
 # Globals
 export stopfile=./stop.test
 export failfile=./failed.test
+export coherent_timeout=180
 
 if [[ $DBNAME == *"lockordergenerated"* ]]; then
     export tablecount=3
