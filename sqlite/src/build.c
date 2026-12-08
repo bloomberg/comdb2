@@ -805,7 +805,7 @@ static Table *rempushValidate(Parse *pParse, Table *pTab, const char *zSrcDb){
   /* a remote write cannot be pushed if it reads a view (or time partition);
   ** the remote db cannot resolve them
   */
-  if( pTab && pTab->pSelect ) sqlite3ParseToplevel(pParse)->readsView = 1;
+  if( pTab && IsView(pTab) ) sqlite3ParseToplevel(pParse)->readsView = 1;
   if( pTab && zSrcDb && fdb_rempush_validate(zErr, sizeof(zErr)) ){
     sqlite3ErrorMsg(pParse, "%s", zErr);
     return 0;
@@ -861,7 +861,7 @@ Table *sqlite3LocateTableItem(
   ** internal parses (virtual table declarations, nested statements) are not
   */
   const char *zSrcDb = NULL;
-  if( (zDb==0 || (p->pSchema==0 && sqlite3StrICmp(zDb, "main")==0))
+  if( (zDb==0 || (!p->fg.fixedSchema && sqlite3StrICmp(zDb, "main")==0))
    && !pParse->db->init.busy && !p->fg.isTabFunc
    && pParse->eParseMode==PARSE_MODE_NORMAL && pParse->nested==0 ){
     zSrcDb = fdb_rempush_srcdb();
