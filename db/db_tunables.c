@@ -115,6 +115,7 @@ extern int gbl_exit_alarm_sec;
 extern int gbl_fdb_default_ver;
 extern int gbl_fdb_track;
 extern int gbl_fdb_track_hints;
+extern int gbl_fdb_set_cursor_hint_by_from_position;
 extern int gbl_fdb_watchdog_secs;
 extern int gbl_fdb_watchdog_latency_secs;
 extern int gbl_fdb_watchdog_debug;

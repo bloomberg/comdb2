@@ -628,6 +628,11 @@ REGISTER_TUNABLE("fdbdebg", "Spew debug information for fdb", TUNABLE_INTEGER, &
                  NULL);
 REGISTER_TUNABLE("fdbtrackhints", "Track hint usage for fdb cursors", TUNABLE_INTEGER, &gbl_fdb_track_hints, READONLY,
                  NULL, NULL, NULL, NULL);
+REGISTER_TUNABLE("fdb_set_cursor_hint_by_from_position",
+                 "Decide which join loops send WHERE-term hints to their cursors.  When ON: loop N sends hints if "
+                 "the Nth table in the FROM clause is qualified with a database name.  When OFF: a loop sends hints "
+                 "if the table it reads is in a remote database.  (Default: off)",
+                 TUNABLE_BOOLEAN, &gbl_fdb_set_cursor_hint_by_from_position, 0, NULL, NULL, NULL, NULL);
 REGISTER_TUNABLE("fdb_watchdog_sec", "How often fdb watchdog runs, in seconds (Default: 60)", TUNABLE_INTEGER,
                  &gbl_fdb_watchdog_secs, 0, NULL, NULL, NULL, NULL);
 REGISTER_TUNABLE("fdb_watchdog_latency_sec",
