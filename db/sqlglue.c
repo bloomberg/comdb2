@@ -133,6 +133,13 @@ extern int gbl_serializable;
 // Don't create new btree, use this one (tmptbl_clone)
 static __thread struct temptable *tmptbl_clone = NULL;
 
+/*
+** Temp tables were not designed to be shareable.
+** Use this object for synchoronizing access to shared
+** temp table between stored-procedure threads.
+*/
+static __thread struct sp_tmptbl *sp_tmptbl = NULL;
+
 uint32_t gbl_sql_temptable_count;
 int gbl_throttle_txn_chunks_msec = 0;
 extern char *sqlenginestate_tostr(int state);
@@ -4991,6 +4998,7 @@ int sqlite3BtreeOpen(
         bt->is_temporary = 1;
         Pgno masterPgno;
         assert(tmptbl_clone == NULL);
+        assert(sp_tmptbl == NULL);
         rc = sqlite3BtreeCreateTable(bt, &masterPgno, BTREE_INTKEY);
         if (rc != SQLITE_OK) goto done;
         assert(masterPgno == 1); /* sqlite_temp_master root page number */
@@ -6725,12 +6733,6 @@ int sqlite3BtreeGetAutoVacuum(Btree *pBt)
     return rc;
 }
 
-/*
-** Temp tables were not designed to be shareable.
-** Use this object for synchoronizing access to shared
-** temp table between stored-procedure threads.
-*/
-static __thread struct sp_tmptbl *sp_tmptbl = NULL;
 void set_tmptbl(struct sp_tmptbl *tmptbl)
 {
     sp_tmptbl = tmptbl;
@@ -6776,17 +6778,23 @@ int sqlite3BtreeCreateTable(Btree *pBt, Pgno *piTable, int flags)
         rc = SQLITE_NOMEM;
         goto done;
     }
+    /* CREATE TEMP TABLE also creates scratch tables after the real one, and
+       only the real one may take the stored procedure's shared table. */
+    struct temptable *clone = tmptbl_clone;
+    struct sp_tmptbl *shared = sp_tmptbl;
+    tmptbl_clone = NULL;
+    sp_tmptbl = NULL;
     pNewTbl->owner = pBt;
     pNewTbl->flags = flags;
-    pNewTbl->sp_tmptbl = sp_tmptbl;
+    pNewTbl->sp_tmptbl = shared;
     pNewTbl->rootpage = ++pBt->num_temp_tables;
     if (pBt->is_hashtable) {
         pNewTbl->tbl = bdb_temp_hashtable_create(thedb->bdb_env, &bdberr);
         if (pNewTbl->tbl != NULL) ATOMIC_ADD32(gbl_sql_temptable_count, 1);
-    } else if (tmptbl_clone) {
-        pNewTbl->sp_tmptbl = tmptbl_clone->sp_tmptbl;
-        pNewTbl->tbl = tmptbl_clone->tbl;
-        pNewTbl->owner = tmptbl_clone->owner;
+    } else if (clone) {
+        pNewTbl->sp_tmptbl = clone->sp_tmptbl;
+        pNewTbl->tbl = clone->tbl;
+        pNewTbl->owner = clone->owner;
     } else {
         pNewTbl->tbl = bdb_temp_table_create(thedb->bdb_env, &bdberr);
         if (pNewTbl->tbl != NULL) ATOMIC_ADD32(gbl_sql_temptable_count, 1);
