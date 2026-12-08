@@ -13,6 +13,7 @@ static const char revid[] = "$Id: bt_rec.c,v 11.64 2003/09/13 18:48:58 bostic Ex
 
 #include "db_int.h"
 #include "dbinc/db_page.h"
+#include "dbinc/db_swap.h"
 #include "dbinc/db_shash.h"
 #include "dbinc/btree.h"
 #include "dbinc/lock.h"
@@ -49,15 +50,16 @@ extern void __bam_split_next_undo(PAGE *pagep, __bam_split_args *argp);
  *	Recovery function for split.
  *
  * PUBLIC: int __bam_split_snap_recover
- * PUBLIC:   __P((DB_ENV *, DBT *, DB_LSN *, db_recops, PAGE *));
+ * PUBLIC:   __P((DB_ENV *, DBT *, DB_LSN *, db_recops, PAGE *, DB *));
  */
 int
-__bam_split_snap_recover(dbenv, dbtp, lsnp, op, pagep)
+__bam_split_snap_recover(dbenv, dbtp, lsnp, op, pagep, dbp)
 	DB_ENV *dbenv;
 	DBT *dbtp;
 	DB_LSN *lsnp;
 	db_recops op;
 	PAGE *pagep;
+	DB *dbp;
 {
 	__bam_split_args *argp;
 	DB *file_dbp;
@@ -67,7 +69,8 @@ __bam_split_snap_recover(dbenv, dbtp, lsnp, op, pagep)
 	db_pgno_t pgno_in;
 
 	ret = 0;
-	REC_INTRO_PANIC(__bam_split_read, 1);
+	REC_INTRO_SNAP(__bam_split_read, dbp);
+	SNAP_PAGESWAP(argp->pg);
 	SNAP_DEBUG_SLEEP(dbenv);
 
 	pgno_in = PGNO(pagep);
@@ -106,15 +109,16 @@ done:
  *	Recovery function for a reverse split.
  *
  * PUBLIC: int __bam_rsplit_snap_recover
- * PUBLIC:   __P((DB_ENV *, DBT *, DB_LSN *, db_recops, PAGE *));
+ * PUBLIC:   __P((DB_ENV *, DBT *, DB_LSN *, db_recops, PAGE *, DB *));
  */
 int
-__bam_rsplit_snap_recover(dbenv, dbtp, lsnp, op, pagep)
+__bam_rsplit_snap_recover(dbenv, dbtp, lsnp, op, pagep, dbp)
 	DB_ENV *dbenv;
 	DBT *dbtp;
 	DB_LSN *lsnp;
 	db_recops op;
 	PAGE *pagep;
+	DB *dbp;
 {
 	__bam_rsplit_args *argp;
 	DB *file_dbp;
@@ -124,7 +128,8 @@ __bam_rsplit_snap_recover(dbenv, dbtp, lsnp, op, pagep)
 	db_pgno_t pgno_in;
 
 	ret = 0;
-	REC_INTRO_PANIC(__bam_rsplit_read, 1);
+	REC_INTRO_SNAP(__bam_rsplit_read, dbp);
+	SNAP_PAGESWAP(argp->pgdbt);
 	SNAP_DEBUG_SLEEP(dbenv);
 
 	pgno_in = PGNO(pagep);
@@ -150,15 +155,16 @@ done:
  *	Recovery function for adj.
  *
  * PUBLIC: int __bam_adj_snap_recover
- * PUBLIC:   __P((DB_ENV *, DBT *, DB_LSN *, db_recops, PAGE *));
+ * PUBLIC:   __P((DB_ENV *, DBT *, DB_LSN *, db_recops, PAGE *, DB *));
  */
 int
-__bam_adj_snap_recover(dbenv, dbtp, lsnp, op, pagep)
+__bam_adj_snap_recover(dbenv, dbtp, lsnp, op, pagep, dbp)
 	DB_ENV *dbenv;
 	DBT *dbtp;
 	DB_LSN *lsnp;
 	db_recops op;
 	PAGE *pagep;
+	DB *dbp;
 {
 	__bam_adj_args *argp;
 	DB *file_dbp;
@@ -167,7 +173,7 @@ __bam_adj_snap_recover(dbenv, dbtp, lsnp, op, pagep)
 	int ret;
 
 	ret = 0;
-	REC_INTRO_PANIC(__bam_adj_read, 1);
+	REC_INTRO_SNAP(__bam_adj_read, dbp);
 	SNAP_DEBUG_SLEEP(dbenv);
 
 	__bam_adj_undo(dbc, pagep, argp);
@@ -182,15 +188,16 @@ done:
  *	page.
  *
  * PUBLIC: int __bam_cadjust_snap_recover
- * PUBLIC:   __P((DB_ENV *, DBT *, DB_LSN *, db_recops, PAGE *));
+ * PUBLIC:   __P((DB_ENV *, DBT *, DB_LSN *, db_recops, PAGE *, DB *));
  */
 int
-__bam_cadjust_snap_recover(dbenv, dbtp, lsnp, op, pagep)
+__bam_cadjust_snap_recover(dbenv, dbtp, lsnp, op, pagep, dbp)
 	DB_ENV *dbenv;
 	DBT *dbtp;
 	DB_LSN *lsnp;
 	db_recops op;
 	PAGE *pagep;
+	DB *dbp;
 {
 	__bam_cadjust_args *argp;
 	DB *file_dbp;
@@ -199,7 +206,7 @@ __bam_cadjust_snap_recover(dbenv, dbtp, lsnp, op, pagep)
 	int ret;
 
 	ret = 0;
-	REC_INTRO_PANIC(__bam_cadjust_read, 1);
+	REC_INTRO_SNAP(__bam_cadjust_read, dbp);
 	SNAP_DEBUG_SLEEP(dbenv);
 
 	__bam_cadjust_undo(file_dbp, pagep, argp);
@@ -214,22 +221,23 @@ done:
  *	Recovery function for the intent-to-delete of a cursor record.
  *
  * PUBLIC: int __bam_cdel_snap_recover
- * PUBLIC:   __P((DB_ENV *, DBT *, DB_LSN *, db_recops, PAGE *));
+ * PUBLIC:   __P((DB_ENV *, DBT *, DB_LSN *, db_recops, PAGE *, DB *));
  */
 int
-__bam_cdel_snap_recover(dbenv, dbtp, lsnp, op, pagep)
+__bam_cdel_snap_recover(dbenv, dbtp, lsnp, op, pagep, dbp)
 	DB_ENV *dbenv;
 	DBT *dbtp;
 	DB_LSN *lsnp;
 	db_recops op;
 	PAGE *pagep;
+	DB *dbp;
 {
 	__bam_cdel_args *argp;
 	DB *file_dbp;
 	DBC *dbc;
 	DB_MPOOLFILE *mpf;
 	int ret = 0;
-	REC_INTRO_PANIC(__bam_cdel_read, 1);
+	REC_INTRO_SNAP(__bam_cdel_read, dbp);
 	SNAP_DEBUG_SLEEP(dbenv);
 
 	__bam_cdel_undo(file_dbp, pagep, argp, 0 /* Snapshot rollback should not affect other cursors */);
@@ -243,15 +251,16 @@ done:
  *	Recovery function for page item replacement.
  *
  * PUBLIC: int __bam_repl_snap_recover
- * PUBLIC:   __P((DB_ENV *, DBT *, DB_LSN *, db_recops, PAGE *));
+ * PUBLIC:   __P((DB_ENV *, DBT *, DB_LSN *, db_recops, PAGE *, DB *));
  */
 int
-__bam_repl_snap_recover(dbenv, dbtp, lsnp, op, pagep)
+__bam_repl_snap_recover(dbenv, dbtp, lsnp, op, pagep, dbp)
 	DB_ENV *dbenv;
 	DBT *dbtp;
 	DB_LSN *lsnp;
 	db_recops op;
 	PAGE *pagep;
+	DB *dbp;
 {
 	__bam_repl_args *argp;
 	BKEYDATA *bk;
@@ -261,7 +270,7 @@ __bam_repl_snap_recover(dbenv, dbtp, lsnp, op, pagep)
 	int ret;
 
 	ret = 0;
-	REC_INTRO_PANIC(__bam_repl_read, 1);
+	REC_INTRO_SNAP(__bam_repl_read, dbp);
 	SNAP_DEBUG_SLEEP(dbenv);
 
 	bk = GET_BKEYDATA(file_dbp, pagep, argp->indx);
@@ -278,27 +287,27 @@ done:
  *	Recovery function for prefix.
  *
  * PUBLIC: int __bam_prefix_snap_recover
- * PUBLIC:   __P((DB_ENV *, DBT *, DB_LSN *, db_recops, PAGE *));
+ * PUBLIC:   __P((DB_ENV *, DBT *, DB_LSN *, db_recops, PAGE *, DB *));
  */
 int
-__bam_prefix_snap_recover(dbenv, dbtp, lsnp, op, pagep)
+__bam_prefix_snap_recover(dbenv, dbtp, lsnp, op, pagep, dbp)
 	DB_ENV *dbenv;
 	DBT *dbtp;
 	DB_LSN *lsnp;
 	db_recops op;
 	PAGE *pagep;
+	DB *dbp;
 {
 	__bam_prefix_args *argp;
 	DB *file_dbp;
 	DBC *dbc;
 	DB_MPOOLFILE *mpf;
 	int ret = 0;
-	REC_INTRO(__bam_prefix_read, 1);
+	REC_INTRO_SNAP(__bam_prefix_read, dbp);
 	SNAP_DEBUG_SLEEP(dbenv);
 
 	ret = __bam_prefix_undo(dbenv, dbc, pagep, argp);
 
-out:
 done:
 	REC_CLOSE;
 }
