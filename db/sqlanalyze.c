@@ -1531,6 +1531,16 @@ int analyze_new_indexes(struct dbtable *newdb, struct dbtable *olddb, const int 
         return -1;
     }
 
+    /* The schema change already occupies a block-processor thread, and the
+     * stats commit below needs a second one to apply its bplog.  With a single
+     * writer thread that commit would wait forever. */
+    if (gbl_maxwthreads <= 1) {
+        logmsg(LOGMSG_WARN, "%s: maxwt is %d, skipping analyze of %s\n", __func__, gbl_maxwthreads, newdb->tablename);
+        ctrace("%s: skip %s (maxwt %d)\n", __func__, newdb->tablename, gbl_maxwthreads);
+        *why = "the stats commit needs more than one writer thread (maxwt)";
+        return -1;
+    }
+
     /* stat1 is required; stat4 is optional */
     stat1 = get_dbtable_by_name("sqlite_stat1");
     if (!stat1) {
@@ -1553,6 +1563,9 @@ int analyze_new_indexes(struct dbtable *newdb, struct dbtable *olddb, const int 
         *why = "another analyze is running";
         return -1;
     }
+    /* We own the analyze now.  Clear any abort left over from an earlier
+     * "analyze abort", as set_analyze_running() does, or it would stop us. */
+    analyze_abort_requested = 0;
 
     /* Coverage: whatever this table is configured for, else the default. */
     scale = bdb_attr_get(thedb->bdb_attr, BDB_ATTR_DEFAULT_ANALYZE_PERCENT);

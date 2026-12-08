@@ -363,5 +363,31 @@ echo "ok: required on: schema change failed and the index was not created"
 sendtocluster "put tunable sc_analyze_required 0" > /dev/null
 sendtocluster "exec procedure sys.cmd.send('analyze sample')" > /dev/null
 
+# ---------------------------------------------------------------------------
+# With a single block-processor thread, the stats commit could never be
+# applied (the schema change holds the only writer), so the analyze is
+# skipped rather than left to hang.
+# ---------------------------------------------------------------------------
+echo "=== maxwt 1 ==="
+maxwt=$(runtabs "select value from comdb2_tunables where name='maxwt'")
+run "drop table if exists t6" > /dev/null
+run "create table t6(a int, b int)" > /dev/null
+run "insert into t6 select value, value % 7 from generate_series(1, 100)" > /dev/null
+sendtocluster "exec procedure sys.cmd.send('maxwt 1')" > /dev/null
+
+run "create index t6a on t6(a)" > /dev/null || { echo "FAIL: maxwt 1: CREATE INDEX failed"; exit 1; }
+assert_stats_absent t6 T6A "maxwt 1: index created without stats"
+
+sendtocluster "put tunable sc_analyze_required 1" > /dev/null
+out=$(run "create index t6b on t6(b)" 2>&1)
+if [ $? -eq 0 ] || ! echo "$out" | grep -q "Cannot analyze table t6: .*maxwt"; then
+    echo "FAIL: maxwt 1: required CREATE INDEX should fail: $out"
+    exit 1
+fi
+echo "ok: maxwt 1: required CREATE INDEX failed instead of hanging"
+
+sendtocluster "put tunable sc_analyze_required 0" > /dev/null
+sendtocluster "exec procedure sys.cmd.send('maxwt $maxwt')" > /dev/null
+
 echo "SUCCESS"
 exit 0

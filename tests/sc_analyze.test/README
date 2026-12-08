@@ -14,6 +14,8 @@ Covers:
   - DROP INDEX does not resurrect statistics
   - the analyze_new_indexes tunable disables the behavior
   - a full REBUILD, which has no schema-change plan, analyzes every index
+  - with maxwt 1 the analyze is skipped, since its commit would need a second
+    block-processor thread
   - with sc_analyze_required, a schema change fails if the analyze cannot
     run; without it, the schema change proceeds without stats
   - with stats for a new unselective index, the planner keeps using the
