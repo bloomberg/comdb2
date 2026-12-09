@@ -494,7 +494,10 @@ enum RECOVER_DEADLOCK_FLAGS {
     RECOVER_DEADLOCK_PAGELOCKS_ONLY = 0x00000008
 };
 
-enum CURTRAN_FLAGS { CURTRAN_RECOVERY = 0x00000001 };
+enum CURTRAN_FLAGS {
+    CURTRAN_RECOVERY = 0x00000001,
+    CURTRAN_NO_RELOCK = 0x00000002 /* don't re-take table locks (the caller held none) */
+};
 
 /* Raw stats, kept on a per origin machine basis.  Please don't add any other data
  * type above `svc_time' as this allows us to easily sum it and diff it in a
@@ -3539,6 +3542,8 @@ int recover_deadlock_flags(bdb_state_type *, struct sqlclntstate *,
                            struct bdb_cursor_ifn *, int sleepms,
                            const char *func, int line, uint32_t flags);
 #define recover_deadlock(state, clnt, cur, sleepms) recover_deadlock_flags(state, clnt, cur, sleepms, __func__, __LINE__, RECOVER_DEADLOCK_PTRACE)
+int recover_deadlock_wait(bdb_state_type *, struct sqlclntstate *, int (*fn)(void *), void *arg, int *fnrc,
+                          const char *func, int line);
 int pause_pagelock_cursors(void *arg);
 int count_pagelock_cursors(void *arg);
 int compare_indexes(const char *table, FILE *out);

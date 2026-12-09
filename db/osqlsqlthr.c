@@ -86,7 +86,7 @@ static int check_osql_capacity(struct sql_thread *thd);
 
 static int osql_begin(struct sqlclntstate *clnt, int type, int keep_rqid);
 static int osql_end(struct sqlclntstate *clnt);
-static int osql_wait(struct sqlclntstate *clnt);
+static int osql_wait(struct sqlclntstate *clnt, int release);
 
 static int osql_sock_restart(struct sqlclntstate *clnt, int maxretries, int keep_session, int is_final);
 
@@ -387,7 +387,20 @@ static int osql_end(struct sqlclntstate *clnt)
     return osql_end_net(clnt);
 }
 
-static int osql_wait(struct sqlclntstate *clnt)
+struct commit_wait {
+    osqlstate_t *osql;
+    int timeout;
+    errstat_t *err;
+};
+
+static int commit_wait(void *arg)
+{
+    struct commit_wait *w = arg;
+    return osql_chkboard_wait_commitrc(w->osql->rqid, w->osql->uuid, w->timeout, w->err);
+}
+
+/* release: the curtran's table locks are already freed, so release it for the wait */
+static int osql_wait(struct sqlclntstate *clnt, int release)
 {
     int timeout;
     osqlstate_t *osql = &clnt->osql;
@@ -407,7 +420,14 @@ static int osql_wait(struct sqlclntstate *clnt)
 
     // return osql_chkboard_wait_commitrc(osql->rqid, osql->uuid, timeout, err);
     int startms = comdb2_time_epochms();
-    int rc = osql_chkboard_wait_commitrc(osql->rqid, osql->uuid, timeout, err);
+    /* Release the curtran (and bdb readlock) while the master works.  A commit needs no
+     * curtran, so the master's reply decides the outcome even if re-taking it fails. */
+    struct commit_wait w = {.osql = osql, .timeout = timeout, .err = err};
+    int rc;
+    if (release)
+        recover_deadlock_wait(thedb->bdb_env, clnt, commit_wait, &w, &rc, __func__, __LINE__);
+    else
+        rc = osql_chkboard_wait_commitrc(osql->rqid, osql->uuid, timeout, err);
     int endms = comdb2_time_epochms();
     if (gbl_debug_disttxn_trace) {
         uuidstr_t us;
@@ -1211,7 +1231,7 @@ retry:
             /*cheap_stack_trace();*/
             abort();
         }
-        rc = osql_wait(clnt);
+        rc = osql_wait(clnt, 1);
         if (rc) {
             rcout = SQLITE_CLIENT_CHANGENODE;
             logmsg(LOGMSG_ERROR, "%s line %d setting rcout to (%d) from %d\n", 
@@ -1469,7 +1489,7 @@ int osql_sock_abort(struct sqlclntstate *clnt, int type)
             rcout = SQLITE_INTERNAL;
         }
 
-        rc = osql_wait(clnt);
+        rc = osql_wait(clnt, 0);
         if (rc)
             logmsg(LOGMSG_WARN, "%s: osql_wait rc %d\n", __func__, rc);
 
