@@ -180,12 +180,12 @@ static void do_type_checks(struct sqlclntstate *clnt, sqlite3_stmt *stmt,
            equivalent data types for the column.
         */
         if (gbl_warn_on_equiv_type_mismatch == 0 &&
-            ((strcmp(oldtype, "text") == 0 && strncmp(newtype, "char", 4) == 0) ||    // text vs char[N]
-             (strcmp(oldtype, "integer") == 0 && strcmp(newtype, "int") == 0))) {     // integer vs int
+            ((strcasecmp(oldtype, "text") == 0 && strncasecmp(newtype, "char", 4) == 0) ||    // text vs char[N]
+             (strcasecmp(oldtype, "integer") == 0 && strcasecmp(newtype, "int") == 0))) {     // integer vs int
             continue;
         }
 
-        if (strcmp(newtype, oldtype) != 0) {
+        if (strcasecmp(newtype, oldtype) != 0) {
             strbuf_appendf(newtypes, "%s%s %s", typesep,
                            stmt_column_name(stmt, i), newtype);
             strbuf_appendf(oldtypes, "%s%s %s", typesep,
