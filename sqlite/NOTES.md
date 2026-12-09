@@ -379,10 +379,6 @@ I started tracking this when I got to more important files (`where.c`,
 
 - **TODO**: Implement `sqlite3BtreeIsEmpty()` in `db/sqlglue.c` without a recorded seek, so `OP_IfEmpty` can skip empty inner tables of 3+-way joins and empty EXCEPT/INTERSECT left-hand sides; the stub always answers "not empty".
 
-- **TODO**: Fix INSERT and UPDATE code generation for tables that `need_index_checks_for_upsert()` rejects (no upsert, no REPLACE, no partial or expression index). 3.51 builds the table record at the end of `sqlite3GenerateConstraintChecks()`, after our early return, and `sqlite3CompleteInsertion()` reads `aRegIdx[i]` after an index loop that our guard skips, so `OP_Insert` gets an unset register (gcc: "`i` may be used uninitialized" in RelWithDebInfo).
-
-- **TODO**: Check whether gcc's "`pDest` may be used uninitialized" warning in `OP_Column` (`vdbe.c`, RelWithDebInfo) is real.
-
 - **TODO**: Add a test to `tests/nextsequence.test` that checks `831363a46` hasn't regressed. That commit stopped the comparison opcodes from cutting `Mem.flags` down to u16. If they do it again, this reproducer from its commit message asserts in `sqlite3VdbeSerialType()` on a Debug build:
 
   ```sql
