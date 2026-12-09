@@ -2485,9 +2485,6 @@ void sqlite3GenerateConstraintChecks(
     }
   }
 
-#if defined(SQLITE_BUILDING_FOR_COMDB2)
-  if( need_index_checks_for_upsert(pTab, pUpsert, overrideError, 0) ){
-#endif /* defined(SQLITE_BUILDING_FOR_COMDB2) */
   /* Test all UNIQUE constraints by creating entries for each UNIQUE
   ** index and making sure that duplicate entries do not already exist.
   ** Compute the revised record entries for indices as we go.
@@ -2806,9 +2803,6 @@ void sqlite3GenerateConstraintChecks(
       upsertIpkReturn = 0;
     }
   }
-#if defined(SQLITE_BUILDING_FOR_COMDB2)
-  }
-#endif /* defined(SQLITE_BUILDING_FOR_COMDB2) */
 
   /* If the IPK constraint is a REPLACE, run it last */
   if( ipkTop ){
