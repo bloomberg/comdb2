@@ -84,6 +84,19 @@ can finish cleanly and still break one of these.
   tokens follow the list and fit in a byte. Nothing in the build checks the
   list against SQLite's own order.
 
+- **When upgrading, check the constant that `wherePathSolver()` adds to the
+  cost of a plan that sorts, and set `gbl_sqlite_sorterpenalty`'s default in
+  `db/db_tunables.c` to match.**
+
+  The `sqlsorterpenalty` tunable replaces that constant, so that the query
+  planner's preference for plans that avoid a sort can be tuned. Upstream
+  changes the constant without touching the line we patched, so the merge
+  keeps our tunable and its old default with no conflict. SQLite 3.28 added
+  5 and 3.51 adds 3; with the default still at 5, every plan that sorts cost
+  2 more than 3.51 intends, and `yast`'s `wherelimit3` walked a whole index
+  in ORDER BY order instead of searching another index and sorting a few
+  rows. Nothing fails to build, and only tests that pin a plan notice.
+
 ## Cherry-picked patches
 
 These are patches we cherry-picked that seem to have shifted around or been
