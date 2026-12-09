@@ -2309,6 +2309,10 @@ REGISTER_TUNABLE("debug_net_rd_max_kb",
 REGISTER_TUNABLE("debug_net_resume_read_delay_ms",
                  "Testing: delay resuming a paused read by this many ms, and trace it", TUNABLE_INTEGER,
                  &gbl_debug_net_resume_read_delay_ms, EXPERIMENTAL | INTERNAL, NULL, NULL, NULL, NULL);
+REGISTER_TUNABLE("debug_pmux_reg_eagain",
+                 "Testing: inject faults into each net service's portmux registration. Bitmask: 1 = one EAGAIN "
+                 "writing the reg request, 2 = one partial reply + EAGAIN reading the reply (Default: 0)",
+                 TUNABLE_INTEGER, &gbl_debug_pmux_reg_eagain, EXPERIMENTAL | INTERNAL, NULL, NULL, NULL, NULL);
 
 REGISTER_TUNABLE("online_recovery",
                  "Don't get the bdb-writelock for recovery.  (Default: on)",

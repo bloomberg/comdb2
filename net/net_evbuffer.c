@@ -115,6 +115,7 @@ int gbl_libevent_rte_only = 0;
 /* Testing: override the read-buffer limit (KB), and delay resuming a paused read (ms) */
 int gbl_debug_net_rd_max_kb = 0;
 int gbl_debug_net_resume_read_delay_ms = 0;
+int gbl_debug_pmux_reg_eagain = 0;
 
 extern char gbl_dbname[MAX_DBNAME_LENGTH];
 extern char *gbl_myhostname;
@@ -627,6 +628,8 @@ struct net_info {
     struct evbuffer *unix_buf;
     struct evconnlistener *listener;
     struct policy_info per_net;
+    int debug_reg_eagain_done;       /* debug_pmux_reg_eagain: write-side injected */
+    int debug_reg_reply_eagain_done; /* debug_pmux_reg_eagain: read-side injected */
 };
 
 static struct net_info *net_info_new(netinfo_type *netinfo_ptr)
@@ -3556,8 +3559,17 @@ static void unix_reg_reply(int fd, short what, void *data)
     int rc;
     size_t len;
     char *res = NULL;
+    int inject = (gbl_debug_pmux_reg_eagain & 2) && !n->debug_reg_reply_eagain_done;
     errno = 0;
     while ((rc = evbuffer_read(buf, fd, 1)) == 1) {
+        if (inject) {
+            /* Testing: pretend only part of the reply has arrived */
+            n->debug_reg_reply_eagain_done = 1;
+            logmsg(LOGMSG_USER, "%s: svc:%s injecting partial reply + EAGAIN\n", __func__, n->service);
+            rc = -1;
+            errno = EAGAIN;
+            break;
+        }
         if ((res = evbuffer_readln(buf, &len, EVBUFFER_EOL_ANY)) != NULL)
             break;
         if ((len = evbuffer_get_length(buf)) > sizeof("65535")) {
@@ -3568,12 +3580,15 @@ static void unix_reg_reply(int fd, short what, void *data)
         }
     }
     if (res == NULL) {
-        if (rc <= 0) {
-            if (errno != EAGAIN && errno != EWOULDBLOCK) {
-                logmsgperror("unix_reg_reply:evbuffer_read");
-                reopen_unix(fd, n);
-            }
+        if (rc <= 0 && errno != EAGAIN && errno != EWOULDBLOCK) {
+            logmsgperror("unix_reg_reply:evbuffer_read");
+            reopen_unix(fd, n);
+            return;
         }
+        /* Spurious wakeup or partial reply: this is a one-shot event, so we
+         * must re-arm it.  Otherwise registration stalls forever with
+         * unix_buf set and no unix_ev, and pmux can't route to us. */
+        event_base_once(base, fd, EV_READ | EV_TIMEOUT, unix_reg_reply, n, &one_sec);
         return;
     }
     if (process_reg_reply(res, n, fd) != 0) {
@@ -3602,12 +3617,24 @@ static void unix_reg(int fd, short what, void *data)
     }
     errno = 0;
     struct evbuffer *buf = n->unix_buf;
-    int rc = evbuffer_write(buf, fd);
+    int rc;
+    if ((gbl_debug_pmux_reg_eagain & 1) && !n->debug_reg_eagain_done) {
+        /* Testing: pretend the socket wasn't writable yet */
+        n->debug_reg_eagain_done = 1;
+        logmsg(LOGMSG_USER, "%s: svc:%s injecting EAGAIN\n", __func__, n->service);
+        rc = -1;
+        errno = EAGAIN;
+    } else {
+        rc = evbuffer_write(buf, fd);
+    }
     if (rc <= 0) {
         if (errno != EAGAIN && errno != EWOULDBLOCK) {
             logmsgperror("unix_reg:evbuffer_write");
             reopen_unix(fd, n);
+            return;
         }
+        /* one-shot event: re-arm or registration stalls forever */
+        event_base_once(base, fd, EV_WRITE | EV_TIMEOUT, unix_reg, n, &one_sec);
         return;
     }
     if (evbuffer_get_length(buf) == 0) {

@@ -1,0 +1,108 @@
+#!/usr/bin/env bash
+bash -n "$0" || exit 1
+
+# Regression test: the portmux registration of a net service is a chain of
+# one-shot events (unix_connect -> unix_reg -> unix_reg_reply).  If the write
+# or the reply read hit EAGAIN (spurious wakeup, or a partial reply), the
+# event was not re-armed: the service stayed half-registered (unix_buf set,
+# unix_ev NULL) for the life of the process.  Nothing was logged, the TCP
+# listener and outbound connections still worked, but every pmux 'rte'
+# connection failed - replication peers dialing in, and SQL clients using
+# allow_pmux_route.
+#
+# debug_pmux_reg_eagain injects the faults (bitmask):
+#   1 - one EAGAIN while writing the "reg" request
+#   2 - one partial reply + EAGAIN while reading pmux's reply
+# Each mode is tested on a fresh start of the database.
+
+dbnm=pmuxregrearm
+pmuxport=5136
+bindpath=/tmp/pmux.regrearm.$$.socket
+lrl=$TESTDIR/${dbnm}/${dbnm}.lrl
+log=$TESTDIR/${dbnm}.log
+export CDB2_DISABLE_SOCKPOOL=1
+
+cleanup() {
+    [[ -n "$dbpid" ]] && kill -9 $dbpid 2>/dev/null
+    [[ -n "$pmuxpid" ]] && kill -9 $pmuxpid 2>/dev/null
+    rm -f $bindpath
+}
+trap cleanup EXIT
+
+failexit() {
+    echo "FAILED: $1"
+    echo "---- db log ----"
+    tail -100 $log
+    exit 1
+}
+
+# Direct: ask pmux for the port, then connect to the TCP listener.
+# This works even when the unix registration is stuck.
+cp $DBDIR/comdb2db.cfg $DBDIR/direct.cfg
+echo "comdb2_config:portmuxport=$pmuxport" >> $DBDIR/direct.cfg
+echo 'comdb2_config:allow_pmux_route:false' >> $DBDIR/direct.cfg
+
+# Routed: pmux 'rte' hands the fd to the db over its unix registration.
+# This is what fails when the registration is stuck.
+cp $DBDIR/comdb2db.cfg $DBDIR/route.cfg
+echo "comdb2_config:portmuxport=$pmuxport" >> $DBDIR/route.cfg
+echo 'comdb2_config:allow_pmux_route:true' >> $DBDIR/route.cfg
+
+# Our own pmux, so the test controls registration end to end
+${PMUX_EXE} -f -b $bindpath -p $pmuxport -r 20040:20049 &
+pmuxpid=$!
+sleep 1
+
+${COMDB2_EXE} ${dbnm} --create --dir $TESTDIR/${dbnm} \
+    --tunable "portmux_bind_path $bindpath" --tunable "portmux_port $pmuxport" >/dev/null 2>&1 \
+    || failexit "create"
+cp $lrl $lrl.orig
+
+run_mode() {
+    local mode=$1 expect=$2
+    echo "=== debug_pmux_reg_eagain $mode"
+
+    cp $lrl.orig $lrl
+    echo "debug_pmux_reg_eagain $mode" >> $lrl
+    ${COMDB2_EXE} ${dbnm} --lrl $lrl > $log 2>&1 &
+    dbpid=$!
+
+    # Wait for the db to come up (direct path)
+    local up=0
+    for i in $(seq 1 60); do
+        if cdb2sql --cdb2cfg $DBDIR/direct.cfg $dbnm --host localhost "select 1" >/dev/null 2>&1; then
+            up=1
+            break
+        fi
+        sleep 1
+    done
+    [[ $up -eq 1 ]] || failexit "mode $mode: db did not come up"
+
+    # The symptom: a connection routed through pmux must work.  Allow a few
+    # seconds for the re-armed events (they also carry a 1s timeout).
+    local routed=0 out
+    for i in $(seq 1 10); do
+        if out=$(cdb2sql --cdb2cfg $DBDIR/route.cfg $dbnm --host localhost "select 'routed' as r" 2>&1) &&
+           [[ "$out" == *"r='routed'"* ]]; then
+            routed=1
+            break
+        fi
+        sleep 1
+    done
+    [[ $routed -eq 1 ]] || failexit "mode $mode: routed connection through pmux failed: $out"
+
+    # Make sure the fault was actually injected, otherwise this proves nothing
+    grep -q "$expect" $log || failexit "mode $mode: fault not injected ('$expect')"
+    grep -q "process_reg_reply: svc:replication accepting on unix socket" $log \
+        || failexit "mode $mode: replication service never completed pmux registration"
+
+    kill -9 $dbpid
+    wait $dbpid 2>/dev/null
+    dbpid=
+}
+
+run_mode 1 "unix_reg: svc:replication injecting EAGAIN"
+run_mode 2 "unix_reg_reply: svc:replication injecting partial reply"
+
+echo "Success"
+exit 0
