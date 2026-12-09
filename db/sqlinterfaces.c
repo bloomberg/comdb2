@@ -2695,22 +2695,22 @@ int typestr_to_type(const char *ctype)
 {
     if (ctype == NULL)
         return SQLITE_TEXT;
-    if ((strcmp("smallint", ctype) == 0) || (strcmp("int", ctype) == 0) ||
-        (strcmp("largeint", ctype) == 0) || (strcmp("integer", ctype) == 0) ||
-        (strcmp("bigint", ctype) == 0))
+    if ((strcasecmp("smallint", ctype) == 0) || (strcasecmp("int", ctype) == 0) ||
+        (strcasecmp("largeint", ctype) == 0) || (strcasecmp("integer", ctype) == 0) ||
+        (strcasecmp("bigint", ctype) == 0))
         return SQLITE_INTEGER;
-    else if ((strcmp("smallfloat", ctype) == 0) ||
-             (strcmp("float", ctype) == 0) ||
-             (strcmp("double", ctype) == 0))
+    else if ((strcasecmp("smallfloat", ctype) == 0) ||
+             (strcasecmp("float", ctype) == 0) ||
+             (strcasecmp("double", ctype) == 0))
         return SQLITE_FLOAT;
-    else if ((strncmp("char", ctype, 4) == 0) ||
-             (strncmp("varchar", ctype, 4) == 0))
+    else if ((strncasecmp("char", ctype, 4) == 0) ||
+             (strncasecmp("varchar", ctype, 4) == 0))
         return SQLITE_TEXT;
-    else if (strncmp("blob", ctype, 4) == 0)
+    else if (strncasecmp("blob", ctype, 4) == 0)
         return SQLITE_BLOB;
-    else if (strncmp("datetimeus", ctype, 9) == 0)
+    else if (strncasecmp("datetimeus", ctype, 9) == 0)
         return SQLITE_DATETIMEUS;
-    else if (strncmp("datetime", ctype, 8) == 0)
+    else if (strncasecmp("datetime", ctype, 8) == 0)
         return SQLITE_DATETIME;
     else if (strstr(ctype, "year") || strstr(ctype, "month"))
         return SQLITE_INTERVAL_YM;
