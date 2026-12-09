@@ -1,2 +1,3 @@
 simpleauth
 enable_bulk_import 1
+foreign_db_resolve_local 1
