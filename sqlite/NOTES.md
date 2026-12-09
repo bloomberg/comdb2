@@ -1236,6 +1236,32 @@ with and once without `-DSQLITE_BUILDING_FOR_COMDB2`.
   that an earlier lookup already deleted, because two index lookups can return
   the same row.
 
+- **DECISION**: `numericType()` returns 0 ("not numeric") for comdb2 datetime
+  and interval values.
+
+  Our block at the top of `OP_Add` and the other arithmetic opcodes handles
+  the comdb2 type pairs it knows, such as interval plus interval. Any other
+  pair, such as an interval plus a plain number (`ym + 1`), falls through to
+  SQLite's generic arithmetic, which calls `numericType()` on each operand.
+  3.28's version returned 0 for any value that was neither a number nor a
+  string, so the generic code fell back to floating point, and our patched
+  `sqlite3VdbeRealValue()` converted the interval. 3.51's version asserts that
+  such a value is a string or blob, so the server aborted. Without asserts it
+  would have parsed the interval's memory as a string.
+
+  We patch `numericType()` rather than adding another branch to our block,
+  because that is how we already teach SQLite's value helpers about our types
+  (`sqlite3VdbeRealValue()`, `sqlite3VdbeIntValue()`, `sqlite3MemCompare()`),
+  and the result is exactly 3.28's behaviour. The arithmetic opcodes are the
+  only callers.
+
+  3.51 also dropped the last step of the floating-point path, where 3.28
+  turned a whole result back into an integer when neither operand was real.
+  So `intds + 1` came back as `2.000000`. The comdb2 block after the
+  arithmetic in `OP_Add` now puts that step back when one operand is a
+  datetime or interval. Together with the `numericType()` change, this gives
+  3.28's results.
+
 ### `sqlite/src/vdbeaux.c`
 
 - **DECISION**: Move `sqlite3VdbeSerialType()` and `sqlite3VdbeSerialPut()`
