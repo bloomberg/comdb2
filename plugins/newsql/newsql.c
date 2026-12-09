@@ -274,18 +274,37 @@ static struct query_effects *newsql_get_query_effects(struct sqlclntstate *clnt)
                                                                                \
     sql_response.effects = &effects;
 
-#define _has_features(clnt, sql_response)                                      \
-    CDB2ServerFeatures features[10];                                           \
-    int n_features = 0;                                                        \
-    struct newsql_appdata *appdata = clnt->appdata;                            \
-    if (appdata->send_intrans_response == 0) {                                 \
-        features[n_features] = CDB2_SERVER_FEATURES__SKIP_INTRANS_RESULTS;     \
-        n_features++;                                                          \
-    }                                                                          \
-                                                                               \
-    if (n_features) {                                                          \
-        sql_response.n_features = n_features;                                  \
-        sql_response.features = features;                                      \
+/* Is this the reply to a begin that fixed no state? Snapshot and serializable
+   transactions take their snapshot at begin (or at its AS OF time), so starting
+   them again later would read from a different point. Chunked transactions
+   commit chunks during a statement, so resending one could apply them twice. */
+static int newsql_begin_is_resumable(struct sqlclntstate *clnt)
+{
+    if (clnt->ctrl_sqlengine != SQLENG_STRT_STATE)
+        return 0;
+    if (clnt->dbtran.mode == TRANLEVEL_SNAPISOL || clnt->dbtran.mode == TRANLEVEL_SERIAL)
+        return 0;
+    if (clnt->dbtran.maxchunksize)
+        return 0;
+    return !clnt->is_asof_snapshot && !clnt->modsnap_in_progress;
+}
+
+#define _has_features(clnt, sql_response)                                                                              \
+    CDB2ServerFeatures features[10];                                                                                   \
+    int n_features = 0;                                                                                                \
+    struct newsql_appdata *appdata = clnt->appdata;                                                                    \
+    if (appdata->send_intrans_response == 0) {                                                                         \
+        features[n_features] = CDB2_SERVER_FEATURES__SKIP_INTRANS_RESULTS;                                             \
+        n_features++;                                                                                                  \
+    }                                                                                                                  \
+    if (newsql_begin_is_resumable(clnt)) {                                                                             \
+        features[n_features] = CDB2_SERVER_FEATURES__RESUMABLE_BEGIN;                                                  \
+        n_features++;                                                                                                  \
+    }                                                                                                                  \
+                                                                                                                       \
+    if (n_features) {                                                                                                  \
+        sql_response.n_features = n_features;                                                                          \
+        sql_response.features = features;                                                                              \
     }
 
 #define _has_snapshot(clnt, sql_response)                                                                              \
@@ -2986,6 +3005,8 @@ static const char *feature_str(CDB2ServerFeatures f) {
     switch (f) {
         case CDB2_SERVER_FEATURES__SKIP_INTRANS_RESULTS:
             return "SKIP_INTRANS_RESULTS";
+        case CDB2_SERVER_FEATURES__RESUMABLE_BEGIN:
+            return "RESUMABLE_BEGIN";
         default:
             return "???";
     };

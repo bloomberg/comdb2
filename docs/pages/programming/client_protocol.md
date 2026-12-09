@@ -373,6 +373,7 @@ enum ResponseType {
 
 enum CDB2ServerFeatures {
     SKIP_INTRANS_RESULTS = 1;
+    RESUMABLE_BEGIN      = 2;
 }
 
 message CDB2_DBINFORESPONSE {
@@ -429,7 +430,7 @@ message CDB2_SQLRESPONSE {
 | effects| This has the information of rows inserted/deleted/updated/selected for the transaction.
 | snapshot_info| The snapshot info sent by server, this is required when retry is done in HA transaction
 | row_id|  in case of retry, this is used to identify the rows which need to be discarded (skip_rows in query)
-|features | This can tell client about features supported in comdb2
+|features | This can tell client about features supported in comdb2. `SKIP_INTRANS_RESULTS`: the server won't send results for writes inside the transaction. `RESUMABLE_BEGIN`: sent with the response to a begin statement when that begin fixed no state, such as a snapshot (see [High Availability Implementation](#high-availability-implementation)).
 
 
 The first response from server contains information about column names. The response type for the first response is COLUMN_NAMES.
@@ -657,5 +658,6 @@ To handle disconnects from server in case of no client transaction the client ca
 
 For sql statements inside client transaction, the client saves every protobuf it sends to the server after begin statement.
 * If the disconnect happens at the start of transaction just after begin statement but before getting snapshot info from server, the client can restart the transaction again by resending begin statement.
+* Without snapshot info (a transaction not in High Availability mode), a disconnect normally fails the transaction. The exception is a disconnect on the first statement after begin, when the server marked the response to begin with the `RESUMABLE_BEGIN` feature. The server sets it only when the begin fixed no state: the transaction isn't snapshot, serializable or chunked, and the begin had no `AS OF` time. Such a transaction has done nothing yet, so the client can send a new begin on a new connection, with a new cnonce and retry 0, and then send the statement there. If the begin response didn't have `RESUMABLE_BEGIN`, or a statement after begin had already been sent, the client must fail the transaction: restarting it could read from a later snapshot, lose a statement's work, or apply committed chunks twice.
 * If the disconnect happens in the middle of transaction, the client can restart the transaction by sending begin statement with same cnonce, snapshot info of transaction (which it got from server) and retry value which is one more than its previous value. After begin statement, the client resends all but the last statement protobufs that it had previously sent in transaction and then sends last statement with retry value same as begin statement and skip_rows as the number of rows it had already read from that statement. The client can then continue with the transaction by sending rest of the statements with same retry number as was used in begin statement.
 * If the disconnect happens at the time of commit, the client first tries to resend commit, with same cnonce, if client gets successful response with CDB2_EFFECTS then that means the transaction has already committed. However, if client gets an error from server, then the client can restart the transaction like the previous case.

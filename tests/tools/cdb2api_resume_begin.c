@@ -131,6 +131,97 @@ static int commit_send_fails(void)
     return failed;
 }
 
+static int read_committed_resumes(void)
+{
+    int failed = 0;
+    cdb2_hndl_tp *hndl = open_hndl();
+    assert(run(hndl, "set transaction read committed") == 0);
+    assert(run(hndl, "begin") == 0);
+
+    set_fail_read(1);
+    long long val = select_ll(hndl, "select 6");
+    printf("%s: select returned %lld\n", __func__, val);
+    failed |= val != 6;
+
+    failed |= run(hndl, "insert into resume_begin values (6)") != 0;
+    failed |= run(hndl, "commit") != 0;
+    cdb2_close(hndl);
+
+    long long cnt = count_id(6);
+    printf("%s: committed rows %lld\n", __func__, cnt);
+    failed |= cnt != 1;
+    return failed;
+}
+
+/* Snapshot transactions take their snapshot at begin, or at its AS OF time.
+ * Starting one again on a new connection would read from a later point, so
+ * the server doesn't mark the begin resumable and the drop fails it. */
+static int snapshot_not_resumed(const char *begin, int id)
+{
+    int failed = 0;
+    cdb2_hndl_tp *hndl = open_hndl();
+    assert(run(hndl, "set transaction snapshot isolation") == 0);
+    assert(run(hndl, begin) == 0);
+
+    set_fail_read(1);
+    int rc = cdb2_run_statement(hndl, "select 1");
+    printf("%s '%s': select rc %d (%s)\n", __func__, begin, rc, cdb2_errstr(hndl));
+    failed |= rc != CDB2ERR_TRAN_IO_ERROR;
+
+    char sql[64];
+    snprintf(sql, sizeof(sql), "insert into resume_begin values (%d)", id);
+    run(hndl, sql);
+    rc = run(hndl, "commit");
+    failed |= rc != CDB2ERR_TRAN_IO_ERROR;
+    cdb2_close(hndl);
+
+    long long cnt = count_id(id);
+    printf("%s '%s': committed rows %lld\n", __func__, begin, cnt);
+    failed |= cnt != 0;
+    return failed;
+}
+
+static int snapshot_as_of_not_resumed(void)
+{
+    cdb2_hndl_tp *hndl = open_hndl();
+    char now[64] = {0};
+    int rc = cdb2_run_statement(hndl, "select cast(now() as text)");
+    assert(rc == 0);
+    while (cdb2_next_record(hndl) == CDB2_OK)
+        snprintf(now, sizeof(now), "%s", (char *)cdb2_column_value(hndl, 0));
+    cdb2_close(hndl);
+
+    char begin[128];
+    snprintf(begin, sizeof(begin), "begin transaction as of datetime %s", now);
+    return snapshot_not_resumed(begin, 8);
+}
+
+/* A chunked transaction commits chunks while a statement runs. If the
+ * statement's reply is lost after some chunks committed, resending it would
+ * apply them twice, so the server doesn't mark the begin resumable. */
+static int chunk_not_resumed(void)
+{
+    int failed = 0;
+    cdb2_hndl_tp *hndl = NULL;
+    int rc = cdb2_open(&hndl, db, "default", CDB2_READ_INTRANS_RESULTS);
+    assert(rc == 0);
+    assert(run(hndl, "set transaction chunk 2") == 0);
+    assert(run(hndl, "begin") == 0);
+
+    set_fail_read(1);
+    rc = cdb2_run_statement(hndl, "insert into resume_begin select 9 from generate_series(1, 6)");
+    printf("%s: insert rc %d (%s)\n", __func__, rc, cdb2_errstr(hndl));
+    failed |= rc != CDB2ERR_TRAN_IO_ERROR;
+    run(hndl, "commit");
+    cdb2_close(hndl);
+
+    /* Chunks committed before the reply was lost stay; none may be doubled. */
+    long long cnt = count_id(9);
+    printf("%s: committed rows %lld\n", __func__, cnt);
+    failed |= cnt > 6;
+    return failed;
+}
+
 /* Once a statement has run, losing the connection still fails the
  * transaction: restarting it would drop that statement's work. */
 static int later_stmt_fails(void)
@@ -178,6 +269,10 @@ int main(int argc, char **argv)
     failed |= first_stmt_send_fails();
     failed |= commit_send_fails();
     failed |= later_stmt_fails();
+    failed |= read_committed_resumes();
+    failed |= snapshot_not_resumed("begin", 7);
+    failed |= snapshot_as_of_not_resumed();
+    failed |= chunk_not_resumed();
 
     setup = open_hndl();
     assert(run(setup, "drop table resume_begin") == 0);
