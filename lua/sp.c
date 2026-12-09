@@ -1090,25 +1090,25 @@ static void new_col_info(SP sp, int ntypes)
 static int sqlite_str_to_type(const char *ctype)
 {
     if (ctype == NULL) return SQLITE_TEXT;
-    if ((strcmp("smallint", ctype) == 0) || (strcmp("int", ctype) == 0) ||
-        (strcmp("largeint", ctype) == 0))
+    if ((strcasecmp("smallint", ctype) == 0) || (strcasecmp("int", ctype) == 0) ||
+        (strcasecmp("largeint", ctype) == 0))
         return SQLITE_INTEGER;
-    else if ((strcmp("smallfloat", ctype) == 0) ||
-             (strcmp("float", ctype) == 0))
+    else if ((strcasecmp("smallfloat", ctype) == 0) ||
+             (strcasecmp("float", ctype) == 0))
         return SQLITE_FLOAT;
-    else if (strncmp("char", ctype, 4) == 0)
+    else if (strncasecmp("char", ctype, 4) == 0)
         return SQLITE_TEXT;
-    else if (strncmp("blob", ctype, 4) == 0)
+    else if (strncasecmp("blob", ctype, 4) == 0)
         return SQLITE_BLOB;
-    else if (strncmp("datetime", ctype, 8) == 0)
+    else if (strncasecmp("datetime", ctype, 8) == 0)
         return SQLITE_DATETIME;
-    else if (strncmp("datetimeus", ctype, 8) == 0)
+    else if (strncasecmp("datetimeus", ctype, 8) == 0)
         return SQLITE_DATETIMEUS;
     else if (strstr(ctype, "year"))
         return SQLITE_INTERVAL_YM;
     else if (strstr(ctype, "day"))
         return SQLITE_INTERVAL_DS;
-    else if (strncmp("deci", ctype, 4) == 0)
+    else if (strncasecmp("deci", ctype, 4) == 0)
         return SQLITE_DECIMAL;
     else {
         return SQLITE_TEXT;
