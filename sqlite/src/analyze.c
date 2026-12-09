@@ -1647,7 +1647,7 @@ static void analyzeOneTable(
       assert( sqlite3NoTempsInRange(pParse, regEq, regCol+nCol) );
 
 #if defined(SQLITE_BUILDING_FOR_COMDB2)
-      if( bAnalyzeEmpty ){
+      if( bAnalyzeEmpty || pIdx->pPartIdxWhere ){
         addrRewind = sqlite3VdbeAddOp1(v, OP_Rewind, iIdxCur);
         VdbeCoverage(v);
       }
@@ -1684,7 +1684,7 @@ static void analyzeOneTable(
       sqlite3VdbeAddOp2(v, OP_Goto, 1, addrNext); /* P1==1 for end-of-loop */
       sqlite3VdbeJumpHere(v, addrIsNull);
 #if defined(SQLITE_BUILDING_FOR_COMDB2)
-      if( bAnalyzeEmpty ){
+      if( bAnalyzeEmpty || pIdx->pPartIdxWhere ){
         sqlite3VdbeJumpHere(v, addrRewind);
       }
 #endif /* defined(SQLITE_BUILDING_FOR_COMDB2) */
