@@ -334,7 +334,7 @@ REGISTER_TUNABLE("debug_disable_waitdie_deadlock_detection", "Disable waitdie de
 REGISTER_TUNABLE(
     "debug_remote_2pc_fault",
     "Remote 2pc schema change faults, comma-separated: fail_prepare, fail_commit, fail_commit_wait, "
-    "fail_coordinator_commit, fail_finalize, exit_before_prepare, exit_before_voted, commit_during_upgrade, "
+    "fail_coordinator_commit, fail_finalize, exit_before_prepare, exit_after_give_up, commit_during_upgrade, "
     "sleep_before_lock:MS, fail_redo_finalize[:N], resumed_lock_desired[:N]; off clears them.  (Default: off)",
     TUNABLE_STRING, &gbl_debug_remote_2pc_fault, EXPERIMENTAL | INTERNAL, NULL, NULL, debug_remote_2pc_fault_update,
     NULL);

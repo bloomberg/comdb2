@@ -10040,7 +10040,7 @@ uint8_t *osqlcomm_scl_put_key(struct sc_list *scl, uint8_t *p_buf,
     return p_buf;
 }
 
-/* 2pc config after the scs: magic, role, may_vote, voted, strings (length incl. NUL, 0 for NULL) */
+/* 2pc config after the scs: magic, role, may_vote, strings (length incl. NUL, 0 for NULL) */
 #define SCL_2PC_MAGIC 0x32504353 /* "2PCS" */
 #define SCL_STR_SIZE(str) (sizeof(int) + ((str) ? strlen(str) + 1 : 0))
 #define PUTS(str)                                                                                                      \
@@ -10067,7 +10067,7 @@ int osqlcomm_scl_2pc_size(struct sc_list *scl)
     sc_list_2pc_t *d = scl->dist;
     if (!d)
         return 0;
-    return 4 * sizeof(int) + SCL_STR_SIZE(d->dist_txnid) + SCL_STR_SIZE(d->coordinator_dbname) +
+    return 3 * sizeof(int) + SCL_STR_SIZE(d->dist_txnid) + SCL_STR_SIZE(d->coordinator_dbname) +
            SCL_STR_SIZE(d->coordinator_tier);
 }
 
@@ -10077,7 +10077,6 @@ static uint8_t *scl_2pc_put(sc_list_2pc_t *d, uint8_t *p_buf, const uint8_t *p_b
     PUTI(magic);
     PUTI(d->is_coordinator);
     PUTI(d->may_vote);
-    PUTI(d->voted);
     PUTS(d->dist_txnid);
     PUTS(d->coordinator_dbname);
     PUTS(d->coordinator_tier);
@@ -10098,7 +10097,6 @@ static const uint8_t *scl_2pc_get(sc_list_2pc_t **pd, const uint8_t *p_buf, cons
         return NULL;
     GETI(d->is_coordinator);
     GETI(d->may_vote);
-    GETI(d->voted);
     GETS(d->dist_txnid);
     GETS(d->coordinator_dbname);
     GETS(d->coordinator_tier);

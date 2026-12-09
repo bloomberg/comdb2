@@ -871,6 +871,16 @@ static void process_disttxn(struct newsql_appdata_evbuffer *appdata, CDB2DISTTXN
         }
         rcode = participant_propagated(disttxn->disttxn->txnid, disttxn->disttxn->name, disttxn->disttxn->tier);
         break;
+
+    /* Resumed ddl participant master asks me (coordinator master) for the outcome; the answer is the rcode */
+    case (CDB2_DIST__RESOLVE):
+        if (!disttxn->disttxn->name || !disttxn->disttxn->tier || disttxn->disttxn->async) {
+            logmsg(LOGMSG_ERROR, "%s: disttxn resolve missing name or tier, or async\n", __func__);
+            rcode = -1;
+            goto sendresponse;
+        }
+        rcode = participant_resolve(disttxn->disttxn->txnid, disttxn->disttxn->name, disttxn->disttxn->tier);
+        break;
     }
 
 sendresponse:

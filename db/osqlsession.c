@@ -814,22 +814,19 @@ done:
     return rc;
 }
 
-/* mark the 2pc sc_list of uuid may_vote (and voted); no prepared txn may hold the sc_list */
-int osql_sc_list_mark(uuid_t uuid, int voted)
+/* mark the 2pc sc_list of uuid may_vote; no prepared txn may hold the sc_list */
+int osql_sc_list_mark_may_vote(uuid_t uuid)
 {
     sc_list_t scl = {0};
     int rc = sc_list_2pc_get(uuid, NULL, &scl);
     if (rc == 0) {
         scl.dist->may_vote = 1;
-        if (voted)
-            scl.dist->voted = 1;
         rc = _write_sc_list(&scl);
     }
     sc_list_free(&scl);
     if (rc) {
         uuidstr_t us;
-        logmsg(LOGMSG_ERROR, "%s: failed to mark 2pc sc list %s%s\n", __func__, comdb2uuidstr(uuid, us),
-               voted ? " voted" : "");
+        logmsg(LOGMSG_ERROR, "%s: failed to mark 2pc sc list %s may_vote\n", __func__, comdb2uuidstr(uuid, us));
     }
     return rc;
 }
