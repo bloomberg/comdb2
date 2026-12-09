@@ -253,7 +253,7 @@ I started tracking this when I got to more important files (`where.c`,
 ## Upstream Bugs
 
 - **Link error**: `os_unix.c` calls `unixDescribeShm()` whenever `SQLITE_DEBUG` is defined, but defines it only without `SQLITE_OMIT_WAL`, so our build fails to link; we guard the call under `SQLITE_BUILDING_FOR_COMDB2` (unfixed as of 3.53.4 and trunk on 2026-10-01).
-- **Compile-time warning**: `expr.c` declares `pCol` in `sqlite3ExprCodeGetColumnOfTable()` unconditionally but uses it only without `SQLITE_OMIT_GENERATED_COLUMNS`, so our build warns "unused variable" (unfixed in trunk on 2026-09-30).
+- **Compile-time warning**: `expr.c` declares `pCol` in `sqlite3ExprCodeGetColumnOfTable()` unconditionally but uses it only without `SQLITE_OMIT_GENERATED_COLUMNS`, so our build warns "unused variable", which fails the RelWithDebInfo build because it adds `-Werror`; we skip the declaration when both `SQLITE_BUILDING_FOR_COMDB2` and `SQLITE_OMIT_GENERATED_COLUMNS` are defined (unfixed as of 3.55.0 and trunk on 2026-12-09).
 
 ## TODO
 
@@ -378,12 +378,6 @@ I started tracking this when I got to more important files (`where.c`,
 - **TODO**: Port comdb2's json1.c changes to `src/json.c`: `jsonAppendSqlValue` for comdb2 types (datetime, interval, decimal), inf/nan number parsing, and `access_flag` on the `json_each`/`json_tree` modules; cson keeps its private json1.c until it is rewritten.
 
 - **TODO**: Implement `sqlite3BtreeIsEmpty()` in `db/sqlglue.c` without a recorded seek, so `OP_IfEmpty` can skip empty inner tables of 3+-way joins and empty EXCEPT/INTERSECT left-hand sides; the stub always answers "not empty".
-
-- **TODO**: Fix INSERT and UPDATE code generation for tables that `need_index_checks_for_upsert()` rejects (no upsert, no REPLACE, no partial or expression index). 3.51 builds the table record at the end of `sqlite3GenerateConstraintChecks()`, after our early return, and `sqlite3CompleteInsertion()` reads `aRegIdx[i]` after an index loop that our guard skips, so `OP_Insert` gets an unset register (gcc: "`i` may be used uninitialized" in RelWithDebInfo).
-
-- **TODO**: Remove our `need_index_checks_for_upsert()` guard around the unique-index loop in `sqlite3GenerateConstraintChecks()` once `tests/upsert.test` and the partial and expression index tests cover it. It repeats the early-return check at the top of the function, and gcc warns that `ix` may be used uninitialized in RelWithDebInfo.
-
-- **TODO**: Check whether gcc's "`pDest` may be used uninitialized" warning in `OP_Column` (`vdbe.c`, RelWithDebInfo) is real.
 
 - **TODO**: Add a test to `tests/nextsequence.test` that checks `831363a46` hasn't regressed. That commit stopped the comparison opcodes from cutting `Mem.flags` down to u16. If they do it again, this reproducer from its commit message asserts in `sqlite3VdbeSerialType()` on a Debug build:
 
