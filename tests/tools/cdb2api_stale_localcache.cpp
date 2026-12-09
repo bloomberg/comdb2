@@ -39,7 +39,9 @@ int main(int argc, char **argv)
     if (conf)
         cdb2_set_comdb2db_config(conf);
 
-    set_fail_sockpool(-1); /* keep connections out of the external sockpool */
+    /* Keep connections out of the external sockpool. set_fail_sockpool() would
+     * also bypass the local cache under test. */
+    cdb2_disable_sockpool();
     set_local_connections_limit(10);
 
     /* First query: cache miss, connection goes into local cache on close */
