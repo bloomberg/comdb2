@@ -8876,6 +8876,16 @@ static int sqlite3LockStmtTables_int(sqlite3_stmt *pStmt, int after_recovery)
         dups = 1;
         prev = iTable;
 
+        /* Recovery holds no schema lock: lock the table by name before finding it, or a schema
+         * change finishing in between could free the dbtable we found */
+        const char *tblname;
+        if (after_recovery && (tblname = get_sqlite_tblname(thd, iTable)) &&
+            (rc = bdb_lock_tablename_read_fromlid(thedb->bdb_env, tblname,
+                                                  bdb_get_lid_from_cursortran(clnt->dbtran.cursor_tran))) != 0) {
+            logmsg(LOGMSG_ERROR, "%s lock %s returns %d\n", __func__, tblname, rc);
+            return rc;
+        }
+
         db = get_sqlite_db(thd, iTable, NULL);
 
         if (!db) {
