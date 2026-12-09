@@ -456,6 +456,11 @@ until the tree builds.
   `db/sqlglue.c` and `sqliteInt.h` include it, but check the include paths,
   since `berkdb/dbinc/btree.h` also exists.
 
+- [ ] Make RelWithDebInfo the default build type again in the top-level
+  `CMakeLists.txt`, as on main. This branch defaults to Debug so that CI,
+  which passes no build type, keeps running SQLite's asserts during the
+  upgrade. RelWithDebInfo still builds when asked for.
+
 ## Observations and Decisions
 
 ### General
