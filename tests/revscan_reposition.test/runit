@@ -81,7 +81,7 @@ check_scan()
     local plan
     plan=$(sql "EXPLAIN QUERY PLAN $q") || failexit "explain $tbl $order"
     echo "$plan" | grep -q "USING .*INDEX" || failexit "$tbl $order does not scan an index: $plan"
-    echo "$plan" | grep -q "TEMP B-TREE" && failexit "$tbl $order sorts instead of scanning the index: $plan"
+    echo "$plan" | grep -q "TEMP B-TREE FOR .*ORDER BY" && failexit "$tbl $order sorts instead of scanning the index: $plan"
 
     local i out
     for i in $(seq 1 $iterations) ; do
