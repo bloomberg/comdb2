@@ -721,7 +721,10 @@ static int trans_wait_for_seqnum_int(void *bdb_handle, struct dbenv *dbenv,
         if (adaptive) {
             int is_final = iq->sorese ? iq->sorese->is_final : 0;
             iq->timeoutms = -1;
-            rc = bdb_wait_for_seqnum_from_all_int(bdb_handle, (seqnum_type *)ss, &iq->timeoutms, is_final);
+            rc = bdb_wait_for_seqnum_from_all_int(bdb_handle, (seqnum_type *)ss, &iq->timeoutms, is_final, 1);
+        } else if (iq->sc_pending && iq->sorese && iq->sorese->is_participant && iq->sorese->dist_txnid) {
+            /* a participant's prepared schema change: replicants don't ack it over udp */
+            rc = bdb_wait_for_seqnum_from_all_no_udp_count(bdb_handle, (seqnum_type *)ss);
         } else if (timeoutms == -1)
             rc = bdb_wait_for_seqnum_from_all(bdb_handle, (seqnum_type *)ss);
         else

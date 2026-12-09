@@ -1,0 +1,164 @@
+#!/usr/bin/env bash
+bash -n "$0" || exit 1
+set -x
+
+# A distributed (2pc) schema change where the source db is a participant: the
+# source writes a prepare holding the schema lock, then a dist_commit.
+# Replicants don't ack such a commit over udp.  A clustered physical replicant
+# of the source waits on that dist_commit when it applies it; no udp is lost,
+# so it must not count those waits as missed udp acks, or warn about them.
+
+DBNAME=$1
+[[ -z "$DBNAME" ]] && { echo "Usage: $0 <dbname>"; exit 1; }
+[[ -z "$CLUSTER" ]] && { echo "Test only suitable for a clustered setup"; exit 0; }
+
+COPYCOMDB2_EXE=${COPYCOMDB2_EXE:-${BUILDDIR}/db/copycomdb2}
+COMDB2AR_EXE=${COMDB2AR_EXE:-${BUILDDIR}/tools/comdb2ar/comdb2ar}
+COPY="comdb2ar=${COMDB2AR_EXE} ${COPYCOMDB2_EXE}"
+DESTDB=${TESTCASE}dest${TESTID}
+DEST_DBDIR=${SECONDARY_DBDIR}/${DESTDB}
+REP_ENV_VARS="${DBDIR}/replicant_env_vars"
+C_SQL="${CDB2SQL_EXE} ${CDB2_OPTIONS} --tabs ${DBNAME} default"
+# The physical replicant's source: the participant
+SRC=${SECONDARY_DBNAME}
+SRC_DIR=${SECONDARY_DBDIR}
+SRC_OPTS=${SECONDARY_CDB2_OPTIONS}
+SQL="${CDB2SQL_EXE} ${SRC_OPTS} --tabs ${SRC} default"
+MSG="udp acks from"
+TIER=prod
+nodes=(${CLUSTER})
+first=${nodes[0]}
+
+function cleanup
+{
+    for node in ${CLUSTER}; do
+        ssh -n ${node} "kill -9 \$(cat ${DEST_DBDIR}/${DESTDB}.pid) 2>/dev/null"
+    done
+}
+
+function fail
+{
+    echo "FAIL: $1"
+    grep "$MSG" ${TESTDIR}/logs/${DESTDB}.*.db
+    cleanup
+    exit 1
+}
+
+function physql
+{
+    ${CDB2SQL_EXE} ${CDB2_OPTIONS} --tabs --host $1 ${DESTDB} "$2"
+}
+
+function nwarnings
+{
+    cat ${TESTDIR}/logs/${DESTDB}.*.db | grep -c "$MSG"
+}
+
+# Each db finds the other, for 2pc
+cluster_line=$(head -n 1 ${DBDIR}/comdb2db.cfg)
+echo "s1${cluster_line}" >> ${DBDIR}/comdb2db.cfg
+echo "${cluster_line}" >> ${SECONDARY_DBDIR}/comdb2db.cfg
+
+# Either db may coordinate a 2pc transaction the other takes part in
+for pair in "${DBNAME}|${CDB2_OPTIONS}" "${SECONDARY_DBNAME}|${SECONDARY_CDB2_OPTIONS}"; do
+    IFS='|' read -r db opts <<< "$pair"
+    for coord in ${DBNAME} ${SECONDARY_DBNAME}; do
+        for node in ${CLUSTER}; do
+            ${CDB2SQL_EXE} -admin ${opts} ${db} --host ${node} \
+                "exec procedure sys.cmd.send('allow-coordinator ${coord}/${TIER}')" > /dev/null ||
+                fail "allow-coordinator ${coord} on ${db}@${node} failed"
+        done
+    done
+done
+
+# Source: no registry tables, so make the physrep stored procedures trivial
+master=$(${SQL} "select host from comdb2_cluster where is_master='Y'")
+${CDB2SQL_EXE} ${SRC_OPTS} --host ${master} ${SRC} "create procedure 'sys.physrep.register_replicant' version '1' {
+local function main(dbname, node, lsn)
+    local rs = db:exec(\"select 0 as tier, '\" .. db:getdbname() .. \"' as dbname, host from comdb2_cluster\")
+    rs:emit()
+end}" || fail "could not override register_replicant"
+for sp in reset_nodes update_registry keepalive keepalive_v2; do
+    ${CDB2SQL_EXE} ${SRC_OPTS} --host ${master} ${SRC} \
+        "create procedure 'sys.physrep.${sp}' version '1' { local function main() end }" || fail "could not override ${sp}"
+done
+${SQL} "create table t(a int)" || fail "create table failed"
+
+# Physical replicant cluster of the source on the same nodes
+ssh -n ${first} "mkdir -p ${DEST_DBDIR} && ${COPY} -x ${COMDB2_EXE} -H ${DESTDB} \
+    -y @$(echo ${CLUSTER} | tr ' ' ',') ${SRC_DIR}/${SRC}.lrl ${DEST_DBDIR} ${DEST_DBDIR}" || fail "copycomdb2 failed"
+ssh ${first} "sed -i '/cluster nodes/d' ${DEST_DBDIR}/${DESTDB}.lrl && cat >> ${DEST_DBDIR}/${DESTDB}.lrl" <<EOF
+cluster nodes ${CLUSTER}
+forbid_remote_admin 0
+setattr UDP_DROP_WARN_TIME 5
+setattr UDP_DROP_DELTA_THRESHOLD 2
+EOF
+if [[ -n "$PMUXPORT" ]]; then
+    ssh -n ${first} "echo 'portmux_port $PMUXPORT' >> ${DEST_DBDIR}/${DESTDB}.lrl"
+fi
+for node in ${nodes[@]:1}; do
+    ssh -n ${first} "${COPY} -x ${COMDB2_EXE} ${DEST_DBDIR}/${DESTDB}.lrl ${node}:" || fail "copy to ${node} failed"
+done
+for node in ${CLUSTER}; do
+    ssh -n ${node} "source ${REP_ENV_VARS} 2>/dev/null; ${COMDB2_EXE} ${DESTDB} --lrl ${DEST_DBDIR}/${DESTDB}.lrl \
+        --pidfile ${DEST_DBDIR}/${DESTDB}.pid" > ${TESTDIR}/logs/${DESTDB}.${node}.db 2>&1 &
+done
+for node in ${CLUSTER}; do
+    for ((i = 0; i < 120; i++)); do
+        [[ "$(physql ${node} 'select 1' 2>/dev/null)" == "1" ]] && break
+        sleep 1
+    done
+done
+pmaster=$(physql ${first} "select host from comdb2_cluster where is_master='Y'")
+preplicant=$(physql ${first} "select host from comdb2_cluster where is_master='N' limit 1")
+[[ -n "$pmaster" && -n "$preplicant" ]] || fail "physical replicant cluster did not come up"
+
+function catch_up
+{
+    ${SQL} "insert into t values(1)" > /dev/null
+    local rows=$(${SQL} "select count(*) from t")
+    for ((i = 0; i < 120; i++)); do
+        [[ "$(physql ${pmaster} 'select count(*) from t')" == "$rows" ]] && return
+        sleep 1
+    done
+    fail "physical replicant did not catch up"
+}
+
+# Plain commits first: no warnings
+for ((n = 0; n < 10; n++)); do
+    ${SQL} "insert into t values(1)" > /dev/null
+    sleep 1
+done
+catch_up
+sleep 8
+[[ $(nwarnings) -eq 0 ]] || fail "warned about missed udp acks on plain commits"
+
+# The primary coordinates, the source takes part: the source prepares
+# holding the schema lock, then writes a dist_commit
+for ((n = 0; n < 8; n++)); do
+    ${C_SQL} "create table d(a int unique) partitioned by columns(a) on (${DBNAME}, ${SRC})" ||
+        fail "distributed create failed"
+    ${SQL} "select count(*) from d" > /dev/null || fail "distributed create did not reach the source"
+    ${C_SQL} "drop table d" || fail "distributed drop failed"
+    sleep 1
+done
+catch_up
+sleep 8
+[[ $(nwarnings) -eq 0 ]] || fail "warned about missed udp acks on distributed schema changes while no udp was lost"
+# Nor does the participant itself: its replicants don't ack its dist_commit
+# over udp either
+cat ${TESTDIR}/logs/${SRC}.*.db | grep "$MSG" && fail "participant warned about missed udp acks on distributed schema changes"
+
+# The counting works in this setup: a replicant that drops all its udp is
+# reported
+physql ${preplicant} "exec procedure sys.cmd.send('bdb setattr RAND_UDP_FAILS 100')" > /dev/null ||
+    fail "could not set RAND_UDP_FAILS on ${preplicant}"
+for ((n = 0; n < 20; n++)); do
+    ${SQL} "insert into t values(1)" > /dev/null
+    sleep 1
+done
+physql ${preplicant} "exec procedure sys.cmd.send('bdb setattr RAND_UDP_FAILS 0')" > /dev/null
+grep -q "$MSG ${preplicant}:" ${TESTDIR}/logs/${DESTDB}.*.db || fail "no warning while ${preplicant} dropped all udp"
+
+cleanup
+echo "Success"

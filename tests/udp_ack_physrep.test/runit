@@ -1,0 +1,148 @@
+#!/usr/bin/env bash
+bash -n "$0" || exit 1
+set -x
+
+# A clustered physical replicant's master waits for its replicants on every
+# commit record it applies, including the earlier steps of a multi-step
+# (rowlocks) transaction.  Replicants ack only a transaction's last step over
+# udp, so those waits end on the tcp backup ack.  No udp is lost: the master
+# must not count those waits as missed udp acks, or warn about them.  The same
+# goes for schema changes, whose commits hold the schema lock.  It must
+# still warn when a replicant really drops the udp acks for final commits.
+
+DBNAME=$1
+[[ -z "$DBNAME" ]] && { echo "Usage: $0 <dbname>"; exit 1; }
+[[ -z "$CLUSTER" ]] && { echo "Test only suitable for a clustered setup"; exit 0; }
+
+COPYCOMDB2_EXE=${COPYCOMDB2_EXE:-${BUILDDIR}/db/copycomdb2}
+COMDB2AR_EXE=${COMDB2AR_EXE:-${BUILDDIR}/tools/comdb2ar/comdb2ar}
+# copycomdb2 runs on the nodes over ssh: point it at the built comdb2ar there
+COPY="comdb2ar=${COMDB2AR_EXE} ${COPYCOMDB2_EXE}"
+DESTDB=${TESTCASE}dest${TESTID}
+DEST_DBDIR=${DBDIR}/${DESTDB}
+REP_ENV_VARS="${DBDIR}/replicant_env_vars"
+SQL="${CDB2SQL_EXE} ${CDB2_OPTIONS} --tabs ${DBNAME} default"
+MSG="udp acks from"
+nodes=(${CLUSTER})
+first=${nodes[0]}
+
+function cleanup
+{
+    for node in ${CLUSTER}; do
+        ssh -n ${node} "kill -9 \$(cat ${DEST_DBDIR}/${DESTDB}.pid) 2>/dev/null"
+    done
+}
+
+function fail
+{
+    echo "FAIL: $1"
+    grep "$MSG" ${TESTDIR}/logs/${DESTDB}.*.db
+    cleanup
+    exit 1
+}
+
+function physql
+{
+    ${CDB2SQL_EXE} ${CDB2_OPTIONS} --tabs --host $1 ${DESTDB} "$2"
+}
+
+function nwarnings
+{
+    cat ${TESTDIR}/logs/${DESTDB}.*.db | grep -c "$MSG"
+}
+
+# One writer committing about once a second: each commit waited on alone, and slow
+# enough for the physical replicant, which waits on every step, to keep up
+function load
+{
+    local end=$((SECONDS + $1))
+    while [[ $SECONDS -lt $end ]]; do
+        ${SQL} "insert into t values(1)" > /dev/null
+        sleep 1
+    done
+}
+
+# Source: no registry tables, so make the physrep stored procedures trivial
+master=$(${SQL} "select host from comdb2_cluster where is_master='Y'")
+${CDB2SQL_EXE} ${CDB2_OPTIONS} --host ${master} ${DBNAME} "create procedure 'sys.physrep.register_replicant' version '1' {
+local function main(dbname, node, lsn)
+    local rs = db:exec(\"select 0 as tier, '\" .. db:getdbname() .. \"' as dbname, host from comdb2_cluster\")
+    rs:emit()
+end}" || fail "could not override register_replicant"
+for sp in reset_nodes update_registry keepalive keepalive_v2; do
+    ${CDB2SQL_EXE} ${CDB2_OPTIONS} --host ${master} ${DBNAME} \
+        "create procedure 'sys.physrep.${sp}' version '1' { local function main() end }" || fail "could not override ${sp}"
+done
+${SQL} "create table t(a int)" || fail "create table failed"
+
+# Physical replicant cluster on the same nodes: create it on the first node,
+# make it a cluster, copy it to the others, start it everywhere
+ssh -n ${first} "mkdir -p ${DEST_DBDIR} && ${COPY} -x ${COMDB2_EXE} -H ${DESTDB} \
+    -y @$(echo ${CLUSTER} | tr ' ' ',') ${DBDIR}/${DBNAME}.lrl ${DEST_DBDIR} ${DEST_DBDIR}" || fail "copycomdb2 failed"
+ssh ${first} "sed -i '/cluster nodes/d' ${DEST_DBDIR}/${DESTDB}.lrl && cat >> ${DEST_DBDIR}/${DESTDB}.lrl" <<EOF
+cluster nodes ${CLUSTER}
+forbid_remote_admin 0
+setattr UDP_DROP_WARN_TIME 5
+setattr UDP_DROP_DELTA_THRESHOLD 2
+EOF
+if [[ -n "$PMUXPORT" ]]; then
+    ssh -n ${first} "echo 'portmux_port $PMUXPORT' >> ${DEST_DBDIR}/${DESTDB}.lrl"
+fi
+for node in ${nodes[@]:1}; do
+    ssh -n ${first} "${COPY} -x ${COMDB2_EXE} ${DEST_DBDIR}/${DESTDB}.lrl ${node}:" || fail "copy to ${node} failed"
+done
+for node in ${CLUSTER}; do
+    ssh -n ${node} "source ${REP_ENV_VARS} 2>/dev/null; ${COMDB2_EXE} ${DESTDB} --lrl ${DEST_DBDIR}/${DESTDB}.lrl \
+        --pidfile ${DEST_DBDIR}/${DESTDB}.pid" > ${TESTDIR}/logs/${DESTDB}.${node}.db 2>&1 &
+done
+for node in ${CLUSTER}; do
+    for ((i = 0; i < 120; i++)); do
+        [[ "$(physql ${node} 'select 1' 2>/dev/null)" == "1" ]] && break
+        sleep 1
+    done
+done
+pmaster=$(physql ${first} "select host from comdb2_cluster where is_master='Y'")
+preplicant=$(physql ${first} "select host from comdb2_cluster where is_master='N' limit 1")
+[[ -n "$pmaster" && -n "$preplicant" ]] || fail "physical replicant cluster did not come up"
+
+# Wait until the physical replicant has applied everything the source wrote
+function catch_up
+{
+    local rows=$(${SQL} "select count(*) from t")
+    for ((i = 0; i < 120; i++)); do
+        [[ "$(physql ${pmaster} 'select count(*) from t')" == "$rows" ]] && return
+        sleep 1
+    done
+    fail "physical replicant did not catch up"
+}
+
+# Healthy udp: the physrep master applies multi-step transactions, no warnings
+load 20
+catch_up
+[[ $(nwarnings) -eq 0 ]] || fail "warned about missed udp acks while no udp was lost"
+
+# Schema changes on the source commit holding the schema lock, which replicants
+# don't ack over udp: a procedure change writes two such commits, a table change one
+${SQL} "create table s(a int)" || fail "create table s failed"
+for ((n = 0; n < 6; n++)); do
+    ${SQL} "create procedure p version 'v$n' {local function main() end}" > /dev/null || fail "create procedure failed"
+    ${SQL} "put default procedure p 'v$n'" > /dev/null || fail "put default procedure failed"
+    ${SQL} "alter table s add c$n int" || fail "alter table failed"
+    sleep 1
+done
+${SQL} "insert into t values(1)" > /dev/null
+catch_up
+# Let the last counting window close: the tcp backup acks keep arriving while idle
+sleep 8
+[[ $(nwarnings) -eq 0 ]] || fail "warned about missed udp acks on schema changes while no udp was lost"
+
+# A replicant drops all its udp: final commits lose their udp acks, so the
+# physrep master warns about that replicant
+physql ${preplicant} "exec procedure sys.cmd.send('bdb setattr RAND_UDP_FAILS 100')" > /dev/null ||
+    fail "could not set RAND_UDP_FAILS on ${preplicant}"
+load 20
+physql ${preplicant} "exec procedure sys.cmd.send('bdb setattr RAND_UDP_FAILS 0')" > /dev/null
+grep -q "$MSG ${preplicant}:" ${TESTDIR}/logs/${DESTDB}.*.db || fail "no warning while ${preplicant} dropped all udp"
+
+cleanup
+echo "Success"

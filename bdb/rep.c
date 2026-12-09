@@ -655,6 +655,8 @@ again:
     }
 }
 
+static int wait_for_seqnum_from_room_int(bdb_state_type *bdb_state, seqnum_type *seqnum, int count_udp);
+
 int bdb_sync_cluster(bdb_state_type *bdb_state, int sync_all)
 {
     int rc;
@@ -671,9 +673,9 @@ int bdb_sync_cluster(bdb_state_type *bdb_state, int sync_all)
     /* fill in the lsn part in seqnum */
     get_master_lsn(bdb_state, &(seqnum.lsn));
     if (sync_all) {
-        rc = bdb_wait_for_seqnum_from_all(bdb_state, (seqnum_type *)&seqnum);
+        rc = bdb_wait_for_seqnum_from_all_no_udp_count(bdb_state, (seqnum_type *)&seqnum);
     } else {
-        rc = bdb_wait_for_seqnum_from_room(bdb_state, (seqnum_type *)&seqnum);
+        rc = wait_for_seqnum_from_room_int(bdb_state, (seqnum_type *)&seqnum, 0);
     }
     return rc;
 }
@@ -3061,10 +3063,9 @@ static inline int wait_for_seqnum_remove_node(bdb_state_type *bdb_state, int rc)
  *   Any of the SPECIAL CASES warrants removing that node from the list of nodes
  *   we wait for.  This counts against durability.
  */
-static int bdb_wait_for_seqnum_from_node_int(bdb_state_type *bdb_state,
-                                             seqnum_type *seqnum,
+static int bdb_wait_for_seqnum_from_node_int(bdb_state_type *bdb_state, seqnum_type *seqnum,
                                              struct interned_string *host, int timeoutms, int lineno,
-                                             int fakeincoherent)
+                                             int fakeincoherent, int count_udp)
 {
     int rc, reset_ts = 1, remaining = timeoutms, lock_desired = 0;
     int seqnum_wait_interval = bdb_state->attr->seqnum_wait_interval;
@@ -3180,8 +3181,9 @@ again:
 
     if (bdb_seqnum_compare(bdb_state, &h->seqnum, seqnum) >= 0) {
         /* Count each acked commit once, however many times it waited on this
-         * node, and whether a udp ack covered it; one ack can cover several */
-        if (gbl_udp) {
+         * node, and whether a udp ack covered it; one ack can cover several.
+         * Only waits for commits that replicants ack over udp are counted */
+        if (gbl_udp && count_udp) {
             h->expected_udp_count++;
             if (log_compare(&h->udp_ack_lsn, &seqnum->lsn) >= 0)
                 h->incoming_udp_count++;
@@ -3270,22 +3272,19 @@ int bdb_wait_for_seqnum_from_node(bdb_state_type *bdb_state,
                                   seqnum_type *seqnum, struct interned_string *host)
 {
     int timeoutms = bdb_state->attr->reptimeout * MILLISEC;
-    return bdb_wait_for_seqnum_from_node_int(bdb_state, seqnum, host,
-                                             timeoutms, __LINE__, 0);
+    return bdb_wait_for_seqnum_from_node_int(bdb_state, seqnum, host, timeoutms, __LINE__, 0, 1);
 }
 
 int bdb_wait_for_seqnum_from_node_timeout(bdb_state_type *bdb_state,
                                           seqnum_type *seqnum, struct interned_string *host,
                                           int timeoutms)
 {
-    return bdb_wait_for_seqnum_from_node_int(bdb_state, seqnum, host,
-                                             timeoutms, __LINE__, 0);
+    return bdb_wait_for_seqnum_from_node_int(bdb_state, seqnum, host, timeoutms, __LINE__, 0, 1);
 }
 
 /* inside bdb_commit(), we get a seqnum from the log file,
    then wait for it if we are running with waitforacks set */
-int bdb_wait_for_seqnum_from_room(bdb_state_type *bdb_state,
-                                  seqnum_type *seqnum)
+static int wait_for_seqnum_from_room_int(bdb_state_type *bdb_state, seqnum_type *seqnum, int count_udp)
 {
     int i;
     struct interned_string *nodelist[REPMAX];
@@ -3302,15 +3301,16 @@ int bdb_wait_for_seqnum_from_room(bdb_state_type *bdb_state,
         our_room = (bdb_state->callback->getroom_rtn(
             bdb_state, bdb_state->repinfo->myhost));
 
+    int timeoutms = bdb_state->attr->reptimeout * MILLISEC;
     for (i = 0; i < numnodes; i++) {
         int rc = 0;
         if (bdb_state->callback->getroom_rtn) {
             if ((bdb_state->callback->getroom_rtn(bdb_state, nodelist[i]->str)) ==
                 our_room)
-                rc = bdb_wait_for_seqnum_from_node(bdb_state, seqnum,
-                                                   nodelist[i]);
+                rc = bdb_wait_for_seqnum_from_node_int(bdb_state, seqnum, nodelist[i], timeoutms, __LINE__, 0,
+                                                       count_udp);
         } else {
-            rc = bdb_wait_for_seqnum_from_node(bdb_state, seqnum, nodelist[i]);
+            rc = bdb_wait_for_seqnum_from_node_int(bdb_state, seqnum, nodelist[i], timeoutms, __LINE__, 0, count_udp);
         }
         if (rc)
             logmsg(LOGMSG_DEBUG,
@@ -3319,6 +3319,11 @@ int bdb_wait_for_seqnum_from_room(bdb_state_type *bdb_state,
     }
 
     return 0;
+}
+
+int bdb_wait_for_seqnum_from_room(bdb_state_type *bdb_state, seqnum_type *seqnum)
+{
+    return wait_for_seqnum_from_room_int(bdb_state, seqnum, 1);
 }
 
 static int node_in_list(int node, int list[], int listsz)
@@ -3356,7 +3361,8 @@ int gbl_replicant_retry_on_not_durable = 0;
 int gbl_debug_force_non_durable = 0;
 int gbl_assert_no_schemalk_in_distributed_commit = 0;
 
-int bdb_wait_for_seqnum_from_all_int(bdb_state_type *bdb_state, seqnum_type *seqnum, int *timeoutms, int is_final)
+int bdb_wait_for_seqnum_from_all_int(bdb_state_type *bdb_state, seqnum_type *seqnum, int *timeoutms, int is_final,
+                                     int count_udp)
 {
     int i, now, cntbytes;
     struct interned_string *nodelist[REPMAX];
@@ -3486,8 +3492,8 @@ int bdb_wait_for_seqnum_from_all_int(bdb_state_type *bdb_state, seqnum_type *seq
                 logmsg(LOGMSG_USER, "waiting for initial NEWSEQ from node %s of >= <%s>\n", nodelist[i]->str,
                        lsn_to_str(str, &(seqnum->lsn)));
 
-            rc = bdb_wait_for_seqnum_from_node_int(bdb_state, seqnum,
-                    nodelist[i], 1000, __LINE__, fake_incoherent);
+            rc = bdb_wait_for_seqnum_from_node_int(bdb_state, seqnum, nodelist[i], 1000, __LINE__, fake_incoherent,
+                                                   count_udp);
 
             if (rc == WAIT_SEQNUM_LOCK_DESIRED || bdb_lock_desired(bdb_state)) {
                 logmsg(LOGMSG_ERROR, "%s line %d early exit because lock-is-desired\n", __func__, __LINE__);
@@ -3580,7 +3586,8 @@ got_ack:
                    "waiting for NEWSEQ from node %s of >= <%s> timeout %d\n",
                    nodelist[i]->str, lsn_to_str(str, &(seqnum->lsn)), waitms);
 
-        rc = bdb_wait_for_seqnum_from_node_int(bdb_state, seqnum, nodelist[i], waitms, __LINE__, fake_incoherent);
+        rc = bdb_wait_for_seqnum_from_node_int(bdb_state, seqnum, nodelist[i], waitms, __LINE__, fake_incoherent,
+                                               count_udp);
 
         if (rc == WAIT_SEQNUM_LOCK_DESIRED || bdb_lock_desired(bdb_state)) {
             logmsg(LOGMSG_ERROR, "%s line %d early exit because lock-is-desired\n", __func__, __LINE__);
@@ -3761,19 +3768,28 @@ done_wait:
 int bdb_wait_for_seqnum_from_all(bdb_state_type *bdb_state, seqnum_type *seqnum)
 {
     int timeoutms = bdb_state->attr->reptimeout * MILLISEC;
-    return bdb_wait_for_seqnum_from_all_int(bdb_state, seqnum, &timeoutms, 0);
+    return bdb_wait_for_seqnum_from_all_int(bdb_state, seqnum, &timeoutms, 0, 1);
+}
+
+/* For a wait on a log position that replicants don't ack over udp (a physical
+ * replicant applying every commit record of its source, a cluster sync): wait
+ * the same way, but keep it out of the udp ack counts */
+int bdb_wait_for_seqnum_from_all_no_udp_count(bdb_state_type *bdb_state, seqnum_type *seqnum)
+{
+    int timeoutms = bdb_state->attr->reptimeout * MILLISEC;
+    return bdb_wait_for_seqnum_from_all_int(bdb_state, seqnum, &timeoutms, 0, 0);
 }
 
 int bdb_wait_for_seqnum_from_all_timeout(bdb_state_type *bdb_state, seqnum_type *seqnum, int timeoutms)
 {
-    return bdb_wait_for_seqnum_from_all_int(bdb_state, seqnum, &timeoutms, 0);
+    return bdb_wait_for_seqnum_from_all_int(bdb_state, seqnum, &timeoutms, 0, 1);
 }
 
 int bdb_wait_for_seqnum_from_all_adaptive(bdb_state_type *bdb_state, seqnum_type *seqnum, uint64_t txnsize,
                                           int *timeoutms)
 {
     *timeoutms = -1;
-    return bdb_wait_for_seqnum_from_all_int(bdb_state, seqnum, timeoutms, 0);
+    return bdb_wait_for_seqnum_from_all_int(bdb_state, seqnum, timeoutms, 0, 1);
 }
 
 /*
@@ -3791,19 +3807,19 @@ int bdb_wait_for_seqnum_from_all_newcoh(bdb_state_type *bdb_state,
                                         seqnum_type *seqnum)
 {
     int timeoutms = bdb_state->attr->reptimeout * MILLISEC;
-    return bdb_wait_for_seqnum_from_all_int(bdb_state, seqnum, &timeoutms, 0);
+    return bdb_wait_for_seqnum_from_all_int(bdb_state, seqnum, &timeoutms, 0, 1);
 }
 
 int bdb_wait_for_seqnum_from_all_timeout_newcoh(bdb_state_type *bdb_state, seqnum_type *seqnum, int timeoutms)
 {
-    return bdb_wait_for_seqnum_from_all_int(bdb_state, seqnum, &timeoutms, 0);
+    return bdb_wait_for_seqnum_from_all_int(bdb_state, seqnum, &timeoutms, 0, 1);
 }
 
 int bdb_wait_for_seqnum_from_all_adaptive_newcoh(bdb_state_type *bdb_state, seqnum_type *seqnum, uint64_t txnsize,
                                                  int *timeoutms)
 {
     *timeoutms = -1;
-    return bdb_wait_for_seqnum_from_all_int(bdb_state, seqnum, timeoutms, 0);
+    return bdb_wait_for_seqnum_from_all_int(bdb_state, seqnum, timeoutms, 0, 1);
 }
 
 /* let everyone know what logfile we are currently using */
