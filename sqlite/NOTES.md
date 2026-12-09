@@ -381,8 +381,6 @@ I started tracking this when I got to more important files (`where.c`,
 
 - **TODO**: Fix INSERT and UPDATE code generation for tables that `need_index_checks_for_upsert()` rejects (no upsert, no REPLACE, no partial or expression index). 3.51 builds the table record at the end of `sqlite3GenerateConstraintChecks()`, after our early return, and `sqlite3CompleteInsertion()` reads `aRegIdx[i]` after an index loop that our guard skips, so `OP_Insert` gets an unset register (gcc: "`i` may be used uninitialized" in RelWithDebInfo).
 
-- **TODO**: Remove our `need_index_checks_for_upsert()` guard around the unique-index loop in `sqlite3GenerateConstraintChecks()` once `tests/upsert.test` and the partial and expression index tests cover it. It repeats the early-return check at the top of the function, and gcc warns that `ix` may be used uninitialized in RelWithDebInfo.
-
 - **TODO**: Check whether gcc's "`pDest` may be used uninitialized" warning in `OP_Column` (`vdbe.c`, RelWithDebInfo) is real.
 
 - **TODO**: Add a test to `tests/nextsequence.test` that checks `831363a46` hasn't regressed. That commit stopped the comparison opcodes from cutting `Mem.flags` down to u16. If they do it again, this reproducer from its commit message asserts in `sqlite3VdbeSerialType()` on a Debug build:
