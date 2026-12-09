@@ -98,8 +98,11 @@ static int restore_cursor_at_genid(DB *db, DBC **cdata,
     key.data = &genid;
     key.size = sizeof(unsigned long long);
     rc = c->c_get(c, &key, &dta, DB_SET_RANGE);
-    if (rc)
+    if (rc) {
+        free(dta.data);
+        c->c_close(c);
         return rc;
+    }
 
     /* back up to something <= the original - it's ok for us to go over the same
      * records twice */
@@ -881,8 +884,11 @@ static int bdb_verify_key(verify_common_t *par, int ix, unsigned int lid)
                             rc = par->add_blob_buffer_callback(
                                 blob_buf, dbt_blob_data.data,
                                 dbt_blob_data.size, blobno);
-                            if (rc)
+                            if (rc) {
+                                free(dbt_blob_data.data);
+                                cblob->c_close(cblob);
                                 goto done;
+                            }
                         }
 
                         free(dbt_blob_data.data);
@@ -1044,6 +1050,11 @@ static int bdb_verify_key(verify_common_t *par, int ix, unsigned int lid)
         }
 
 next_key:
+    /* Error paths above skip the data cursor's close */
+    if (cdata) {
+        cdata->c_close(cdata);
+        cdata = NULL;
+    }
         dbt_old_key.size = dbt_key.size;
         memcpy(dbt_old_key.data, dbt_key.data, dbt_key.size);
 
@@ -1054,6 +1065,7 @@ next_key:
         locprint(par, "!ix %d first rc %d", ix, rc);
     }
     rc = ckey->c_close(ckey);
+    ckey = NULL;
     if (rc) {
         par->verify_status = 1;
         locprint(par, "!%016llx ix %d close cursor rc %d", genid, ix, rc);
@@ -1062,7 +1074,10 @@ next_key:
     logmsg(LOGMSG_DEBUG, "%p:%s Exiting ix=%d, delta=%dms, items=%d\n",
            (void *)pthread_self(), __func__, ix, now - atstart, items);
 done:
-
+    if (cdata)
+        cdata->c_close(cdata);
+    if (ckey)
+        ckey->c_close(ckey);
     return rc;
 }
 
