@@ -660,6 +660,12 @@ static u16 numericType(Mem *pMem){
     testcase( pMem->flags & MEM_IntReal );
     return pMem->flags & (MEM_Int|MEM_Real|MEM_IntReal|MEM_Null);
   }
+#if defined(SQLITE_BUILDING_FOR_COMDB2)
+  /* A datetime or interval is neither a number nor a string. Reporting it as
+     non-numeric sends the arithmetic opcodes to sqlite3VdbeRealValue(), which
+     knows how to convert it. */
+  if( pMem->flags & (MEM_Datetime|MEM_Interval) ) return 0;
+#endif /* defined(SQLITE_BUILDING_FOR_COMDB2) */
   assert( pMem->flags & (MEM_Str|MEM_Blob) );
   testcase( pMem->flags & MEM_Str );
   testcase( pMem->flags & MEM_Blob );
