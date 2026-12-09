@@ -2837,8 +2837,8 @@ REGISTER_TUNABLE("principal_authz_cache_enabled",
 REGISTER_TUNABLE("iam_usermetric_verbosity", "IAM user metric verbosity [Default: 0 (off)]", TUNABLE_INTEGER,
                  &gbl_iam_verbosity, 0, NULL, NULL, NULL, NULL);
 
-REGISTER_TUNABLE("iam_decision_history", "Enable IAM decision history [Default: 1 (on)]", TUNABLE_INTEGER,
-                 &gbl_iam_decision_history, 1, NULL, NULL, NULL, NULL);
+REGISTER_TUNABLE("iam_decision_history", "Enable IAM decision history [Default: on]", TUNABLE_BOOLEAN,
+                 &gbl_iam_decision_history, NOARG, NULL, NULL, NULL, NULL);
 
 REGISTER_TUNABLE("iam_drop_raw_metrics", "Drop raw IAM metrics and keep only pre-aggregated data (Default: off)",
                  TUNABLE_BOOLEAN, &gbl_iam_drop_raw_metrics, NOARG, NULL, NULL, NULL, NULL);
