@@ -1236,7 +1236,6 @@ typedef enum {
 
 int __txn_is_prepared_unresolved(DB_ENV *, const char *dist_txnid);
 /* hooks for prepared schema changes, set by the application */
-extern void (*__txn_upgrade_saw_prepare)(const char *dist_txnid);
 extern void (*__txn_debug_upgrade_ddl_commit)(const char *dist_txnid);
 extern void (*__txn_abort_recovered_cb)(const char *dist_txnid);
 

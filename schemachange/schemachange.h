@@ -448,8 +448,7 @@ typedef struct llog_scdone {
 /* 2pc configuration of a distributed schema change, saved for its resume */
 typedef struct sc_list_2pc {
     int is_coordinator;
-    int may_vote; /* participant: unset means it never voted yes */
-    int voted;    /* participant: it prepared, so it may have voted yes */
+    int may_vote; /* participant: unset means it never voted yes; set, it may have, so its resume resolves */
     char *dist_txnid;
     char *coordinator_dbname; /* participant: its coordinator */
     char *coordinator_tier;

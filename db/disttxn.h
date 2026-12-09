@@ -27,7 +27,7 @@ extern char *gbl_debug_remote_2pc_fault;
 extern int gbl_coordinator_block_until_durable;
 extern int gbl_debug_sleep_ddl_before_lock_ms;
 extern int gbl_debug_exit_participant_before_ddl_prepare;
-extern int gbl_debug_exit_participant_before_voted;
+extern int gbl_debug_exit_participant_after_give_up;
 extern int gbl_debug_fail_2pc_redo_finalize;
 
 /* gbl_debug_fail_ddl_prepare: the debug_remote_2pc_fault failure mode */
@@ -51,7 +51,8 @@ enum {
     NO_DIST_TABLE = 4,
     LOCK_DESIRED = 5,
     ALL_PREPARED = 6,
-    TIMED_OUT = 7
+    TIMED_OUT = 7,
+    IS_PENDING = 8 /* participant_resolve: no outcome yet, ask again */
 };
 
 /* This coordinator records participant information; is_ddl for a schema change */
@@ -62,6 +63,10 @@ int dispatch_participants(const char *dist_txnid);
 
 /* This coordinator records that a participant has prepared successfully */
 int participant_prepared(const char *dist_txnid, const char *dbname, const char *tier, const char *master);
+
+/* This coordinator answers a resumed ddl participant: HAS_COMMITTED, HAS_ABORTED or IS_PENDING.  A yes vote
+ * already counted is kept; a participant whose yes was not counted aborts the dist-txn. */
+int participant_resolve(const char *dist_txnid, const char *dbname, const char *tier);
 
 /* This coordinator processes a participant's 'i-have-propagated' message */
 int participant_propagated(const char *dist_txnid, const char *dbname, const char *tier);
@@ -124,11 +129,8 @@ int participant_wait(const char *dist_txnid, const char *coordinator_name, const
 int participant_wait_ddl(const char *dist_txnid, const char *coordinator_name, const char *coordinator_tier,
                          const char *coordinator_master);
 
-/* resumed participant asks the coordinator: HAS_COMMITTED, HAS_ABORTED or LOCK_DESIRED */
+/* resumed participant resolves with the coordinator: HAS_COMMITTED, HAS_ABORTED or LOCK_DESIRED */
 int participant_wait_resumed_ddl(const char *dist_txnid, const char *coordinator_name, const char *coordinator_tier);
-
-/* resumed participant withdraws a vote it may have cast; 0 if the coordinator's master processed it */
-int participant_withdraw_ddl_vote(const char *dist_txnid, const char *coordinator_name, const char *coordinator_tier);
 
 /* a prepared schema change's commit failed: stop heartbeating it */
 void participant_ddl_commit_failed(const char *dist_txnid);
@@ -150,11 +152,6 @@ int coordinator_aborted(const char *dist_txnid);
 
 /* Return 1 if dist_txnid is prepared and not yet committed or aborted */
 int disttxn_is_prepared(const char *dist_txnid);
-
-/* this process saw a prepare record for dist_txnid, so it may have voted yes */
-void disttxn_ddl_note_prepared(const char *dist_txnid);
-int disttxn_ddl_was_prepared(const char *dist_txnid);
-void disttxn_ddl_forget_prepared(const char *dist_txnid);
 
 /* This participant processes a cordinator's commit */
 int coordinator_committed(const char *dist_txnid);

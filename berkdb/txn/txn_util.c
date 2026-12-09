@@ -1431,9 +1431,6 @@ static inline void __free_prepared_txn(DB_ENV *dbenv, DB_TXN_PREPARED *p)
 	__os_free(dbenv, p);
 }
 
-/* told of each prepared schema change an upgrade aborts: it may have voted */
-void (*__txn_upgrade_saw_prepare)(const char *dist_txnid) = NULL;
-
 /* debug: deliver a coordinator commit while a schema change is being aborted */
 void (*__txn_debug_upgrade_ddl_commit)(const char *dist_txnid) = NULL;
 
@@ -1485,11 +1482,8 @@ static int __upgrade_prepared_txn(DB_ENV *dbenv, DB_LOGC *logc, DB_TXN_PREPARED 
 	osql_blkseq_register_cnonce(p->blkseq_key.data, p->blkseq_key.size);
 
 	/* aborted by __txn_upgrade_all_prepared */
-	if (prepare->lflags & DB_TXN_SCHEMA_LOCK) {
+	if (prepare->lflags & DB_TXN_SCHEMA_LOCK)
 		F_SET(p, DB_DIST_SCHEMA_ABORT);
-		if (__txn_upgrade_saw_prepare)
-			__txn_upgrade_saw_prepare(p->dist_txnid);
-	}
 
 	if (prepare->lflags & DB_TXN_DIST_UPD_SHADOWS) {
 		F_SET(p, DB_DIST_UPDSHADOWS);

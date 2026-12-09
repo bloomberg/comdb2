@@ -2983,8 +2983,6 @@ static int disttxn_ddl_vote(struct ireq *iq, tran_type *parent_trans, void *bske
                                    ERR_NOT_DURABLE, ERR_BLOCK_FAILED, "Prepare was not durable");
             return -1;
         }
-        /* from here it may vote yes: a resume asks the coordinator rather than abort */
-        disttxn_ddl_note_prepared(dist_txnid);
         /* statements naming its tables wait for the decision */
         iq->disttxn_ddl_pending = disttxn_ddl_pending_begin(iq->sc_pending, dist_txnid, iq->sorese->coordinator_dbname);
         /* hidden as pending: system tables may read the table list again */
@@ -6143,17 +6141,15 @@ add_blkseq:
                         unlock_schema_lk();
                         iq->sc_locked = 0;
                     }
-                    /* a prepared participant gave up: its abort restored the sc_list; keep that it voted */
+                    /* a prepared participant gave up: its abort restored the sc_list, marked may_vote before the
+                     * finalize; its resume resolves with the coordinator */
                     if (dist_ddl_abort > 0) {
-                        if (gbl_debug_exit_participant_before_voted) {
-                            /* the abort is durable, the voted mark is not */
+                        if (gbl_debug_exit_participant_after_give_up) {
                             thedb->bdb_env->dbenv->log_flush(thedb->bdb_env->dbenv, NULL);
-                            logmsg(LOGMSG_FATAL,
-                                   "%s exiting participant before keeping that %s voted on debug tunable\n", __func__,
-                                   iq->sorese->dist_txnid);
+                            logmsg(LOGMSG_FATAL, "%s exiting participant after giving up %s on debug tunable\n",
+                                   __func__, iq->sorese->dist_txnid);
                             _exit(1);
                         }
-                        osql_sc_list_mark(iq->scs_uuid, 1);
                         disttxn_ddl_keep_for_resume(iq);
                     }
                     if (iq->sc_logical_tran) {
@@ -6196,9 +6192,6 @@ add_blkseq:
                     /* decided: waiting statements can prepare again */
                     disttxn_ddl_pending_end(iq->disttxn_ddl_pending);
                     iq->disttxn_ddl_pending = NULL;
-                    /* final unless kept for a resume, which may still ask */
-                    if (dist_ddl && iq->sorese->is_participant && !iq->disttxn_ddl_resume)
-                        disttxn_ddl_forget_prepared(iq->sorese->dist_txnid);
                 } else {
                     /* TODO: Prevent 2pc txns from running in serializable isolation, as that
                      * would require holding the commit-lock in write mode long-term.  */

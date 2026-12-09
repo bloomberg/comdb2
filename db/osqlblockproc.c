@@ -1631,7 +1631,7 @@ static int bplog_2pc_schemachange_lock(struct ireq *iq)
     }
 
     /* mark the sc_list before finalizing: unmarked, it never voted yes */
-    if (iq->sorese->is_participant && osql_sc_list_mark(iq->scs_uuid, 0)) {
+    if (iq->sorese->is_participant && osql_sc_list_mark_may_vote(iq->scs_uuid)) {
         /* fail as a lock timeout does: back out without the lock */
         unlock_schema_lk();
         errstat_set_rcstrf(&iq->errstat, ERR_SC, "failed to save distributed schema change");
@@ -2011,10 +2011,8 @@ static int _resume_sc_multiddl_txn_finalize(struct ireq *iq, int downgraded)
      * resume_sc_multiddl_txn_finalize_thd or resume_sc_tpt_finalize_thd) does
      * its own backend_thread_event(COMDB2_THR_EVENT_DONE) around this call,
      * so it is not repeated here. */
-    if (iq->sc_resume_2pc) {
+    if (iq->sc_resume_2pc)
         sc_2pc_resume_done(iq->scs_uuid);
-        disttxn_ddl_forget_prepared(iq->sc_resume_2pc->dist_txnid);
-    }
     sc_list_2pc_free(iq->sc_resume_2pc);
     free(iq);
     return 0;
@@ -2233,28 +2231,16 @@ static void *resume_2pc_participant_thd(void *arg)
         rc = LOCK_DESIRED;
         goto done;
     }
-    /* a prepare record (seen, or kept as voted) means it may have voted; keep that past this process */
-    if (dist->may_vote && !dist->voted && disttxn_ddl_was_prepared(dist->dist_txnid)) {
-        if (osql_sc_list_mark(scl->uuid, 1))
-            logmsg(LOGMSG_ERROR, "%s uuid %s: failed to keep that 2pc schema change %s voted\n", __func__, us,
-                   dist->dist_txnid);
-        dist->voted = 1;
-    }
     if (!dist->may_vote) {
         /* never voted, so the coordinator cannot have committed */
         logmsg(LOGMSG_WARN, "%s: 2pc schema change %s never voted, aborting it\n", __func__, dist->dist_txnid);
         disttxn_ddl_resume_aborted(dist);
         rc = HAS_ABORTED;
-    } else if (!dist->voted &&
-               participant_withdraw_ddl_vote(dist->dist_txnid, dist->coordinator_dbname, dist->coordinator_tier)) {
-        /* an aborted prepare leaves no evidence, so it may have voted yes: withdraw the vote first */
-        logmsg(LOGMSG_WARN, "%s uuid %s: could not withdraw the vote of 2pc schema change %s from coordinator %s\n",
-               __func__, us, dist->dist_txnid, dist->coordinator_dbname);
-        rc = LOCK_DESIRED;
     } else {
-        if (!dist->voted)
-            logmsg(LOGMSG_WARN, "%s: 2pc schema change %s has no prepare record, withdrew its vote, asking %s\n",
-                   __func__, dist->dist_txnid, dist->coordinator_dbname);
+        /* it may have voted yes, but has no prepared transaction left: the coordinator keeps a counted yes, and
+         * aborts if it never counted one */
+        logmsg(LOGMSG_WARN, "%s: 2pc schema change %s may have voted, resolving it with %s\n", __func__,
+               dist->dist_txnid, dist->coordinator_dbname);
         rc = participant_wait_resumed_ddl(dist->dist_txnid, dist->coordinator_dbname, dist->coordinator_tier);
     }
     if (rc == HAS_COMMITTED) {
@@ -2269,7 +2255,6 @@ static void *resume_2pc_participant_thd(void *arg)
         if (osql_delete_sc_list(scl->uuid, NULL))
             logmsg(LOGMSG_ERROR, "%s uuid %s failed to remove sc list\n", __func__, us);
         sc_2pc_resume_done(scl->uuid);
-        disttxn_ddl_forget_prepared(dist->dist_txnid);
     } else {
         logmsg(LOGMSG_WARN, "%s uuid %s: lock desired or no longer master, retrying 2pc schema change %s\n", __func__,
                us, dist->dist_txnid);

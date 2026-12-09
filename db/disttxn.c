@@ -189,7 +189,7 @@ int gbl_debug_exit_participant_after_prepare = 0;
 int gbl_debug_fail_ddl_prepare = 0;
 int gbl_debug_sleep_ddl_before_lock_ms = 0;
 int gbl_debug_exit_participant_before_ddl_prepare = 0;
-int gbl_debug_exit_participant_before_voted = 0;
+int gbl_debug_exit_participant_after_give_up = 0;
 int gbl_debug_commit_ddl_during_upgrade = 0;
 int gbl_debug_resumed_ddl_lock_desired = 0;
 int gbl_debug_fail_2pc_redo_finalize = 0; /* fail this many finalizes of 2pc redos */
@@ -198,7 +198,7 @@ char *gbl_debug_remote_2pc_fault = NULL;
 /* Parse debug_remote_2pc_fault; non-zero, changing nothing, if unknown */
 static int disttxn_set_remote_2pc_fault(const char *faults)
 {
-    int fail_prepare = 0, exit_before_prepare = 0, exit_before_voted = 0, commit_during_upgrade = 0, sleep_ms = 0,
+    int fail_prepare = 0, exit_before_prepare = 0, exit_after_give_up = 0, commit_during_upgrade = 0, sleep_ms = 0,
         redo = 0, lockd = 0;
     char *copy = strdup(faults ? faults : ""), *tok, *last = NULL;
     if (!copy)
@@ -222,8 +222,8 @@ static int disttxn_set_remote_2pc_fault(const char *faults)
             fail_prepare = DDL_2PC_FAULT_FAIL_FINALIZE;
         else if (!strcmp(tok, "exit_before_prepare"))
             exit_before_prepare = 1;
-        else if (!strcmp(tok, "exit_before_voted"))
-            exit_before_voted = 1;
+        else if (!strcmp(tok, "exit_after_give_up"))
+            exit_after_give_up = 1;
         else if (!strcmp(tok, "commit_during_upgrade"))
             commit_during_upgrade = 1;
         else if (!strcmp(tok, "sleep_before_lock") && arg)
@@ -241,7 +241,7 @@ static int disttxn_set_remote_2pc_fault(const char *faults)
     free(copy);
     gbl_debug_fail_ddl_prepare = fail_prepare;
     gbl_debug_exit_participant_before_ddl_prepare = exit_before_prepare;
-    gbl_debug_exit_participant_before_voted = exit_before_voted;
+    gbl_debug_exit_participant_after_give_up = exit_after_give_up;
     gbl_debug_commit_ddl_during_upgrade = commit_during_upgrade;
     gbl_debug_sleep_ddl_before_lock_ms = sleep_ms;
     gbl_debug_fail_2pc_redo_finalize = redo;
@@ -559,58 +559,6 @@ static void disttxn_abort_recovered_cb(const char *dist_txnid)
 int disttxn_is_prepared(const char *dist_txnid)
 {
     return __txn_is_prepared_unresolved(thedb->bdb_env->dbenv, dist_txnid);
-}
-
-/* dist-txns this process saw a prepare record for, so may have voted yes */
-struct ddl_prepared {
-    char *dist_txnid;
-    struct ddl_prepared *next;
-};
-static pthread_mutex_t ddl_prepared_lk = PTHREAD_MUTEX_INITIALIZER;
-static struct ddl_prepared *ddl_prepared = NULL;
-
-void disttxn_ddl_note_prepared(const char *dist_txnid)
-{
-    struct ddl_prepared *d;
-    Pthread_mutex_lock(&ddl_prepared_lk);
-    for (d = ddl_prepared; d && strcmp(d->dist_txnid, dist_txnid); d = d->next)
-        ;
-    if (!d && (d = malloc(sizeof(*d))) != NULL) {
-        if ((d->dist_txnid = strdup(dist_txnid)) != NULL) {
-            d->next = ddl_prepared;
-            ddl_prepared = d;
-        } else {
-            free(d);
-        }
-    }
-    Pthread_mutex_unlock(&ddl_prepared_lk);
-}
-
-int disttxn_ddl_was_prepared(const char *dist_txnid)
-{
-    if (disttxn_is_prepared(dist_txnid))
-        return 1;
-    struct ddl_prepared *d;
-    Pthread_mutex_lock(&ddl_prepared_lk);
-    for (d = ddl_prepared; d && strcmp(d->dist_txnid, dist_txnid); d = d->next)
-        ;
-    Pthread_mutex_unlock(&ddl_prepared_lk);
-    return d != NULL;
-}
-
-void disttxn_ddl_forget_prepared(const char *dist_txnid)
-{
-    struct ddl_prepared *d, **pd;
-    Pthread_mutex_lock(&ddl_prepared_lk);
-    for (pd = &ddl_prepared; *pd && strcmp((*pd)->dist_txnid, dist_txnid); pd = &(*pd)->next)
-        ;
-    if ((d = *pd) != NULL)
-        *pd = d->next;
-    Pthread_mutex_unlock(&ddl_prepared_lk);
-    if (d) {
-        free(d->dist_txnid);
-        free(d);
-    }
 }
 
 static void recover_prepared_transaction(const char *dist_txnid, const char *coordinator_dbname,
@@ -1752,13 +1700,6 @@ void disttxn_ddl_resume_aborted(sc_list_2pc_t *dist)
                                  "schema change aborted by a master change", gbl_disttxn_async_messages);
 }
 
-int participant_withdraw_ddl_vote(const char *dist_txnid, const char *coordinator_name, const char *coordinator_tier)
-{
-    /* synchronous: processed before the participant asks with PREPARED */
-    return send_2pc_message_find_master(dist_txnid, coordinator_name, coordinator_tier, CDB2_DIST__FAILED_PREPARE,
-                                        ERR_DIST_ABORT, ERR_BLOCK_FAILED, "schema change resumed without its vote", 0);
-}
-
 static int collect_handles_timeout(void *obj, void *arg, int timeout)
 {
     hndlnode_t *hndl = NULL, *tmp = NULL;
@@ -1954,12 +1895,12 @@ static int participant_result(const char *dist_txnid, const char *dbname, const 
             return 0;
         }
 
-        /* a ddl vote withdrawn past the votes: every participant voted yes, the decision stands */
+        /* a ddl participant cancelled past the votes (.scabort): every participant voted yes, the decision stands */
         if (!prepare_success && dtran->is_ddl && !is_aborted(dtran) && dtran->state != DISTTXN_COLLECTED) {
             int state = dtran->state;
             Pthread_mutex_unlock(&dtran->lk);
-            logmsg(LOGMSG_INFO, "%s dist-txn %s: %s/%s withdrew its vote after the votes, state=%s\n", __func__,
-                   dist_txnid, dbname, tier, dtran_state_str(state));
+            logmsg(LOGMSG_WARN, "%s dist-txn %s: %s/%s cancelled after the votes, keeping the decision, state=%s\n",
+                   __func__, dist_txnid, dbname, tier, dtran_state_str(state));
             return 0;
         }
 
@@ -2034,6 +1975,85 @@ static int participant_result(const char *dist_txnid, const char *dbname, const 
     }
 
     return 0;
+}
+
+/*
+ * Resumed ddl participant master asks me (coordinator master) for the outcome.
+ *
+ * It lost its prepared transaction (it gave up, or a new master aborted it at upgrade) and cannot tell whether its
+ * yes vote reached me.  Unlike a PREPARED, this is never counted as a vote:
+ *  - decided: the outcome;
+ *  - still collecting, its yes counted: keep the yes, it redoes the schema change if I commit;
+ *  - still collecting, its yes not counted: it will never come, abort;
+ *  - past the votes, decision not written yet: ask again;
+ *  - not in memory: the durable outcome (presumed abort), once committed durable.
+ */
+int participant_resolve(const char *dist_txnid, const char *dbname, const char *tier)
+{
+    transaction_t *dtran;
+
+    Pthread_mutex_lock(&active_transactions_lk);
+    dtran = hash_find(active_transactions_hash, &dist_txnid);
+    if (dtran)
+        Pthread_mutex_lock(&dtran->lk);
+    Pthread_mutex_unlock(&active_transactions_lk);
+
+    if (!dtran) {
+        int committed = transaction_has_committed(dist_txnid);
+        if (gbl_debug_disttxn_trace) {
+            logmsg(LOGMSG_USER, "DISTTXN %s dist-txn %s from %s/%s transaction_has_committed returns %s\n", __func__,
+                   dist_txnid, dbname, tier, has_committed_rcode(committed));
+        }
+        return (committed == HAS_COMMITTED || committed == HAS_ABORTED) ? committed : IS_PENDING;
+    }
+
+    struct participant *part = find_participant_lk(dtran, dbname, tier);
+    if (!part) {
+        Pthread_mutex_unlock(&dtran->lk);
+        logmsg(LOGMSG_ERROR, "%s dist-txn %s: unknown participant %s/%s\n", __func__, dist_txnid, dbname, tier);
+        return -1;
+    }
+    /* it is alive: a counted vote is not timed out for want of heartbeats */
+    part->last_heartbeat = comdb2_time_epochms();
+
+    int rcode;
+    if (is_committed(dtran)) {
+        rcode = HAS_COMMITTED;
+    } else if (is_aborted(dtran)) {
+        rcode = HAS_ABORTED;
+    } else if (dtran->state == DISTTXN_COLLECTED || dtran->state == DISTTXN_PREPARING) {
+        Pthread_mutex_lock(&part->lk);
+        int counted = (part->status == PARTICIPANT_PREPARED);
+        Pthread_mutex_unlock(&part->lk);
+        if (counted) {
+            logmsg(LOGMSG_INFO, "%s dist-txn %s: %s/%s resumed, keeping its counted vote\n", __func__, dist_txnid,
+                   dbname, tier);
+            rcode = IS_PENDING;
+        } else {
+            logmsg(LOGMSG_INFO, "%s dist-txn %s: %s/%s resumed before its vote was counted, aborting\n", __func__,
+                   dist_txnid, dbname, tier);
+            participant_failed_lk(dtran, part);
+            dtran->failrc = ERR_DIST_ABORT;
+            dtran->outrc = ERR_BLOCK_FAILED;
+            dtran->errstr = strdup("participant resumed before its vote was counted");
+            dtran->failpart_name = strdup(dbname);
+            dtran->failpart_tier = strdup(tier);
+            abort_transaction_lk(dtran, 0);
+            signal_coordinator_wakeup_lk(dtran);
+            rcode = HAS_ABORTED;
+        }
+    } else {
+        /* every vote counted; the decision is not written yet, or this master is giving up */
+        rcode = IS_PENDING;
+    }
+    int state = dtran->state;
+    Pthread_mutex_unlock(&dtran->lk);
+
+    if (gbl_debug_disttxn_trace) {
+        logmsg(LOGMSG_USER, "DISTTXN %s dist-txn %s from %s/%s state %s returns %d\n", __func__, dist_txnid, dbname,
+               tier, dtran_state_str(state), rcode);
+    }
+    return rcode;
 }
 
 /* Participant master tells me (coordinator master) it has prepared */
@@ -2557,8 +2577,12 @@ int participant_wait_resumed_ddl(const char *dist_txnid, const char *coordinator
     while (!lock_desired && p->state == I_AM_PREPARED &&
            !(lock_desired = (bdb_lock_desired(thedb->bdb_env) || !bdb_amimaster(thedb->bdb_env)))) {
         Pthread_mutex_unlock(&p->lk);
-        send_coordinator_prepared_find_master(dist_txnid, coordinator_name, coordinator_tier);
+        /* synchronous: the answer is the rcode; a COMMIT or ABORT pushed to this master works too */
+        int rc = send_2pc_message_find_master(dist_txnid, coordinator_name, coordinator_tier, CDB2_DIST__RESOLVE, 0, 0,
+                                              NULL, 0);
         Pthread_mutex_lock(&p->lk);
+        if (p->state == I_AM_PREPARED && (rc == HAS_COMMITTED || rc == HAS_ABORTED))
+            p->state = (rc == HAS_COMMITTED) ? I_AM_COMMITTED : I_AM_ABORTED;
         if (p->state == I_AM_PREPARED) {
             struct timespec ts;
             clock_gettime(CLOCK_REALTIME, &ts);
@@ -2989,7 +3013,6 @@ static void debug_commit_ddl_during_upgrade(const char *dist_txnid)
 void disttxn_init(void)
 {
     __txn_debug_upgrade_ddl_commit = debug_commit_ddl_during_upgrade;
-    __txn_upgrade_saw_prepare = disttxn_ddl_note_prepared;
     __txn_abort_recovered_cb = disttxn_abort_recovered_cb;
 
     Pthread_mutex_lock(&part_lk);

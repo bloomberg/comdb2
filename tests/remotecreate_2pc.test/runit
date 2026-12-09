@@ -1537,6 +1537,12 @@ function test_coordinator_table_exists
     echo "test_coordinator_table_exists PASSED"
 }
 
+# Count the coordinator's log lines matching pattern
+function coordinator_log_count
+{
+    cat $LOGDIR/${DBNAME}*.db 2>/dev/null | grep -c "$1"
+}
+
 # Count the quaternary's log lines matching pattern
 function quaternary_log_count
 {
@@ -2159,9 +2165,9 @@ function test_participant_commit_wait_fails
 # (test_sc_finalize_pause_ms); sync commits made the mark durable.  The coordinator sleeps before it collects
 # votes (sleep_before_lock), long enough for the quaternary to restart.  The
 # restarted quaternary has no prepared transaction: it never voted yes, so the
-# create must fail on every shard.  Its resume must not send the coordinator a
-# PREPARED, which the coordinator counts as a yes vote, before it withdrew its
-# vote (it cannot tell that it never voted: see TEST 43).  (On a cluster the
+# create must fail on every shard.  It cannot tell that it never voted (see
+# TEST 43), so its resume resolves with the coordinator, which never counted
+# its yes and aborts.  (On a cluster the
 # may_vote mark replicates, so a new master hits this without the flush.)
 # With redo_fails set, the quaternary's redo of the committed create keeps
 # failing (fail_redo_finalize from its lrl, as a shard that cannot apply the
@@ -2177,7 +2183,8 @@ function unprepared_participant_counted_as_yes
     [[ -f $stopfile ]] && return
 
     local paused=$(quaternary_log_count "finalized, pausing")
-    local unprepared=$(quaternary_log_count "has no prepare record, withdrew its vote")
+    local unprepared=$(quaternary_log_count "may have voted, resolving it")
+    local uncounted=$(coordinator_log_count "resumed before its vote was counted, aborting")
     local lrl=$QUATERNARY_DBDIR/$QUATERNARY_DBNAME.lrl
     # sync commits make its may_vote mark durable at once, as replicating it
     # does on a cluster; a flush would wait for the finalize, which prepares
@@ -2241,8 +2248,12 @@ function unprepared_participant_counted_as_yes
         fail_exit "$name: create committed although ${QUATERNARY_DBNAME} never prepared"
         return
     fi
-    if ! wait_quaternary_log "has no prepare record, withdrew its vote" 30 $unprepared; then
-        fail_exit "$name: ${QUATERNARY_DBNAME} did not withdraw the vote of its resumed, unprepared create"
+    if ! wait_quaternary_log "may have voted, resolving it" 30 $unprepared; then
+        fail_exit "$name: ${QUATERNARY_DBNAME} did not resolve its resumed, unprepared create"
+        return
+    fi
+    if (( $(coordinator_log_count "resumed before its vote was counted, aborting") <= uncounted )); then
+        fail_exit "$name: coordinator ${DBNAME} did not abort for ${QUATERNARY_DBNAME}'s uncounted vote"
         return
     fi
     verify_ddl_outcome create 0
@@ -2890,33 +2901,33 @@ EOF2
 }
 
 ########################################
-# TEST 43: a participant that voted yes, gave up, and crashed before it kept
-# that it voted, still applies its coordinator's commit.  The quaternary waits
-# at most 2s for its coordinator, which sleeps 5s after every participant
-# prepared, then commits.  The quaternary aborts its prepared drop and exits
-# (exit_before_voted) before it marks its 2pc sc_list voted.  Its recovery no
-# longer has the prepare (it was aborted), so after the restart nothing local
-# says it voted: it must still not decide on its own that it never voted, and
-# must drop its shard as the coordinator committed.
+# TEST 43: a participant that voted yes, gave up, and crashed still applies
+# its coordinator's commit.  The quaternary waits at most 2s for its
+# coordinator, which sleeps 5s after every participant prepared, then commits.
+# The quaternary aborts its prepared drop and exits (exit_after_give_up).  Its
+# recovery no longer has the prepare (it was aborted), so after the restart
+# nothing local says it voted, only that it may have (may_vote): it must not
+# decide on its own that it never voted, and must drop its shard as the
+# coordinator committed.
 ########################################
-function test_gave_up_crash_before_voted
+function test_gave_up_crash_resolves
 {
-    echo "=== TEST: test_gave_up_crash_before_voted ==="
+    echo "=== TEST: test_gave_up_crash_resolves ==="
     setup_outcome_ddl drop
     [[ -f $stopfile ]] && return
 
-    local exited=$(quaternary_log_count "before keeping that")
+    local exited=$(quaternary_log_count "after giving up")
     local committed=$(quaternary_log_count "committing resumed 2pc schema change")
     set_tunable $QUATERNARY_DBNAME "$QUATERNARY_CDB2_OPTIONS" disttxn_ddl_timeout_ms 2000
-    set_tunable $QUATERNARY_DBNAME "$QUATERNARY_CDB2_OPTIONS" debug_remote_2pc_fault exit_before_voted
+    set_tunable $QUATERNARY_DBNAME "$QUATERNARY_CDB2_OPTIONS" debug_remote_2pc_fault exit_after_give_up
     set_tunable $DBNAME "$CDB2_OPTIONS" debug_sleep_coordinator_before_commit 1
 
     local out=$TMPDIR/gave_up_crash.out
     rm -f $out
     ( $C_SQL "drop table t" > $out 2>&1; echo "rc $?" >> $out ) &
     local cpid=$!
-    if ! wait_quaternary_log "before keeping that" 40 $exited; then
-        fail_exit "test_gave_up_crash_before_voted: ${QUATERNARY_DBNAME} did not exit after giving up"
+    if ! wait_quaternary_log "after giving up" 40 $exited; then
+        fail_exit "test_gave_up_crash_resolves: ${QUATERNARY_DBNAME} did not exit after giving up"
         return
     fi
     wait $cpid
@@ -2928,12 +2939,12 @@ function test_gave_up_crash_before_voted
 
     if ! wait_quaternary_log "committing resumed 2pc schema change" 60 $committed; then
         echo "${QUATERNARY_DBNAME} resume: $(cat $LOGDIR/${QUATERNARY_DBNAME}*.db | grep -E 'never prepared|never voted|resume_2pc' | tail -3)"
-        fail_exit "test_gave_up_crash_before_voted: ${QUATERNARY_DBNAME} did not apply the committed drop after its restart"
+        fail_exit "test_gave_up_crash_resolves: ${QUATERNARY_DBNAME} did not apply the committed drop after its restart"
         return
     fi
     verify_ddl_outcome drop 1
     [[ -f $stopfile ]] && return
-    echo "test_gave_up_crash_before_voted PASSED"
+    echo "test_gave_up_crash_resolves PASSED"
 }
 
 ########################################
@@ -3138,6 +3149,65 @@ function test_prepare_record_lists_comdb2_tables
         done
     done
     echo "test_prepare_record_lists_comdb2_tables PASSED"
+}
+
+########################################
+# TEST 52: a participant that voted yes, gave up, and crashed keeps its counted
+# vote while the coordinator still collects votes.  The secondary sleeps before
+# it prepares (sleep_before_lock), so the coordinator is still collecting when
+# the quaternary, which voted yes, gave up after 2s and exited
+# (exit_after_give_up), comes back.  Its resume resolves with the coordinator,
+# which has its yes: it keeps it rather than abort, so once the secondary
+# votes, the drop commits on every shard.
+########################################
+function test_resumed_participant_keeps_counted_vote
+{
+    echo "=== TEST: test_resumed_participant_keeps_counted_vote ==="
+    setup_outcome_ddl drop
+    [[ -f $stopfile ]] && return
+
+    local exited=$(quaternary_log_count "after giving up")
+    local committed=$(quaternary_log_count "committing resumed 2pc schema change")
+    local kept=$(coordinator_log_count "resumed, keeping its counted vote")
+    set_tunable $QUATERNARY_DBNAME "$QUATERNARY_CDB2_OPTIONS" disttxn_ddl_timeout_ms 2000
+    set_tunable $QUATERNARY_DBNAME "$QUATERNARY_CDB2_OPTIONS" debug_remote_2pc_fault exit_after_give_up
+    # participants sleep twice this: 40s, past the quaternary's restart
+    set_tunable $SECONDARY_DBNAME "$SECONDARY_CDB2_OPTIONS" debug_remote_2pc_fault sleep_before_lock:20000
+
+    local out=$TMPDIR/keeps_counted_vote.out
+    rm -f $out
+    ( $C_SQL "drop table t" > $out 2>&1; echo "rc $?" >> $out ) &
+    local cpid=$!
+    if ! wait_quaternary_log "after giving up" 40 $exited; then
+        fail_exit "test_resumed_participant_keeps_counted_vote: ${QUATERNARY_DBNAME} did not exit after giving up"
+        return
+    fi
+    # the fault and timeout are not in the lrl: the restart clears them
+    restart_db $QUATERNARY_DBNAME $QUATERNARY_DBDIR "$QUATERNARY_CDB2_OPTIONS"
+    [[ -f $stopfile ]] && return
+
+    local waited=0
+    while (( $(coordinator_log_count "resumed, keeping its counted vote") <= kept )); do
+        if (( waited++ >= 30 )); then
+            fail_exit "test_resumed_participant_keeps_counted_vote: coordinator ${DBNAME} did not keep ${QUATERNARY_DBNAME}'s counted vote while collecting votes"
+            return
+        fi
+        sleep 1
+    done
+    wait $cpid
+    echo "drop: $(cat $out)"
+    set_tunable $SECONDARY_DBNAME "$SECONDARY_CDB2_OPTIONS" debug_remote_2pc_fault off
+    if ! grep -q "^rc 0$" $out; then
+        fail_exit "test_resumed_participant_keeps_counted_vote: drop failed although every participant voted yes"
+        return
+    fi
+    if ! wait_quaternary_log "committing resumed 2pc schema change" 60 $committed; then
+        fail_exit "test_resumed_participant_keeps_counted_vote: ${QUATERNARY_DBNAME} did not apply the committed drop after its restart"
+        return
+    fi
+    verify_ddl_outcome drop 1
+    [[ -f $stopfile ]] && return
+    echo "test_resumed_participant_keeps_counted_vote PASSED"
 }
 
 ########################################
@@ -3377,11 +3447,11 @@ for testcase in test_coordinator_decides_abort test_replicant_hides_prepare test
                 test_participant_commit_wait_fails test_unprepared_participant_counted_as_yes \
                 test_unprepared_participant_counted_as_yes_redo_fails test_prepared_create_not_in_systables \
                 test_prepared_create_not_writable_from_sp_fresh_thread test_second_ddl_on_prepared_participant \
-                test_mixed_dml_ddl_txn test_gave_up_crash_before_voted \
+                test_mixed_dml_ddl_txn test_gave_up_crash_resolves \
                 test_coordinator_commit_fails_unlogged test_participant_finalize_fails \
                 test_local_sp_on_prepared_participant test_prepared_create_not_in_reverse_master_scan \
                 test_prepare_record_lists_comdb2_tables test_intrans_wait_keeps_txn \
-                test_pending_table_wait_stops_for_client \
+                test_pending_table_wait_stops_for_client test_resumed_participant_keeps_counted_vote \
                 test_truncate_undoes_participant_create; do
     run_testcase $testcase
     clear_debug_tunables
