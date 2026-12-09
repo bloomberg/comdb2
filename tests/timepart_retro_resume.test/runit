@@ -1,0 +1,91 @@
+#!/usr/bin/env bash
+bash -n "$0" || exit 1
+
+# A new master resumes a retroactive partitioning whose conversion the old
+# master had finished.  For each stripe it restarts after the furthest of the
+# table's saved progress and the shards' own newest genids; these must be
+# compared in genid order (bdb_cmp_genids()), or it can restart too early,
+# copy rows the shards already hold again, and fail with DB_KEYEXIST.  Two
+# shards hold rows of the one stripe (dtastripe 1): N rows, then, a 2-minute
+# period later, one row alone in its second.  On a little-endian host the
+# integer order of these genids follows the low byte of their per-second
+# sequence number first, so the older shard's newest genid (sequence N or so)
+# compares above the newer one's (sequence 1).
+
+source ${TESTSROOTDIR}/tools/runit_common.sh
+
+dbnm=$1
+N=${RETRO_ROWS:-2000}  # a multiple of 2000
+EXP="$((N + 1))	$((N + 1))	$(((N + 1) * (N + 2) / 2))"
+
+if [[ -z "$CLUSTER" ]]; then
+	echo "single node: nothing to downgrade, skipping"
+	exit 0
+fi
+
+on() { local h=$1; shift; cdb2sql --tabs ${CDB2_OPTIONS} --host "$h" "$dbnm" "$@"; }
+# ask each node, never the default route
+master() {
+	local node m
+	for node in $CLUSTER; do
+		m=$(on $node "select host from comdb2_cluster where is_master='Y'" 2>/dev/null)
+		[[ -n "$m" && " $CLUSTER " == *" $m "* ]] && { echo $m; return 0; }
+	done
+	return 1
+}
+wait_master() {
+	local m
+	for _ in $(seq 1 120); do
+		m=$(master 2>/dev/null)
+		[[ -n "$m" ]] && on $m "select 1" >/dev/null 2>&1 && { echo $m; return 0; }
+		sleep 1
+	done
+	return 1
+}
+fail() { echo "FAIL: $*"; exit 1; }
+log() { echo $TESTDIR/logs/$dbnm.$1.db; }
+
+m=$(wait_master) || fail "no master"
+on $m "create table t(a int unique, b int)" >/dev/null || fail "create t"
+for ((k = 0; k < N; k += 2000)); do
+	on $m "insert into t select value, value from generate_series($((k + 1)), $((k + 2000)))" >/dev/null || fail "fill t"
+done
+# the next period of the test2min partitioning, then one row alone in its second
+sleep ${RETRO_GAP:-140}
+sleep 1
+on $m "insert into t values($((N + 1)), $((N + 1)))" >/dev/null || fail "insert the last row"
+
+# the old master pauses between the end of the conversion and finalize; the
+# downgrade lands there, so the new master resumes with every row in a shard
+lines=$(wc -l < "$(log $m)")
+on $m "put tunable sc_pause_at_end 1" >/dev/null || fail "sc_pause_at_end"
+start=$(on $m "select now() + cast(10 as minutes)" | sed "s/\"/'/g")
+on $m "alter table t partitioned by time period 'test2min' retention 10 start $start retroactively" > $TMPDIR/ddl.out 2>&1 &
+ddl=$!
+for _ in $(seq 1 600); do
+	tail -n +$((lines + 1)) "$(log $m)" | grep -q "pausing after converted all threads" && break
+	kill -0 $ddl 2>/dev/null || fail "the partitioning ended before its pause: $(cat $TMPDIR/ddl.out)"
+	sleep 0.5
+done
+tail -n +$((lines + 1)) "$(log $m)" | grep -q "pausing after converted all threads" || fail "the conversion never finished"
+on $m "exec procedure sys.cmd.send('downgrade')" >/dev/null &
+sleep 2
+on $m "put tunable sc_pause_at_end 0" >/dev/null
+wait $ddl
+echo "old master $m: $(tr '\n' ' ' < $TMPDIR/ddl.out)"
+
+# the next master resumes and publishes the partition
+nm=""
+for _ in $(seq 1 300); do
+	nm=$(wait_master) || fail "no master"
+	[[ "$(on $nm "select count(*) from comdb2_timepartitions where name='t'")" == 1 ]] && break
+	sleep 1
+done
+echo "new master $nm"
+[[ "$(on $nm "select count(*) from comdb2_timepartitions where name='t'")" == 1 ]] ||
+	fail "the partitioning was not resumed: $(grep -h 'DB_KEYEXIST\|resume' $TESTDIR/logs/$dbnm.*.db | tail -5)"
+for n in $CLUSTER; do
+	got=$(on $n "select count(*), count(distinct a), sum(b) from t")
+	[[ "$got" == "$EXP" ]] || fail "$n reads t as '$got'"
+done
+echo "Passed test"

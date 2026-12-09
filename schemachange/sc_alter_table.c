@@ -691,7 +691,8 @@ int do_alter_table(struct ireq *iq, struct schema_change_type *s,
         }
         for (i = 0; i < newdb->dtastripe; i++) {
             for (int shard = 0; shard < db->sharding_arg->n - 1; shard++) {
-                if (db->sc_genids[i] < db->sharding_arg->cs[shard].resume_genids[i]) {
+                /* genid order, not integer order */
+                if (bdb_cmp_genids(db->sc_genids[i], db->sharding_arg->cs[shard].resume_genids[i]) < 0) {
                     logmsg(LOGMSG_INFO, "%s updating %s stripe %d sc_genid from %llx (%lld) to %llx (%lld) using %s\n",
                            __func__, s->tablename, i, db->sc_genids[i], db->sc_genids[i],
                            db->sharding_arg->cs[shard].resume_genids[i], db->sharding_arg->cs[shard].resume_genids[i],
