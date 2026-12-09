@@ -425,7 +425,15 @@ struct sqlite3_value {
 ** is set.  It is "undefined" if all those bits are zero.
 */
 #ifdef SQLITE_DEBUG
+#if defined(SQLITE_BUILDING_FOR_COMDB2)
+/* Sometimes, when SQLite expects a value to be written to a register, it
+** checks that something actually was written. In the case where we know a
+** value will be resolved later on the master (MEM_Master, from nextsequence),
+** we don't want to trip those assertions. */
+#define memIsValid(M)  ((M)->flags & (MEM_AffMask|MEM_Master))!=0
+#else /* defined(SQLITE_BUILDING_FOR_COMDB2) */
 #define memIsValid(M)  ((M)->flags & MEM_AffMask)!=0
+#endif /* defined(SQLITE_BUILDING_FOR_COMDB2) */
 #endif
 
 /*
