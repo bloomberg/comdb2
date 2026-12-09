@@ -415,6 +415,20 @@ I started tracking this when I got to more important files (`where.c`,
   at the end of the stored procedure (the thread must not free the parent's
   storage).
 
+- **TODO**: Come back to `remotecreate_2pc`, which fails on `sqlite-wip`. It
+  fails because this branch builds Debug, not because of the upgrade: main
+  built Debug fails the same way.
+
+  In test 1, the first distributed `CREATE TABLE` hits
+  `assert(bdb_lockref() > 0)` in `bdb_block_durable()`. After the 2PC DDL
+  coordinator commits, `disttxn_ddl_committed()` in `db/toblock.c` waits for
+  the commit to become durable, and it does so on the block processor thread,
+  which doesn't hold the bdb read lock. Main's CI builds RelWithDebInfo, which
+  defines NDEBUG, so it never sees the assert. Holding the read lock around the
+  call gets tests 1-24 through. Test 25 (`test_scabort_cancels_participant`)
+  then fails because a restarted participant can't register with portmux;
+  that hasn't been looked into yet.
+
 ## Post-merge checklist
 
 Loose ends found while merging `sqlite/src`. None of them can be checked
