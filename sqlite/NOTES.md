@@ -253,7 +253,7 @@ I started tracking this when I got to more important files (`where.c`,
 ## Upstream Bugs
 
 - **Link error**: `os_unix.c` calls `unixDescribeShm()` whenever `SQLITE_DEBUG` is defined, but defines it only without `SQLITE_OMIT_WAL`, so our build fails to link; we guard the call under `SQLITE_BUILDING_FOR_COMDB2` (unfixed as of 3.53.4 and trunk on 2026-10-01).
-- **Compile-time warning**: `expr.c` declares `pCol` in `sqlite3ExprCodeGetColumnOfTable()` unconditionally but uses it only without `SQLITE_OMIT_GENERATED_COLUMNS`, so our build warns "unused variable" (unfixed in trunk on 2026-09-30).
+- **Compile-time warning**: `expr.c` declares `pCol` in `sqlite3ExprCodeGetColumnOfTable()` unconditionally but uses it only without `SQLITE_OMIT_GENERATED_COLUMNS`, so our build warns "unused variable", which fails the RelWithDebInfo build because it adds `-Werror`; we skip the declaration when both `SQLITE_BUILDING_FOR_COMDB2` and `SQLITE_OMIT_GENERATED_COLUMNS` are defined (unfixed as of 3.55.0 and trunk on 2026-12-09).
 
 ## TODO
 

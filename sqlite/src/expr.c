@@ -4456,7 +4456,9 @@ void sqlite3ExprCodeGetColumnOfTable(
   int iCol,       /* Index of the column to extract */
   int regOut      /* Extract the value into this register */
 ){
+#if !defined(SQLITE_BUILDING_FOR_COMDB2) || !defined(SQLITE_OMIT_GENERATED_COLUMNS)
   Column *pCol;
+#endif /* !defined(SQLITE_BUILDING_FOR_COMDB2) || !defined(SQLITE_OMIT_GENERATED_COLUMNS) */
   assert( v!=0 );
   assert( pTab!=0 );
 #if !defined(SQLITE_BUILDING_FOR_COMDB2)
