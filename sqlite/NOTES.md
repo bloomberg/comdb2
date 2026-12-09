@@ -631,9 +631,15 @@ until the tree builds.
   Upstream does this by checking the row count in the stat1 row: `OP_Cast
   regStat1` followed by `OP_IfNot regStat1`, which jumps when the count is 0.
   Our `statGet()` writes `MAX(nRow, 1)`, so the count is never 0 and the jump
-  never happens. Instead we emit a second `OP_Rewind` (`addrRewind`), created
-  and patched inside the same `if( analyze_empty_tables )` blocks. It is a
-  separate address from upstream's `addrGotoEnd`.
+  never happens. Instead we emit a second `OP_Rewind` (`addrRewind`) whenever
+  an empty index can reach the stat1 write: with `analyze_empty_tables` on, or
+  for a partial index. Without it, an empty partial index ran the sample loop
+  with no rows and hit an assert in `sampleInsert()`. It is a separate address
+  from upstream's `addrGotoEnd`.
+
+  The rewind only works because `sampler_first()` in `bdb/summarize.c` resets
+  the sampler. Before that reset, a rewound sampled cursor always looked empty
+  and every index lost its stat4 samples.
 
   Upstream's `OP_IfNot` is still emitted and patched even though it never
   jumps for us. Patching it keeps its `p2` pointing at a sensible address
