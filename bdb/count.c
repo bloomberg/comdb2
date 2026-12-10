@@ -199,6 +199,12 @@ int bdb_count_int(bdb_state_type *bdb_state, int *bdberr)
     /* Bulk extract and walk the smallest index - probably not good
      * for cache. */
 
+    if (bdb_state->numix == 0) {
+        logmsg(LOGMSG_ERROR, "bdb_count: table %s has no index to count with\n", bdb_state->name);
+        *bdberr = BDBERR_MISC;
+        return -1;
+    }
+
     buffer_length = 1024 * 1024;
     buffer = mymalloc(buffer_length);
     if (!buffer) {
