@@ -1,0 +1,36 @@
+5
+-- decimal32 -> decimal64 --
+[ALTER TABLE t1 { schema { int i decimal64 a null=yes } }] failed with rc 240 cannot change size of decimal field
+-- decimal32 -> decimal128 --
+[ALTER TABLE t1 { schema { int i decimal128 a null=yes } }] failed with rc 240 cannot change size of decimal field
+-- decimal32 -> decimal64 with a column added --
+[ALTER TABLE t1 { schema { int i decimal64 a null=yes int j null=yes } }] failed with rc 240 cannot change size of decimal field
+-- decimal32 -> decimal64 not null --
+[ALTER TABLE t1 { schema { int i decimal64 a } }] failed with rc 240 cannot change size of decimal field
+-- ALTER COLUMN decimal32 -> decimal64 --
+[ALTER TABLE t1 ALTER COLUMN a SET DATA TYPE decimal64] failed with rc 240 cannot change size of decimal field
+-- DRYRUN decimal32 -> decimal64 --
+[DRYRUN ALTER TABLE t1 { schema { int i decimal64 a null=yes } }] failed with rc 240 Cannot change size of decimal field
+-- decimal32 -> decimal64 after an earlier column changes type --
+[ALTER TABLE t1 { schema { double i decimal64 a null=yes } }] failed with rc 240 cannot change size of decimal field
+-- DRYRUN decimal32 -> decimal64 after an earlier column changes type --
+[DRYRUN ALTER TABLE t1 { schema { double i decimal64 a null=yes } }] failed with rc 240 Cannot change size of decimal field
+1	1.25
+2	-3.5
+3	NULL
+4	1234567
+5	1E-90
+-- adding a column keeps the decimal size --
+1	1.25	NULL
+2	-3.5	NULL
+3	NULL	NULL
+4	1234567	NULL
+5	1E-90	NULL
+2
+-- decimal128 -> decimal32 on an indexed column --
+[ALTER TABLE t2 { schema { int i decimal32 a } keys { "a" = a } }] failed with rc 240 cannot change size of decimal field
+-- decimal128 -> decimal64 on an indexed column --
+[ALTER TABLE t2 { schema { int i decimal64 a } keys { "a" = a } }] failed with rc 240 cannot change size of decimal field
+2	-3.5
+1	1.25
+1
