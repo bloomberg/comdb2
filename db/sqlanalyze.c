@@ -1120,6 +1120,8 @@ int analyze_table(char *table, COMDB2BUF *sb, int scale, int override_llmeta, in
     td.current_user.bypass_auth = bypass_auth;
 
     if (sampled_tables_enabled) {
+        /* The sampler reads index files without page locks */
+        bdb_wait_for_locked_txns(thedb->bdb_env);
         flush_db();
     }
 
@@ -1159,6 +1161,8 @@ int analyze_database(COMDB2BUF *sb, int scale, int override_llmeta, const char *
     struct sqlclntstate *clnt = (thd) ? thd->clnt : NULL;
 
     if (sampled_tables_enabled) {
+        /* The sampler reads index files without page locks */
+        bdb_wait_for_locked_txns(thedb->bdb_env);
         flush_db();
     }
 

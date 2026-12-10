@@ -5723,6 +5723,9 @@ __rep_process_txn_int(dbenv, rctl, rec, ltrans, maxlsn, commit_gen, rep_gen, loc
 		/* Set the last-locked lsn */
 		// This can cause an early ack regardless of the value of gbl_early.
 		__rep_set_last_locked(dbenv, &(rctl->lsn));
+		Pthread_mutex_lock(&dbenv->locked_lsn_lk);
+		dbenv->serial_apply_lsn = rctl->lsn;
+		Pthread_mutex_unlock(&dbenv->locked_lsn_lk);
 
 		/* got all the locks.  ack back early */
 		/* nor a dist-commit of a schema change */
@@ -5982,6 +5985,10 @@ err:
 	}
 
 err1:
+	Pthread_mutex_lock(&dbenv->locked_lsn_lk);
+	ZERO_LSN(dbenv->serial_apply_lsn);
+	Pthread_mutex_unlock(&dbenv->locked_lsn_lk);
+
 	if (ret != 0 && ret != DB_LOCK_DEADLOCK) {
 		logmsg(LOGMSG_ERROR, "%s failed at line %d with %d\n", __func__,
 				line, ret);
@@ -9564,6 +9571,55 @@ __rep_inflight_txns_older_than_lsn(DB_ENV *dbenv, DB_LSN *lsn)
 	}
 	Pthread_mutex_unlock(&dbenv->recover_lk);
 	return 0;
+}
+
+static int
+__rep_locked_txn_unapplied(DB_ENV *dbenv, DB_LSN *lsn)
+{
+	struct __recovery_processor *rp;
+	int unapplied = 0;
+
+	Pthread_mutex_lock(&dbenv->locked_lsn_lk);
+	if (!IS_ZERO_LSN(dbenv->serial_apply_lsn) &&
+		log_compare(&dbenv->serial_apply_lsn, lsn) <= 0)
+		unapplied = 1;
+	Pthread_mutex_unlock(&dbenv->locked_lsn_lk);
+	if (unapplied)
+		return 1;
+
+	Pthread_mutex_lock(&dbenv->recover_lk);
+	LISTC_FOR_EACH(&dbenv->inflight_transactions, rp, lnk) {
+		if (log_compare(&rp->commit_lsn, lsn) <= 0) {
+			unapplied = 1;
+			break;
+		}
+	}
+	Pthread_mutex_unlock(&dbenv->recover_lk);
+	return unapplied;
+}
+
+/*
+ * A replica may ack a transaction once it holds the transaction's page
+ * locks, before the pages are written.  Readers that bypass the lock
+ * manager and read database files directly call this first to see
+ * every transaction the replica has locked so far.  Those transactions
+ * already hold all of their locks, so they finish without waiting on
+ * the caller.
+ */
+// PUBLIC: void __rep_wait_for_locked_txns __P((DB_ENV *));
+void
+__rep_wait_for_locked_txns(DB_ENV *dbenv)
+{
+	DB_LSN lsn;
+
+	Pthread_mutex_lock(&dbenv->locked_lsn_lk);
+	lsn = dbenv->last_locked_lsn;
+	Pthread_mutex_unlock(&dbenv->locked_lsn_lk);
+	if (IS_ZERO_LSN(lsn))
+		return;
+
+	while (!gbl_exit && __rep_locked_txn_unapplied(dbenv, &lsn))
+		poll(NULL, 0, 10);
 }
 
 // PUBLIC: int __dbenv_get_rep_lsns __P((DB_ENV *, DB_LSN *, DB_LSN *, int *));
