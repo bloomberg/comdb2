@@ -402,8 +402,6 @@ its own PR against `main`; none has been opened yet.
 
 - **TODO**: Make `get_one_explain_line()` in `db/sqlexplain.c` describe every 3.51 opcode and P5 flag; it misses `OP_ElseEq` and the `SQLITE_NULLEQ`/`SQLITE_NOTNULL` comparison flags, among others.
 
-- **TODO**: Port comdb2's json1.c changes to `src/json.c`: `jsonAppendSqlValue` for comdb2 types (datetime, interval, decimal), inf/nan number parsing, and `access_flag` on the `json_each`/`json_tree` modules; cson keeps its private json1.c until it is rewritten.
-
 - **TODO**: Implement `sqlite3BtreeIsEmpty()` in `db/sqlglue.c` without a recorded seek, so `OP_IfEmpty` can skip empty inner tables of 3+-way joins and empty EXCEPT/INTERSECT left-hand sides; the stub always answers "not empty".
 
 - **TODO**: Add a test to `tests/nextsequence.test` that checks `831363a46` hasn't regressed. That commit stopped the comparison opcodes from cutting `Mem.flags` down to u16. If they do it again, this reproducer from its commit message asserts in `sqlite3VdbeSerialType()` on a Debug build:
@@ -897,6 +895,43 @@ until the tree builds.
 ### `sqlite/src/global.c`
 
 - Disable SQLite page cache because we use BerkeleyDB.
+
+### `sqlite/src/json.c`
+
+- **DECISION**: Port comdb2's two JSON value patches from the old
+  `ext/misc/json1.c` into `json.c`, and leave out its number parser.
+
+  Datetime, interval and decimal values are written into JSON as their text
+  form, as json1.c did. 3.28 had one place that turned an SQL value into
+  JSON; 3.51 has two (`jsonAppendSqlValue` for json_object, json_array,
+  json_quote and json_group_*, and `jsonFunctionArgToBlob` for json_set,
+  json_insert and json_replace), so both carry the same case labels. Without
+  them the first group fails with "JSON cannot hold BLOB values" and the
+  second silently stores null.
+
+  json1.c parsed numbers with `strtod`, so a plain `json_valid()` accepted
+  inf, infinity, nan and AIX's NaNQ. 3.51 parses inf and nan itself but marks
+  them as JSON5. In the comdb2 build they count as standard JSON again, and
+  NaNQ is added to `aNanInfName[]`, because cson writes non-finite doubles
+  as unquoted inf and nan.
+
+  3.51 converts these tokens when it parses JSON into JSONB, so they do not
+  survive a round trip through a JSON function the way they did on 3.28.
+  inf and -inf come back as `9e999` and `-9e999`, which still read as
+  infinity. nan becomes JSON `null`, so `json()` and `json_set()` write
+  `null` where 3.28 echoed `nan`, and `json_type()` says `null` instead of
+  `real`. Extracting nan as an SQL value gives NULL on both versions, since
+  SQL has no NaN. JSON text stored in a column is never changed. Keeping
+  the nan token would need a new JSONB encoding plus render and extract
+  changes, and RFC 8259 has no NaN, so this is left as is.
+
+  The `json_each` module also gets json1.c's
+  `access_flag = (CDB2_ALLOW_ALL|CDB2_HIDDEN)`, so json_each, json_tree,
+  jsonb_each and jsonb_tree stay out of comdb2_systables like the other
+  table-valued functions. 3.51 registers these modules on first use, so
+  without the flag the listing depends on what the connection has run.
+
+  cson keeps its private copy of json1.c until it is rewritten.
 
 ### `sqlite/src/loadext.c`
 
