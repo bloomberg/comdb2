@@ -1117,6 +1117,9 @@ static const struct NanInfName {
   { 'n', 'N', 3, JSONB_NULL, 4, "NaN", "null" },
   { 'q', 'Q', 4, JSONB_NULL, 4, "QNaN", "null" },
   { 's', 'S', 4, JSONB_NULL, 4, "SNaN", "null" },
+#if defined(SQLITE_BUILDING_FOR_COMDB2)
+  { 'n', 'N', 4, JSONB_NULL, 4, "NaNQ", "null" },  /* NaN as printed on AIX */
+#endif
 };
 
 
@@ -1872,7 +1875,10 @@ json_parse_restart:
           if( (z[i+1]=='I' || z[i+1]=='i')
            && sqlite3StrNICmp(&z[i+1], "inf",3)==0
           ){
+#if !defined(SQLITE_BUILDING_FOR_COMDB2)
+            /* comdb2 treats -inf as standard JSON; see aNanInfName[] */
             pParse->hasNonstd = 1;
+#endif
             if( z[i]=='-' ){
               jsonBlobAppendNode(pParse, JSONB_FLOAT, 6, "-9e999");
             }else{
@@ -2027,6 +2033,10 @@ json_parse_restart:
       }else{
         jsonBlobAppendOneByte(pParse, JSONB_NULL);
       }
+#if defined(SQLITE_BUILDING_FOR_COMDB2)
+      /* cson writes inf and nan unquoted, so json_valid() must accept them */
+      if( aNanInfName[k].c1!='i' && aNanInfName[k].c1!='n' )
+#endif
       pParse->hasNonstd = 1;
       return i + nn;
     }
