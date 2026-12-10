@@ -11,15 +11,11 @@ writer that wants one of those pages waits out the whole sort.  On a 1M-row
 sort that was measured at 29.5s, with the writer blocked for 29.47s of it in a
 single lock wait.
 
-Whether a page lock survives into the sort at all depends on the plan.  comdb2
-builds with -DSQLITE_ENABLE_EARLY_CURSOR_CLOSE, so sqlite3WhereEnd() normally
-closes each participating cursor as soon as the input scan ends, and comdb2's
-sqlite3BtreeCloseCursor() genuinely drops its page lock there.  That close is
-skipped for a few plan shapes, MULTI-INDEX OR among them.  In the bytecode for
-this test's query the data cursor is closed before the sort but the index
-cursor is not, and it is still parked at the tail of the branch it scanned
-last -- which is why the writer below deletes a row from the tail of the ixb
-branch rather than an arbitrary one.
+SQLite closes a scan's cursors only when the statement ends, so every cursor
+the query opened stays open through the sort, each holding the page lock of
+the page it is parked on.  In this test's query the index cursor is parked at
+the tail of the branch it scanned last -- which is why the writer below
+deletes a row from the tail of the ixb branch rather than an arbitrary one.
 
 The fix, sort_release_check_interval, checks for a page-lock waiter from inside
 the sorter's merge loop and does a page-locks-only release there.  The curtran
