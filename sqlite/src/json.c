@@ -805,6 +805,14 @@ static void jsonAppendSqlValue(
       jsonAppendRaw(p, z, n);
       break;
     }
+#if defined(SQLITE_BUILDING_FOR_COMDB2)
+    case SQLITE_DATETIME:
+    case SQLITE_DATETIMEUS:
+    case SQLITE_INTERVAL_YM:
+    case SQLITE_INTERVAL_DS:
+    case SQLITE_INTERVAL_DSUS:
+    case SQLITE_DECIMAL:
+#endif
     case SQLITE_TEXT: {
       const char *z = (const char*)sqlite3_value_text(pValue);
       u32 n = (u32)sqlite3_value_bytes(pValue);
@@ -3372,6 +3380,14 @@ static int jsonFunctionArgToBlob(
       }
       break;
     }
+#if defined(SQLITE_BUILDING_FOR_COMDB2)
+    case SQLITE_DATETIME:
+    case SQLITE_DATETIMEUS:
+    case SQLITE_INTERVAL_YM:
+    case SQLITE_INTERVAL_DS:
+    case SQLITE_INTERVAL_DSUS:
+    case SQLITE_DECIMAL:
+#endif
     case SQLITE_TEXT: {
       const char *zJson = (const char*)sqlite3_value_text(pArg);
       int nJson = sqlite3_value_bytes(pArg);
