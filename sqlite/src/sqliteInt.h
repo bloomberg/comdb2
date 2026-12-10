@@ -1494,11 +1494,7 @@ int comdb2UpsertIdx(Vdbe *v);
 */
 #include "os.h"
 #include "pager.h"
-#if defined(SQLITE_BUILDING_FOR_COMDB2)
-#include "sqlite_btree.h"
-#else /* defined(SQLITE_BUILDING_FOR_COMDB2) */
 #include "btree.h"
-#endif /* defined(SQLITE_BUILDING_FOR_COMDB2) */
 #include "vdbe.h"
 #include "pcache.h"
 #include "mutex.h"

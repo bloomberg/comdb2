@@ -75,7 +75,7 @@
 #include "sql.h"
 #include <sqliteInt.h>
 #include <vdbeInt.h>
-#include <sqlite_btree.h>
+#include <btree.h>
 #include <os.h>
 #include <sqlite3.h>
 
