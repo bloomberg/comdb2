@@ -475,6 +475,44 @@ its own PR against `main`; none has been opened yet.
   3.51 or later, or isolating sqlitex behind one adapter (the design parked on
   the `sqlitex-isolate` branch of the `schakravorti/bb-plugins` fork).
 
+- **TODO**: Decide how a reader releases its page locks once a scan has ended,
+  now that SQLite no longer closes the scan's cursors early.
+
+  3.28 had a compile-time option, `SQLITE_ENABLE_EARLY_CURSOR_CLOSE`, that made
+  `sqlite3WhereEnd()` close each scan cursor as soon as its loop finished.
+  comdb2 built with it, and comdb2's `sqlite3BtreeCloseCursor()` drops the
+  cursor's page lock, so a query that scans and then sorts held no page locks
+  during the sort or while it returned rows. Upstream removed the option in
+  3.39.0 (`a76ac88a`, the RIGHT JOIN work, with no reason given), and we have
+  dropped the flag. In 3.51 the cursors stay open until the statement ends.
+
+  During a sort this is already handled: `comdb2_sort_release_check()` drops
+  page locks if a writer is waiting. While sorted rows are returned to a fast
+  client, nothing releases them: reading sorter output moves no btree cursor,
+  `sql_release_locks_on_emit_row` is off by default, and the slow-reader path
+  only runs when the socket blocks. A writer that wants one of those pages
+  waits until the query ends. Plans that never closed early on 3.28, such as
+  MULTI-INDEX OR, already behaved this way.
+
+  Options being weighed:
+  - Restore the deleted block in `sqlite3WhereEnd()`. This is a local SQLite
+    patch, and in 3.51 it closes left-side cursors that the RIGHT JOIN
+    post-processing then uses. It only works because `OP_NullRow` reopens a
+    closed cursor, so it would have to be skipped for queries with a RIGHT
+    JOIN (`JT_LTORJ`).
+  - Check for a page-lock waiter while sorted rows are read out, reusing
+    `comdb2_sort_release_check()`.
+  - Check for a page-lock waiter whenever a row is emitted, releasing page
+    locks only.
+  - Release page locks when a scan reaches its end. Page-lock cursors cannot
+    be released one at a time, so this would need a new bdb call.
+
+  First measure how long a writer actually waits, both during the sort and
+  while rows are returned, on main, on `sqlite-wip`, and with each option.
+  Earlier measurements only showed whether the lock was held, with no writer
+  waiting. `sql_cost` also changed when the early close went away, because
+  comdb2 lists cost lines in the order cursors close.
+
 ## Post-merge checklist
 
 Loose ends found while merging `sqlite/src`. None of them can be checked
