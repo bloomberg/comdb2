@@ -1231,14 +1231,24 @@ void get_one_explain_line(struct sqlclntstate *clnt, sqlite3 *hndl, strbuf *out,
     case OP_VCreate:
     case OP_VDestroy:
     case OP_VOpen:
+        if (op->opcode == OP_VOpen) {
+            bzero(&cur[op->p1], sizeof(struct cursor_info));
+            cur[op->p1].vtab_table = op->p4.pVtab->pMod->pEpoTab;
+        }
         strbuf_appendf(out, "Open %s cursor [%d] on ",
                 (op->opcode != OP_OpenWrite ? "read" : "write"), op->p1);
         strbuf_appendf(out, "virtual table %s", op->p4.pVtab->pMod->zName);
         break;
-    case OP_VColumn:
-        /* zComment is of the form <systbl_name>.<systbl_columnname>*/
-        strbuf_appendf(out, "R[%d] = %s",op->p3, op->zComment);
+    case OP_VColumn: {
+        Table *tab = cur[op->p1].vtab_table;
+        if (tab && op->p2 >= 0 && op->p2 < tab->nCol)
+            strbuf_appendf(out, "R[%d] = %s.%s", op->p3, tab->zName,
+                           tab->aCol[op->p2].zCnName);
+        else
+            strbuf_appendf(out, "R[%d] = column %d of cursor [%d]", op->p3,
+                           op->p2, op->p1);
         break;
+    }
     case OP_VNext:
         strbuf_appendf(
             out, "Move cursor [%d] to next entry. If entry exists, go to %d",
