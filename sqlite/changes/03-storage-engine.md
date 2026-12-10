@@ -11,10 +11,7 @@ Comdb2 replaces SQLite's built-in btree/pager storage layer with **BerkeleyDB** 
 - `sqlite/src/vdbeaux.c` - VDBE preparation for custom storage
 - `sqlite/src/build.c` - Schema operations for custom storage
 - `sqlite/src/sqliteInt.h` - BtCursor and Btree structure adjustments
-
-## New Files
-
-- `sqlite/src/sqlite_btree.h` - Btree interface definitions
+- `sqlite/src/btree.h` - Replaced wholesale with the interface to Comdb2's btree layer
 
 ## How To
 

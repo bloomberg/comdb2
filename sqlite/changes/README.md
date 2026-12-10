@@ -45,6 +45,7 @@ These files have extensive modifications and are most likely to require attentio
 | `func.c` | ~80 blocks | Built-in functions |
 | `select.c` | ~70 blocks | Query optimization |
 | `insert.c` | ~50 blocks | Distributed INSERT |
+| `btree.h` | whole file | Interface to Comdb2's btree layer |
 
 ### New Files
 
@@ -58,7 +59,6 @@ These files are entirely Comdb2 additions:
 | `dttz.c` | Datetime with timezone |
 | `md5.c/h` | Query fingerprinting |
 | `sqlite_tunables.c/h` | Runtime configuration |
-| `sqlite_btree.h` | Btree interface |
 
 ## Patches and Documentation
 
