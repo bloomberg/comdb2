@@ -4724,6 +4724,9 @@ check_version:
             /* cache analyze gen first because gbl_analyze_gen is NOT protected
              * by schema_lk */
             thd->analyze_gen = gbl_analyze_gen;
+            /* The stats loaded below count as current for this analyze gen, so
+             * they must not use a disableskipscan value older than it. */
+            get_disable_skipscan_all();
             int rc = sqlite3_open_serial("db", &thd->sqldb, thd);
             if (rc != 0) {
                 logmsg(LOGMSG_ERROR, "%s:sqlite3_open_serial failed %d: %s\n", __func__,
