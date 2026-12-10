@@ -99,6 +99,7 @@ struct cdb2_hndl {
     int num_shards_sameroom;
     int node_seq; /* fail over to the `node_seq'-th host */
     int in_trans;
+    int trans_begin_only; /* nothing sent since a begin the server marked resumable */
     int temp_trans;
     int is_retry;
     int is_chunk;

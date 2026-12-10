@@ -35,7 +35,9 @@ static int select_n(cdb2_hndl_tp *hndl, int n)
 
 /* Lose the connection mid-transaction so cdb2api reconnects, fails the
  * statement with TRAN_IO_ERROR, and leaves the handle "in_trans" on a
- * connection the server knows nothing about. Then end the transaction. */
+ * connection the server knows nothing about. Then end the transaction.
+ * Run a statement before the disconnect: a transaction that has only run
+ * begin is restarted on the new connection instead of failing. */
 static int run(const char *db, const char *endtxn, int expected_rc)
 {
     cdb2_hndl_tp *hndl = NULL;
@@ -44,6 +46,7 @@ static int run(const char *db, const char *endtxn, int expected_rc)
 
     rc = cdb2_run_statement(hndl, "begin");
     assert(rc == 0);
+    assert(select_n(hndl, 100) == 0);
 
     int connects = get_num_sql_connects();
     set_fail_read(1);
