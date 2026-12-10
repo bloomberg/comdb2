@@ -92,6 +92,8 @@ static int prepare_changes(struct schema_change_type *s, struct dbtable *db,
             sc_client_error(s, "cannot change size of byte array without dbpad");
         } else if (changed == SC_BAD_DBSTORE_FUNC_NOT_NULL) {
             sc_client_error(s, "column must be nullable to use a function as its default value");
+        } else if (changed == SC_BAD_DECIMAL_LEN) {
+            sc_client_error(s, "cannot change size of decimal field");
         }
         sc_errf(s, "Failed to process schema!\n");
         return -1;
