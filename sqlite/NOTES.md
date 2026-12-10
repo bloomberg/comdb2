@@ -454,6 +454,27 @@ its own PR against `main`; none has been opened yet.
   then fails because a restarted participant can't register with portmux;
   that hasn't been looked into yet.
 
+- **TODO**: Decide when to bring bb-plugins' sqlitex up to date with the 3.51
+  btree interface.
+
+  sqlitex is a copy of SQLite 3.8.9 in the bb-plugins repository. It calls
+  the btree functions in `db/sqlglue.c` through its own prototypes in
+  `sqlitex/sqlite_btree.h`, and the linker only matches names, so a changed
+  argument list still links. 3.51 changed three of them:
+  `sqlite3BtreeCount()` now takes a leading `sqlite3*`,
+  `sqlite3BtreeClearTable()` writes an `i64` where sqlitex passes an `int*`,
+  and `sqlite3BtreeIntegrityCheck()` has a different signature. sqlitex's
+  `Next`, `Previous` and `Insert` prototypes already differ from comdb2's on
+  main.
+
+  None of this runs today. sqlitex only prepares statements, and the only
+  bytecode it executes is the `sqlite_master` scan when it loads the schema.
+  The calls are in its `OP_Count`, `OP_Clear` and `OP_IntegrityCk`. If
+  sqlitex ever executes more than that, the mismatches corrupt memory. Fixing
+  them could mean disabling those three opcodes when sqlitex is built against
+  3.51 or later, or isolating sqlitex behind one adapter (the design parked on
+  the `sqlitex-isolate` branch of the `schakravorti/bb-plugins` fork).
+
 ## Post-merge checklist
 
 Loose ends found while merging `sqlite/src`. None of them can be checked
