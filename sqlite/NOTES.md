@@ -513,6 +513,21 @@ its own PR against `main`; none has been opened yet.
   waiting. `sql_cost` also changed when the early close went away, because
   comdb2 lists cost lines in the order cursors close.
 
+- **TODO**: Make test clients that check results only with `assert()` fail in
+  release builds too, on `main`.
+
+  `main`'s CI builds RelWithDebInfo with `-DNDEBUG`, which compiles `assert()`
+  out. A test client whose checks are all asserts then always exits 0 and
+  passes whatever happens, unless it crashes or hangs. `sqlite-wip` builds
+  Debug, which turned those checks back on and showed that
+  `tests/tools/cdb2api_stale_localcache.cpp` had been passing on `main`
+  without checking anything. On `main` it bypasses the local cache it is
+  meant to test, so a Debug build fails its first check. Many other
+  `tests/tools` clients use the same assert-only style and haven't been
+  surveyed. Adding `#undef NDEBUG` to the test tools was turned down. The fix
+  is to replace the asserts with checks that print the failure and exit
+  non-zero in every build type.
+
 ## Post-merge checklist
 
 Loose ends found while merging `sqlite/src`. None of them can be checked
