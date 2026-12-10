@@ -181,6 +181,9 @@ struct host_node_tag {
     int closed;
 
     unsigned num_queue_full; /* how often we hit queue full issue */
+    int64_t wr_pending;
+    int64_t wr_bytes_sent;
+    int wr_congested;
 
     struct in_addr addr;
 

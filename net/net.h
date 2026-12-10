@@ -405,6 +405,19 @@ int sync_state_to_protobuf(int);
 struct fdb_hbeats;
 struct dist_hbeats;
 void increase_net_buf(void);
+struct net_wr_pressure {
+    struct interned_string *host;
+    int64_t pending;
+    int64_t bytes_sent;
+    int64_t lag_bytes; /* master LSN minus this node's acked LSN, filled in by bdb */
+    unsigned drops;
+    int connected;
+    int congested; /* set above wr_max / 2 queued, cleared at wr_max / 4 */
+    int suppressed;
+};
+int net_get_wr_pressure(netinfo_type *netinfo_ptr, struct net_wr_pressure *peers, int max, size_t *wr_max);
+/* Called from the net thread when a connection's queue drops under a watermark or it disconnects */
+void net_set_wr_relief_hook(void (*hook)(void));
 int enable_fdb_heartbeats(struct fdb_hbeats*);
 int disable_fdb_heartbeats_and_free(struct fdb_hbeats *);
 int enable_dist_heartbeats(struct dist_hbeats *);

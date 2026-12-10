@@ -400,6 +400,8 @@ struct event_info {
     struct evbuffer *wr_buf;
     struct event *wr_ev;
     time_t wr_full;
+    int wr_congested;
+    size_t wr_pending;
 };
 
 #define EVENT_HASH_KEY_SZ 128
@@ -977,6 +979,23 @@ static void update_net_info(struct net_info *n, int fd, int port)
     n->netinfo_ptr->myport = port;
 }
 
+static void (*wr_relief_hook)(void);
+
+static void set_queued_marks(struct event_info *e, size_t pending)
+{
+    size_t wr_max = e->net_info->wr_max;
+    int congested = pending > (e->wr_congested ? wr_max / 4 : wr_max / 2);
+    int relief = (e->wr_congested && !congested) || (e->wr_pending > wr_max / 16 && pending <= wr_max / 16);
+    e->wr_congested = congested;
+    e->wr_pending = pending;
+    if (e->host_node_ptr) {
+        XCHANGE64(e->host_node_ptr->wr_pending, (int64_t)pending);
+        XCHANGE32(e->host_node_ptr->wr_congested, congested);
+    }
+    if (relief && wr_relief_hook)
+        wr_relief_hook();
+}
+
 static void do_disable_write(struct event_info *e)
 {
     check_wr_thd();
@@ -992,6 +1011,7 @@ static void do_disable_write(struct event_info *e)
         evbuffer_free(e->wr_buf);
         e->wr_buf = NULL;
     }
+    set_queued_marks(e, 0);
     e->got_hello = 0;
     e->got_hello_reply = 0;
 }
@@ -1142,6 +1162,12 @@ static void check_rd_full(struct event_info *e)
         hprintf("SUSPENDING RD outstanding:%zu bytes\n", outstanding);
 }
 
+/* Call with wr_lk held */
+static void update_queued_marks(struct event_info *e)
+{
+    set_queued_marks(e, evbuffer_get_length(e->flush_buf) + evbuffer_get_length(e->wr_buf));
+}
+
 static void check_wr_full(struct event_info *e)
 {
     if (e->wr_full) return;
@@ -1183,9 +1209,12 @@ static void writecb(int fd, short what, void *data)
             return;
         }
         e->sent_at = time(NULL);
+        if (e->host_node_ptr)
+            ATOMIC_ADD64(e->host_node_ptr->wr_bytes_sent, rc);
         Pthread_mutex_lock(&e->wr_lk);
         evbuffer_add_buffer(e->wr_buf, e->flush_buf);
         len = evbuffer_get_length(e->wr_buf);
+        update_queued_marks(e);
         if (len == 0) {
             event_del(e->wr_ev);
             if (e->wr_full) {
@@ -1204,6 +1233,7 @@ static void flush_evbuffer(struct event_info *e, int nodelay)
         event_add(e->wr_ev, NULL);
     }
     check_wr_full(e);
+    update_queued_marks(e);
 }
 
 static void send_decom_all(int dummyfd, short what, void *data)
@@ -3708,7 +3738,11 @@ static void do_add_host(int accept_fd, short what, void *data)
 static inline int skip_send(struct event_info *e, int nodrop, int check_hello)
 {
     if (e->fd == -1 || e->decomissioned || (check_hello && !e->got_hello)) return -3;
-    if (e->wr_full && !nodrop) return -2;
+    if (e->wr_full && !nodrop) {
+        if (e->host_node_ptr)
+            e->host_node_ptr->num_queue_full++;
+        return -2;
+    }
     return 0;
 }
 
@@ -4304,6 +4338,36 @@ void net_queue_stat_iterate_evbuffer(netinfo_type *netinfo_ptr, QSTATITERFP func
         func(arg, &stat); /* net_to_systable */
         Pthread_mutex_destroy(&stat.lock);
     }
+}
+
+int net_get_wr_pressure(netinfo_type *netinfo_ptr, struct net_wr_pressure *peers, int max, size_t *wr_max)
+{
+    struct net_info *n = netinfo_ptr->net_info;
+    int count = 0;
+    *wr_max = n ? n->wr_max : 0;
+    if (!n)
+        return 0;
+    Pthread_rwlock_rdlock(&netinfo_ptr->lock);
+    for (host_node_type *h = netinfo_ptr->head; h && count < max; h = h->next) {
+        if (h->host == netinfo_ptr->myhostname)
+            continue;
+        peers[count].host = h->host_interned;
+        peers[count].pending = ATOMIC_LOAD64(h->wr_pending);
+        peers[count].bytes_sent = ATOMIC_LOAD64(h->wr_bytes_sent);
+        peers[count].congested = ATOMIC_LOAD32(h->wr_congested);
+        peers[count].drops = h->num_queue_full;
+        peers[count].connected = h->fd != -1;
+        peers[count].lag_bytes = 0;
+        peers[count].suppressed = 0;
+        ++count;
+    }
+    Pthread_rwlock_unlock(&netinfo_ptr->lock);
+    return count;
+}
+
+void net_set_wr_relief_hook(void (*hook)(void))
+{
+    wr_relief_hook = hook;
 }
 
 void increase_net_buf(void)
