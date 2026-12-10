@@ -11,13 +11,14 @@
 #include <btree/bt_lrcache.h>
 
 #include <pthread.h>
+#include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
 
 #include <comdb2_atomic.h>
 #include <logmsg.h>
 
-int gbl_leaf_range_cache = 0;
+int gbl_leaf_range_cache = 1;
 int gbl_leaf_range_cache_slots = 0;
 int gbl_leaf_range_cache_mb = 0;
 int gbl_leaf_range_cache_test_delay_us = 0;
@@ -25,7 +26,6 @@ int gbl_leaf_range_cache_test_delay_us = 0;
 __thread uint64_t lrc_cnt[LRC_NCOUNTERS];	/* this thread's counts */
 static uint64_t lrc_total[LRC_NCOUNTERS];	/* all threads', see lrc_flush */
 static uint64_t lrc_used;	/* budget units reserved by all files */
-static uint64_t lrc_budget_seen; /* the budget last computed, for stats */
 static __thread uint32_t lrc_rnd = 2463534242u;	/* lrc_random's state */
 
 /*
@@ -51,14 +51,13 @@ static __thread uint32_t lrc_rnd = 2463534242u;	/* lrc_random's state */
  * full one doubles into a copy, and replaced copies are kept until the handle
  * closes (a reader may still be in one).
  *
- * All files together hold at most leaf_range_cache_mb of memory, counted in
- * 12-byte units (lrc_units: each allocation's size and the allocator's cost
- * for it), or by default one unit per 256 bytes of buffer pool, that is about
- * 5% of the pool's size. It is allocated on top of the pool: an entry is
- * worth having even when its leaf is not in the pool, as it saves the walk
- * through the internal pages. To cache every leaf of a table, the budget
- * needs about 18 bytes per 4 KB data page of all its stripes, about 0.45% of
- * their size.
+ * Memory is counted in 12-byte units (lrc_units: each allocation's size and
+ * the allocator's cost for it). By default it is not limited: the caches grow
+ * to every leaf looked up, about 18 bytes per 4 KB data page of all stripes,
+ * about 0.45% of the data files' size. leaf_range_cache_mb above 0 limits all
+ * files together; once that is used up, new parents evict cached ones. The
+ * memory is on top of the buffer pool: an entry is worth having even when its
+ * leaf is not in the pool, as it saves the walk through the internal pages.
  */
 #define LRC_NONE 0		/* top entry: no block, not cached */
 
@@ -191,34 +190,25 @@ lrc_random(void)
 }
 
 /*
- * Budget units all files may reserve together: leaf_range_cache_mb, or by
- * default one unit (12 bytes) per 256 bytes of buffer pool. Computed on each
- * use, as the setting can change at run time.
+ * Budget units all files may reserve together: leaf_range_cache_mb, or no
+ * limit when it is 0. Read on each use, as the setting can change at run time.
  */
 static uint64_t
-lrc_budget(DB_ENV *dbenv)
+lrc_budget(void)
 {
 	int mb = gbl_leaf_range_cache_mb;
-	uint64_t budget;
 
-	if (mb > 0)
-		budget = (uint64_t)mb * 1048576 /
-		    (sizeof(uint64_t) + sizeof(uint32_t));
-	else
-		budget = ((uint64_t)dbenv->mp_gbytes * GIGABYTE +
-		    dbenv->mp_bytes) / 256;
-	/* Only when it changes: this runs on every search of a file without
-	   memory once the budget is used up, so it must not write each time. */
-	if (ATOMIC_LOAD64(lrc_budget_seen) != budget)
-		ATOMIC_STORE64_REL(lrc_budget_seen, budget);
-	return (budget);
+	if (mb <= 0)
+		return (UINT64_MAX);
+	return ((uint64_t)mb * 1048576 /
+	    (sizeof(uint64_t) + sizeof(uint32_t)));
 }
 
 /* Budget units not reserved yet. */
 static uint64_t
-lrc_room(DB_ENV *dbenv)
+lrc_room(void)
 {
-	uint64_t budget = lrc_budget(dbenv), used = ATOMIC_LOAD64(lrc_used);
+	uint64_t budget = lrc_budget(), used = ATOMIC_LOAD64(lrc_used);
 
 	return (used < budget ? budget - used : 0);
 }
@@ -231,11 +221,11 @@ lrc_room(DB_ENV *dbenv)
 static int
 lrc_reserve(DB *dbp, struct lrc_file *f, uint64_t want)
 {
-	uint64_t budget = lrc_budget(dbp->dbenv), used;
+	uint64_t budget = lrc_budget(), used;
 
 	used = ATOMIC_LOAD64(lrc_used);
 	do {
-		if (used + want > budget)
+		if (want > budget || used > budget - want)
 			return (0);
 	} while (!CAS64(lrc_used, used, used + want));
 	if (f != NULL)
@@ -674,14 +664,14 @@ lrc_blk_get(DB *dbp, struct lrc_file *f, struct lrc_top *t, uint32_t n)
 	 * After a new block that didn't fit, retry only once there is more
 	 * room; after a failed allocation, on the next new parent.
 	 */
-	room = lrc_room(dbp->dbenv);
+	room = lrc_room();
 	if (!f->nogrow || room > f->room) {
 		if ((got = lrc_blk_new(dbp, f, t, n, &blk)) > 0) {
 			f->nogrow = 0;
 			return (blk);
 		}
 		/* The room left now: others may have taken some since. */
-		f->room = got < 0 ? 0 : lrc_room(dbp->dbenv);
+		f->room = got < 0 ? 0 : lrc_room();
 		f->nogrow = 1;
 	}
 
@@ -795,7 +785,10 @@ out:
 	pthread_mutex_unlock(&f->lk);
 }
 
-/* 'stat lrcache': memory in use and the budget (in 12-byte units), counters. */
+/*
+ * 'stat lrcache': memory in use and the budget (in 12-byte units, 0 for no
+ * limit), counters.
+ */
 void
 lrc_print_stats(void)
 {
@@ -803,19 +796,19 @@ lrc_print_stats(void)
 		"lookups", "misses", "direct", "fallbacks", "merges", "evictions"
 	};
 	uint64_t used = ATOMIC_LOAD64(lrc_used);
-	uint64_t budget = gbl_leaf_range_cache_mb > 0 ?
-	    (uint64_t)gbl_leaf_range_cache_mb * 1048576 /
-	    (sizeof(uint64_t) + sizeof(uint32_t)) :
-	    ATOMIC_LOAD64(lrc_budget_seen);
+	uint64_t budget = lrc_budget();
 	size_t esz = sizeof(uint64_t) + sizeof(uint32_t);	/* bytes per unit */
 	int i;
 
 	logmsg(LOGMSG_USER, "leaf_range_cache: %s, %llu units (%llu KB) "
 	    "allocated\n", gbl_leaf_range_cache ? "on" : "off",
 	    (unsigned long long)used, (unsigned long long)used * esz / 1024);
-	/* The pool's share as of the last reservation (0 before any). */
-	logmsg(LOGMSG_USER, "  %-10s %llu units (%llu KB)\n", "budget",
-	    (unsigned long long)budget, (unsigned long long)budget * esz / 1024);
+	if (budget == UINT64_MAX)
+		logmsg(LOGMSG_USER, "  %-10s 0 (no limit)\n", "budget");
+	else
+		logmsg(LOGMSG_USER, "  %-10s %llu units (%llu KB)\n", "budget",
+		    (unsigned long long)budget,
+		    (unsigned long long)budget * esz / 1024);
 	logmsg(LOGMSG_USER, "  %-10s %llu\n", "nobudget",
 	    (unsigned long long)ATOMIC_LOAD64(lrc_total[LRC_NOBUDGET]));
 	for (i = 0; i < LRC_NOBUDGET; i++)
