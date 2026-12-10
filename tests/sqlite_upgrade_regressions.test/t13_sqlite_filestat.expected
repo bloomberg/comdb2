@@ -1,0 +1,2 @@
+[SELECT sqlite_filestat('main')] failed with rc -3 no such function: sqlite_filestat
+(1=1)
