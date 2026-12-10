@@ -2297,6 +2297,7 @@ case OP_Remainder: {           /* same as TK_REM, in1, in2, out3 */
   type2 = pIn2->flags;
   pOut = &aMem[pOp->p3];
 #if defined(SQLITE_BUILDING_FOR_COMDB2)
+  u16 comdb2Types = (type1|type2) & (MEM_Datetime|MEM_Interval);
   assert( pOut->db );
 
   /* SQLite may reuse a Mem object. If the Mem object has dynamically allocated
@@ -2473,6 +2474,13 @@ fp_math:
 #endif
   }
 #if defined(SQLITE_BUILDING_FOR_COMDB2)
+  /* numericType() reports a datetime or interval as non-numeric, so arithmetic
+  ** with one that the block above does not handle is done in floating point.
+  ** Unless the other operand is real, a whole result is an integer. */
+  if( comdb2Types && (pOut->flags & MEM_Real)
+   && ((type1|type2) & MEM_Real)==0 ){
+    sqlite3VdbeIntegerAffinity(pOut);
+  }
   if( !pOut->db ) pOut->db = db; /* wiped from datetime funcs */
 #endif /* defined(SQLITE_BUILDING_FOR_COMDB2) */
   break;
