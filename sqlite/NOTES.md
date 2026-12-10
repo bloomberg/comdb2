@@ -1299,6 +1299,13 @@ with and once without `-DSQLITE_BUILDING_FOR_COMDB2`.
   and the result is exactly 3.28's behaviour. The arithmetic opcodes are the
   only callers.
 
+  3.51 also dropped the last step of the floating-point path, where 3.28
+  turned a whole result back into an integer when neither operand was real.
+  So `intds + 1` came back as `2.000000`. The comdb2 block after the
+  arithmetic in `OP_Add` now puts that step back when one operand is a
+  datetime or interval. Together with the `numericType()` change, this gives
+  3.28's results.
+
 ### `sqlite/src/vdbeaux.c`
 
 - **DECISION**: Move `sqlite3VdbeSerialType()` and `sqlite3VdbeSerialPut()`
