@@ -5745,6 +5745,15 @@ int cdb2_in_client_trans() {
     return clnt->in_client_trans || (gbl_allow_old_authn_statement && clnt->dbtran.cursor_tran != NULL);
 }
 
+/* True if the current request is a remote (fdb) sql request */
+int cdb2_is_remsql()
+{
+    struct sql_thread *thd = pthread_getspecific(query_info_key);
+    if (thd == NULL || thd->clnt == NULL)
+        return 0;
+    return thd->clnt->remsql_set.is_remsql == IS_REMSQL;
+}
+
 /* Release one of the genshard partition arrays built by the SET PARTITION
  * DBS/COLS/SHARDS commands. nelems must be the count the array was allocated
  * with; the SET handlers keep remsql_set.numdbs/numcols in sync with the
