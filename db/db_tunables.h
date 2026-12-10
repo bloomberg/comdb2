@@ -1168,6 +1168,9 @@ REGISTER_TUNABLE("rep_skip_recovery", "Skip recovery if truncate won't unwind a 
                  TUNABLE_BOOLEAN, &gbl_rep_skip_recovery, 0, NULL, NULL, NULL, NULL);
 REGISTER_TUNABLE("emit_gen_commits", "Emit commit-records which include cluster generation.  (Default: on)",
                  TUNABLE_BOOLEAN, &gbl_emit_gen_commits, 0, NULL, NULL, NULL, NULL);
+REGISTER_TUNABLE("elect_vote_trailer",
+                 "Append committed gen/lsn to election votes; 0 votes like an older build.  (Default: on)",
+                 TUNABLE_BOOLEAN, &gbl_elect_vote_trailer, 0, NULL, NULL, NULL, NULL);
 REGISTER_TUNABLE("retrieve_gen_from_ckp", "Retrieve generation from ckp records.  (Default: on)", TUNABLE_BOOLEAN,
                  &gbl_retrieve_gen_from_ckp, 0, NULL, NULL, NULL, NULL);
 REGISTER_TUNABLE("recovery_ckp", "Emit a non-matchable ckp during recovery.  (Default: on)", TUNABLE_BOOLEAN,
