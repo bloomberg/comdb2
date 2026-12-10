@@ -116,6 +116,7 @@ include_directories(
   ${PROJECT_SOURCE_DIR}/sqlite/src
   ${PROJECT_SOURCE_DIR}/sqlite/ext/misc
   ${PROJECT_BINARY_DIR}/sqlite
+  ${PROJECT_BINARY_DIR}/sqlite/include
   ${PROJECT_SOURCE_DIR}/berkdb
   ${OPENSSL_INCLUDE_DIR}
   ${PROTOBUF-C_INCLUDE_DIR}

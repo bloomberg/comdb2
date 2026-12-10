@@ -92,7 +92,7 @@ include_directories(
   ${PROJECT_SOURCE_DIR}/bbinc
   ${PROJECT_BINARY_DIR}/bbinc
   ${PROJECT_SOURCE_DIR}/sqlite/src
-  ${PROJECT_BINARY_DIR}/sqlite
+  ${PROJECT_BINARY_DIR}/sqlite/include
   ${PROJECT_SOURCE_DIR}/sqlite/ext/comdb2
   ${PROJECT_SOURCE_DIR}/berkdb
   ${PROJECT_BINARY_DIR}/berkdb

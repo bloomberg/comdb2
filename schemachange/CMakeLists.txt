@@ -53,7 +53,7 @@ include_directories(
   ${PROJECT_SOURCE_DIR}/protobuf
   ${PROJECT_BINARY_DIR}/protobuf
   ${PROJECT_SOURCE_DIR}/sqlite/src
-  ${PROJECT_BINARY_DIR}/sqlite
+  ${PROJECT_BINARY_DIR}/sqlite/include
   ${PROJECT_BINARY_DIR}/berkdb
   ${PROJECT_BINARY_DIR}/bdb
   ${PROJECT_SOURCE_DIR}/build/berkdb

@@ -218,6 +218,7 @@ include_directories(
   ${PROJECT_SOURCE_DIR}/sqlite/ext/misc
   ${PROJECT_SOURCE_DIR}/sqlite/src
   ${PROJECT_BINARY_DIR}/sqlite
+  ${PROJECT_BINARY_DIR}/sqlite/include
   ${OPENSSL_INCLUDE_DIR}
   ${PROTOBUF-C_INCLUDE_DIR}
   ${PROJECT_SOURCE_DIR}/plugins/reversesql

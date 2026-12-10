@@ -39,5 +39,5 @@ macro(add_plugin LIBNAME TYPE SOURCES)
   # Plugins built outside this tree might still list sqlite/src, which no longer has sqlite3.h.
   # BEFORE keeps a system sqlite3.h on another include path from being picked up.
   add_dependencies(${LIBNAME} sqlite3_header)
-  target_include_directories(${LIBNAME} BEFORE PRIVATE ${PROJECT_BINARY_DIR}/sqlite)
+  target_include_directories(${LIBNAME} BEFORE PRIVATE ${PROJECT_BINARY_DIR}/sqlite/include)
 endmacro()
