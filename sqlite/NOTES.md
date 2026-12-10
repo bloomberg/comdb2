@@ -487,15 +487,17 @@ until the tree builds.
   changes need their comdb2 halves stripped and the rest compared with
   3.51.2. That check found dead 3.28 leftovers in
   `sqliteInt.h` (`Table.pNextZombie`, the `sqlite3WindowRemoveExpr*`
-  declarations) and `sqlite_btree.h`.
+  declarations) and `btree.h`.
   Exception: `ext/misc/regexp.c` came from a SQLite version newer than 3.51.2
   in `5a1af56b5`, so it will not match 3.51.2. Do not reset it to 3.51.2:
   that would drop features such as `X{p,}` and the `\-` escape, which
   `yast.test/regexp1.test` and `regexp2.test` check.
 
-- [ ] Rename `sqlite/src/sqlite_btree.h` back to `btree.h`. Only
-  `db/sqlglue.c` and `sqliteInt.h` include it, but check the include paths,
-  since `berkdb/dbinc/btree.h` also exists.
+- [x] Rename `sqlite/src/sqlite_btree.h` back to `btree.h`. Only
+  `db/sqlglue.c` and `sqliteInt.h` include it. `berkdb/dbinc/btree.h` doesn't
+  clash: berkdb includes it as `dbinc/btree.h`, and no target that includes
+  `<btree.h>` has `berkdb/dbinc` on its include path. bb-plugins' explain
+  plugin includes `btree.h`, so it didn't compile until the rename.
 
 - [ ] Make RelWithDebInfo the default build type again in the top-level
   `CMakeLists.txt`, as on main. This branch defaults to Debug so that CI,
@@ -1080,7 +1082,7 @@ until the tree builds.
       Signed-off-by: Shoumyo Chakravorti <schakravorti@bloomberg.net>
   ```
 
-### `sqlite/src/sqlite_btree.{h,c}`
+### `sqlite/src/btree.h`
 
 - We have completely replaced the B-Tree routines with our own to interact with
   BerkeleyDB instead. The functions are defined in `db/sqlglue.c`.
@@ -1125,7 +1127,7 @@ until the tree builds.
 - Upstream doesn't keep `sqlite3.h` in its source tree. It generates it from
   `src/sqlite.h.in` using `tool/mksqlite3h.tcl`, and we now do the same. We
   patch `src/sqlite.h.in`. The generated `sqlite3.h` is written to
-  `${PROJECT_BINARY_DIR}/sqlite` and is **not** checked in. We used to check
+  `${PROJECT_BINARY_DIR}/sqlite/include` and is **not** checked in. We used to check
   in the generated header and patch it directly, which meant keeping the same
   patches in two files, and the two had drifted apart by thirteen changes.
 
@@ -1153,6 +1155,13 @@ until the tree builds.
   that don't, such as `bdb`, `schemachange` and the five plugins, link
   `sqlite3_header` directly. (Every plugin includes `bbinc/comdb2_plugin.h`,
   so for plugins the link is in `cmake/plugin.cmake`.)
+
+- `sqlite3.h` is alone in `${PROJECT_BINARY_DIR}/sqlite/include`, away from
+  the private headers generated in `${PROJECT_BINARY_DIR}/sqlite`
+  (`parse.h`, `opcodes.h`, `keywordhash.h`). bb-plugins' sqlitex is an older
+  SQLite that generates its own copies of those. When `add_plugin` put
+  `${PROJECT_BINARY_DIR}/sqlite` first on its include path, sqlitex compiled
+  against comdb2's 3.51 copies instead.
 
 - `tests/tools` and `tools/pmux` use the *system* SQLite, not ours.
 
