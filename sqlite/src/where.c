@@ -6677,6 +6677,9 @@ static SQLITE_NOINLINE void whereAddIndexedExpr(
     p->bMaybeNullRow = (pTabItem->fg.jointype & (JT_LEFT|JT_LTORJ|JT_RIGHT))!=0;
     if( sqlite3IndexAffinityStr(pParse->db, pIdx) ){
       p->aff = pIdx->zColAff[i];
+#if defined(SQLITE_BUILDING_FOR_COMDB2)
+      if( sqlite3IsComdb2NumericAffinity(p->aff) ) p->aff = SQLITE_AFF_NUMERIC;
+#endif /* defined(SQLITE_BUILDING_FOR_COMDB2) */
     }
 #ifdef SQLITE_ENABLE_EXPLAIN_COMMENTS
     p->zIdxName = pIdx->zName;

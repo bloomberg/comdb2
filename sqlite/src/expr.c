@@ -3023,6 +3023,9 @@ int sqlite3ExprNeedsNoAffinityChange(const Expr *p, char aff){
   u8 op;
   int unaryMinus = 0;
   if( aff==SQLITE_AFF_BLOB ) return 1;
+#if defined(SQLITE_BUILDING_FOR_COMDB2)
+  if( sqlite3IsComdb2NumericAffinity(aff) ) return 0;
+#endif /* defined(SQLITE_BUILDING_FOR_COMDB2) */
   while( p->op==TK_UPLUS || p->op==TK_UMINUS ){
     if( p->op==TK_UMINUS ) unaryMinus = 1;
     p = p->pLeft;

@@ -2465,6 +2465,11 @@ struct CollSeq {
 #if defined(SQLITE_BUILDING_FOR_COMDB2)
 #define SQLITE_AFF_MASK     0x4F
 #define sqlite3IsNumericAffinity(X) (((X)&SQLITE_AFF_MASK)>=SQLITE_AFF_NUMERIC)
+/* DECIMAL and SMALL convert a value to a comdb2 decimal or a single-precision
+** float. Collapsing them into NUMERIC, as SQLite does with its own numeric
+** affinities, would hand index lookups a value of the wrong type. */
+#define sqlite3IsComdb2NumericAffinity(X) \
+  ((X)==SQLITE_AFF_DECIMAL || (X)==SQLITE_AFF_SMALL)
 #else /* defined(SQLITE_BUILDING_FOR_COMDB2) */
 #define SQLITE_AFF_MASK     0x47
 #endif /* defined(SQLITE_BUILDING_FOR_COMDB2) */
