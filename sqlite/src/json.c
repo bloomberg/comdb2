@@ -5535,7 +5535,10 @@ static sqlite3_module jsonEachModule = {
   0,                         /* xRelease */
   0,                         /* xRollbackTo */
   0,                         /* xShadowName */
-  0                          /* xIntegrity */
+  0,                         /* xIntegrity */
+#if defined(SQLITE_BUILDING_FOR_COMDB2)
+  .access_flag = (CDB2_ALLOW_ALL|CDB2_HIDDEN),
+#endif
 };
 #endif /* SQLITE_OMIT_VIRTUALTABLE */
 #endif /* !defined(SQLITE_OMIT_JSON) */
