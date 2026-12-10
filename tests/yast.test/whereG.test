@@ -48,7 +48,7 @@ do_eqp_test 5.3.1.stat4 {
 SELECT * FROM t1 WHERE a=100
 } {
   QUERY PLAN
-  `--SCAN TABLE t1
+  `--SCAN t1
 }
 
 } else {
@@ -57,7 +57,7 @@ do_eqp_test 5.3.1 {
 SELECT * FROM t1 WHERE a=100
 } {
   QUERY PLAN
-  `--SEARCH TABLE t1 USING INDEX $I1_A82B8A75 (a=?)
+  `--SEARCH t1 USING INDEX $I1_A82B8A75 (a=?)
 }
 
 }

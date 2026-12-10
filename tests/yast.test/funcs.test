@@ -24,14 +24,14 @@ do_eqp_test funcs-vars-2.1 {
   SELECT * FROM t1 WHERE a=abs(5);
 } {
   QUERY PLAN
-  `--SEARCH TABLE t1 USING INDEX $T1A_433F50E9 (a=?)
+  `--SEARCH t1 USING INDEX $T1A_433F50E9 (a=?)
 }
 
 do_eqp_params_test funcs-vars-2.2 {
   SELECT * FROM t1 WHERE a=abs(?);
 } {5} {
   QUERY PLAN
-  `--SEARCH TABLE t1 USING INDEX $T1A_433F50E9 (a=?)
+  `--SEARCH t1 USING INDEX $T1A_433F50E9 (a=?)
 }
 
 finish_test
