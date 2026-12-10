@@ -366,6 +366,25 @@ function verify_table_usable
 ########################################
 # Helper: clean up test table
 ########################################
+# Wait until db's master has no schema change running.  A coordinator keeps
+# its table's schema change running until every participant propagated its
+# commit, past the point the drop is visible everywhere; comdb2_sc_status says
+# COMMITTED by then, so ask the master for its in-memory state
+function wait_no_sc_running
+{
+    local db=$1 opts=$2 max=${3:-60} waited=0 master
+    while :; do
+        master=$(master_of $db "$opts")
+        if [[ -n "$master" ]] &&
+           $CDB2SQL_EXE --tabs $opts $db --host $master "exec procedure sys.cmd.send('stat sc')" 2>/dev/null |
+               grep -q "schema change running *NO"; then
+            return 0
+        fi
+        (( waited++ >= max )) && return 1
+        sleep 1
+    done
+}
+
 function setup_testcase
 {
     # A node lost in an earlier test would otherwise surface as an unrelated
@@ -406,6 +425,16 @@ function setup_testcase
     done
     # Give a moment for drop to propagate
     sleep 1
+    # the drop that was visibly committed may still be running on a master,
+    # where it would fail the next schema change on the same table
+    for pair in "$DBNAME|$CDB2_OPTIONS" "$SECONDARY_DBNAME|$SECONDARY_CDB2_OPTIONS" \
+                "$TERTIARY_DBNAME|$TERTIARY_CDB2_OPTIONS" "$QUATERNARY_DBNAME|$QUATERNARY_CDB2_OPTIONS"; do
+        IFS='|' read -r db opts <<< "$pair"
+        if ! wait_no_sc_running $db "$opts" 60; then
+            fail_exit "setup_testcase: a schema change is still running on $db's master"
+            return
+        fi
+    done
 }
 
 ########################################
