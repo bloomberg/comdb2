@@ -528,6 +528,17 @@ its own PR against `main`; none has been opened yet.
   is to replace the asserts with checks that print the failure and exit
   non-zero in every build type.
 
+- **TODO**: Give `generate_series` a start argument in the other repos that
+  query comdb2 without one.
+
+  SQLite 3.51's `generate_series` requires a start argument, so
+  `select * from generate_series limit 10` is now an error instead of
+  counting from 0. comdb2's own tests pass `generate_series(0)`, but these
+  still use the old form: cdb2api `tests/carray.cpp` and `tests/hasql.cpp`,
+  cdb2perf `tests/Docker/scripts/runit.sh` (whose recorded query
+  fingerprints in `test_sample_queries.exp` change with it), and bb-plugins
+  `comdb2tests/luatests/tmp_tbl_and_thread`.
+
 ## Post-merge checklist
 
 Loose ends found while merging `sqlite/src`. None of them can be checked

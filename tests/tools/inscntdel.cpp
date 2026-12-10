@@ -138,7 +138,7 @@ void *thr(void *arg)
     std::string del;
     {
         std::ostringstream ss;
-        ss << "insert into tt" << i << " select * from generate_series limit " << N;
+        ss << "insert into tt" << i << " select * from generate_series(0) limit " << N;
         ins = ss.str();
     }
     {

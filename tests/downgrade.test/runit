@@ -8,9 +8,9 @@ source ${TESTSROOTDIR}/tools/runit_common.sh
 cdb2sql ${CDB2_OPTIONS} ${DBNAME} default "create table m (i int primary key)" 2>&1
 cdb2sql ${CDB2_OPTIONS} ${DBNAME} default "create table c (i int index, j int, foreign key (i) references m(i) on update cascade on delete cascade)" 2>&1
 
-cdb2sql ${CDB2_OPTIONS} ${DBNAME} default "insert into m select * from generate_series limit 10" 2>&1
+cdb2sql ${CDB2_OPTIONS} ${DBNAME} default "insert into m select * from generate_series(0) limit 10" 2>&1
 assertcnt m 10
-cdb2sql ${CDB2_OPTIONS} ${DBNAME} default "insert into c select * from m, generate_series limit 100" 2>&1
+cdb2sql ${CDB2_OPTIONS} ${DBNAME} default "insert into c select * from m, generate_series(0) limit 100" 2>&1
 assertcnt c 100
 
 master=`getmaster`

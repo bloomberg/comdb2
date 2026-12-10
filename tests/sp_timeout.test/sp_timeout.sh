@@ -6,7 +6,7 @@ local function create_tmp_tbl(t)
     return db:table(t, {{"i", "integer"}})
 end
 local function work(t, i)
-    db:exec("insert into "..t:name().." select * from generate_series limit "..i.." * 100 offset 1")
+    db:exec("insert into "..t:name().." select * from generate_series(0) limit "..i.." * 100 offset 1")
     local tmp = create_tmp_tbl("tmp")
     tmp:copyfrom(t)
     local min = db:exec("select '"..t:name().."' as thd, min(i) as i from "..t:name())
