@@ -197,6 +197,7 @@ enum {
     SC_BAD_INDEX_NAME = -5,
     SC_BAD_DBPAD = -6,
     SC_BAD_DBSTORE_FUNC_NOT_NULL = -7,
+    SC_BAD_DECIMAL_LEN = -8,
 };
 
 typedef enum sc_tag_change_subtype {
@@ -214,7 +215,8 @@ typedef enum sc_tag_change_subtype {
     SC_TAG_CHANGE_REBUILD
 } sc_tag_change_subtype;
 
-#define DBPAD_OR_DBSTORE_ERR(e) ((e) == SC_BAD_NEW_FIELD || (e) == SC_BAD_DBPAD || (e) == SC_BAD_DBSTORE_FUNC_NOT_NULL)
+#define DBPAD_OR_DBSTORE_ERR(e)                                                                                        \
+    ((e) == SC_BAD_NEW_FIELD || (e) == SC_BAD_DBPAD || (e) == SC_BAD_DBSTORE_FUNC_NOT_NULL || (e) == SC_BAD_DECIMAL_LEN)
 
 #define gbl_ondisk_ver_fmt ".ONDISK.VER.%d"
 extern hash_t *gbl_tag_hash;

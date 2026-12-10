@@ -2122,6 +2122,9 @@ int dryrun_int(struct schema_change_type *s, struct dbtable *db, struct dbtable 
         } else if (changed == SC_BAD_DBSTORE_FUNC_NOT_NULL) {
             sc_client_error(s, ">Column must be nullable to use a function as its default value");
             return -1;
+        } else if (changed == SC_BAD_DECIMAL_LEN) {
+            sc_client_error(s, ">Cannot change size of decimal field");
+            return -1;
         } else {
             sc_client_error(s, ">Failed to process schema!\n");
             return -1;

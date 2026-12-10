@@ -1,0 +1,50 @@
+#!/usr/bin/env bash
+bash -n "$0" || exit 1
+
+# Converting a decimal column to a different decimal size is not supported, so
+# the schema change must be rejected and the existing rows left readable.
+# Widening used to be accepted as an instant schema change, after which the old
+# rows read back as garbage.
+
+dbnm=$1
+
+cat << EOF | timeout -s 9 120s cdb2sql ${CDB2_OPTIONS} -tabs -s $dbnm default - >output.actual 2>&1
+CREATE TABLE t1 { schema { int i decimal32 a null=yes } }\$\$
+INSERT INTO t1 VALUES (1, '1.25'), (2, '-3.5'), (3, NULL), (4, '1234567'), (5, '1E-90')
+SELECT "-- decimal32 -> decimal64 --"
+ALTER TABLE t1 { schema { int i decimal64 a null=yes } }\$\$
+SELECT "-- decimal32 -> decimal128 --"
+ALTER TABLE t1 { schema { int i decimal128 a null=yes } }\$\$
+SELECT "-- decimal32 -> decimal64 with a column added --"
+ALTER TABLE t1 { schema { int i decimal64 a null=yes int j null=yes } }\$\$
+SELECT "-- decimal32 -> decimal64 not null --"
+ALTER TABLE t1 { schema { int i decimal64 a } }\$\$
+SELECT "-- ALTER COLUMN decimal32 -> decimal64 --"
+ALTER TABLE t1 ALTER COLUMN a SET DATA TYPE decimal64\$\$
+SELECT "-- DRYRUN decimal32 -> decimal64 --"
+DRYRUN ALTER TABLE t1 { schema { int i decimal64 a null=yes } }
+SELECT "-- decimal32 -> decimal64 after an earlier column changes type --"
+ALTER TABLE t1 { schema { double i decimal64 a null=yes } }\$\$
+SELECT "-- DRYRUN decimal32 -> decimal64 after an earlier column changes type --"
+DRYRUN ALTER TABLE t1 { schema { double i decimal64 a null=yes } }
+SELECT i, a FROM t1 ORDER BY i
+SELECT "-- adding a column keeps the decimal size --"
+ALTER TABLE t1 { schema { int i decimal32 a null=yes int j null=yes } }\$\$
+SELECT i, a, j FROM t1 ORDER BY i
+CREATE TABLE t2 { schema { int i decimal128 a } keys { "a" = a } }\$\$
+INSERT INTO t2 VALUES (1, '1.25'), (2, '-3.5')
+SELECT "-- decimal128 -> decimal32 on an indexed column --"
+ALTER TABLE t2 { schema { int i decimal32 a } keys { "a" = a } }\$\$
+SELECT "-- decimal128 -> decimal64 on an indexed column --"
+ALTER TABLE t2 { schema { int i decimal64 a } keys { "a" = a } }\$\$
+SELECT i, a FROM t2 ORDER BY a
+SELECT i FROM t2 WHERE a = '1.25'
+EOF
+
+diff output.actual output.expected
+if [[ $? -ne 0 ]]; then
+    echo "Unexpected output"
+    exit 1
+fi
+
+echo "Success"
