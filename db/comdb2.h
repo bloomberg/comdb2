@@ -824,6 +824,11 @@ typedef struct dbtable {
     struct timepart_retro *sharding_arg;
     struct dbtable *(*sharding_func)(struct timepart_retro *, unsigned long long, const char *, int);
 
+    /* osqlpf_skip_cached_ix: per index, prefault lookups in a row that found
+       their pages cached (see osqlpfthdpool.c) */
+    uint32_t osqlpf_ix_cached[MAXINDEX];
+    uint32_t osqlpf_ix_epoch; /* the counting's epoch the counts are from */
+    uint32_t osqlpf_bp_probe; /* block processor rows of the table with every index cached */
 } dbtable;
 
 struct dbview {
@@ -1459,6 +1464,7 @@ struct ireq {
 
     /* osql prefault step index */
     int *osql_step_ix;
+    unsigned osqlpf_seq; /* lookahead seq of the op the block processor applies, 0: none */
 
     tran_type *sc_logical_tran;
     tran_type *sc_tran;
@@ -1670,9 +1676,13 @@ enum convert_scan_mode {
 };
 
 typedef struct {
-    unsigned long long rqid;
-    unsigned step;
-    uuid_t uuid;
+    uint64_t rqid;              /* the owner's session, 0: the slot is free */
+    uint32_t applying;          /* the block processor started: lookahead work is useless */
+    unsigned lookahead_gen;     /* generation of the slot's transaction, set by the osql reader */
+    unsigned lookahead_enq_seq; /* highest seq of a lookahead request counted, set by the osql reader */
+    uint64_t lookahead;         /* generation << 32 | lookahead requests queued or running */
+    uint64_t lookahead_done;    /* generation << 32 | every lookahead request of a seq up to this one ended */
+    uint64_t lookahead_drop;    /* generation << 32 | lowest seq of a lookahead request dropped, 0: none */
 } osqlpf_step;
 
 /* global settings */
@@ -1764,8 +1774,6 @@ extern int gbl_ioqueue;
 extern int gbl_prefaulthelperthreads;
 
 extern int gbl_osqlpfault_threads;
-extern osqlpf_step *gbl_osqlpf_step;
-extern queue_type *gbl_osqlpf_stepq;
 
 extern int gbl_starttime;
 extern int gbl_early_blkseq_check;
@@ -2034,6 +2042,7 @@ void sqlnet_init(void);
 int sqlpool_init(void);
 int schema_init(void);
 int osqlpfthdpool_init(void);
+void osqlpfthdpool_env_closing(void);
 int init_opcode_handlers();
 void toblock_init(void);
 int mach_class_cluster_init(void);

@@ -1039,8 +1039,25 @@ REGISTER_TUNABLE("osql_bkoff_netsend", NULL, TUNABLE_INTEGER,
                  &gbl_osql_bkoff_netsend, READONLY, NULL, NULL, NULL, NULL);
 REGISTER_TUNABLE("osql_bkoff_netsend_lmt", NULL, TUNABLE_INTEGER,
                  &gbl_osql_bkoff_netsend_lmt, READONLY, NULL, NULL, NULL, NULL);
-REGISTER_TUNABLE("osqlprefaultthreads", "If set, send prefaulting hints to nodes. (Default: 0)", TUNABLE_INTEGER,
-                 &gbl_osqlpfault_threads, READONLY, NULL, NULL, NULL, NULL);
+REGISTER_TUNABLE("osqlprefaultthreads",
+                 "Number of master threads that read the pages of osql ops as they arrive, before the block "
+                 "processor applies them; 0 disables. (Default: 16)",
+                 TUNABLE_INTEGER, &gbl_osqlpfault_threads, READONLY, NULL, NULL, NULL, NULL);
+REGISTER_TUNABLE("osqlpf_bp_keys",
+                 "With osqlprefaultthreads, the block processor looks up the old and new keys of each row it changes "
+                 "in the prefault pool, so that their leaf pages are read in parallel. (Default: on)",
+                 TUNABLE_BOOLEAN, &gbl_osqlpf_bp_keys, EXPERIMENTAL, NULL, NULL, NULL, NULL);
+REGISTER_TUNABLE("osqlpf_nolock_walk",
+                 "Key lookups of the osql prefault threads only bring the leaf page of the key into the cache, "
+                 "through the btree without page locks; a lookup that gives up on a page it reads is done with locks. "
+                 "(Default: on)",
+                 TUNABLE_BOOLEAN, &gbl_osqlpf_nolock_walk, EXPERIMENTAL, NULL, NULL, NULL, NULL);
+REGISTER_TUNABLE("osqlpf_skip_cached_ix",
+                 "Skip the prefault lookups of an index while its recent ones all found their pages in the cache, "
+                 "but for one row in 16, and the block processor key prefetch of a row whose indexes all count "
+                 "as cached, but for one row in 16 that looks them all up. Needs berkdb thread stats and a read alarm. "
+                 "(Default: on)",
+                 TUNABLE_BOOLEAN, &gbl_osqlpf_skip_cached_ix, EXPERIMENTAL, NULL, NULL, NULL, NULL);
 REGISTER_TUNABLE("osql_verify_ext_chk",
                  "For block transaction mode only - after this many verify "
                  "errors, check if transaction is non-commitable (see default "
@@ -2095,6 +2112,13 @@ REGISTER_TUNABLE("reorder_socksql_no_deadlock", "Reorder sock sql to have no dea
 REGISTER_TUNABLE("reorder_idx_writes", "reorder_idx_writes",
                  TUNABLE_BOOLEAN, &gbl_reorder_idx_writes, EXPERIMENTAL,
                  NULL, NULL, NULL, NULL);
+
+REGISTER_TUNABLE("rep_write_hints",
+                 "When a write statement ends, a replica sends the master and the other replicas, in one lossy UDP "
+                 "packet each through the UDP prefault sender thread, up to 32 pages to prefetch: the data pages, "
+                 "index leaf pages and blob leaf pages of the rows it updates or deletes. socksql (default) "
+                 "transactions only; needed on the master too. (Default: off)",
+                 TUNABLE_BOOLEAN, &gbl_rep_write_hints, EXPERIMENTAL, NULL, NULL, NULL, NULL);
 
 REGISTER_TUNABLE("disable_tpsc_tblvers",
                  "Disable table version checks for time partition schema "

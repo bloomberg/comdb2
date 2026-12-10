@@ -202,6 +202,16 @@ int bdb_fetch_genid_dirty(bdb_state_type *bdb_state, void *ix, int ixnum,
                           void *ixfound, int *rrn, unsigned long long *genid,
                           int ignore_ixdta, bdb_fetch_args_t *arg, int *bdberr);
 
+/* free the calling thread's prefault locker (osql prefault worker exit) */
+void bdb_prefault_locker_free(void);
+
+/* osql prefault: an index key lookup without page locks (osqlpf_nolock_walk) */
+int bdb_prefault_nolock_ix(bdb_state_type *bdb_state, int ixnum, const void *ix, int ixlen);
+void bdb_prefault_nolock_stats(void);
+#ifdef COMDB2_TEST
+void bdb_prefault_nolock_fuzz(bdb_state_type *bdb_state, int iters, unsigned seed);
+#endif
+
 int bdb_fetch_genid_prefault(bdb_state_type *bdb_state, void *ix, int ixnum,
                              int ixlen, void *dta, int dtalen, int *reqdtalen,
                              void *ixfound, int *rrn, unsigned long long *genid,
