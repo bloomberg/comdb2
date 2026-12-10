@@ -1,0 +1,80 @@
+#!/usr/bin/env bash
+bash -n "$0" | exit 1
+source ${TESTSROOTDIR}/tools/runit_common.sh
+source ${TESTSROOTDIR}/tools/cluster_utils.sh
+
+dbnm=$1
+output=run.log
+[ "x$dbnm" = "x" ] && { echo "need a DB name"; exit 1; }
+rm -f $output 2>/dev/null
+touch $output
+
+LOGS=${LOGDIR:-$TESTDIR/logs}
+SLEEPMS=10000
+
+# run every statement of the test on one node: locks are per node
+if [[ -n "$CLUSTER" ]]; then
+    node=$(echo $CLUSTER | awk '{print $1}')
+    SQL="cdb2sql ${CDB2_OPTIONS} $dbnm --host $node"
+    SQLT="cdb2sql -tabs ${CDB2_OPTIONS} $dbnm --host $node"
+else
+    SQL="cdb2sql ${CDB2_OPTIONS} $dbnm default"
+    SQLT="cdb2sql -tabs ${CDB2_OPTIONS} $dbnm default"
+fi
+
+fail() { echo "FAILURE: $1"; echo "FAILURE: $1" >> $output; exit 1; }
+
+gorun() {
+    echo "> $1" >> $output
+    $SQL "$1" >> $output 2>&1 || fail "unexpected error running: $1"
+}
+
+slept_count() {
+    cat $LOGS/${dbnm}*.db 2>/dev/null | grep -c "sleeping .* in the ddl statement on"
+}
+
+gorun "create table t(a int, b int)"
+gorun "insert into t select value, value from generate_series(1, 100)"
+gorun "alter table t partitioned by time period 'daily' retention 3 start '2025-01-01T'"
+$SQLT "select name, shardname from comdb2_timepartshards where name='t'" >> $output 2>&1
+nshards=$($SQLT "select count(*) from comdb2_timepartshards where name='t'")
+(( nshards > 0 )) || fail "alter did not partition t"
+
+# a ddl on the partition sleeps once it holds its table locks
+slept=$(slept_count)
+gorun "put tunable debug_ddl_stmt_sleep_ms $SLEEPMS"
+start=$SECONDS
+( $SQL "alter table t add column c int null" > ddl.out 2>&1; echo "rc $?" >> ddl.out ) &
+ddlpid=$!
+waited=0
+while (( $(slept_count) <= slept )); do
+    if (( waited++ >= 30 )); then
+        $SQL "put tunable debug_ddl_stmt_sleep_ms 0" >/dev/null 2>&1
+        wait $ddlpid
+        cat ddl.out >> $output
+        fail "the ddl on t did not sleep in its statement"
+    fi
+    sleep 1
+done
+
+# it must hold shard 0's table lock (shard 0 keeps the name t)
+locks=$($SQLT "select mode, status from comdb2_locks where locktype='TABLELOCK t'")
+echo "TABLELOCK t while the ddl runs: [$locks]" | tee -a $output
+
+# a concurrent drop of the partition must wait for the ddl statement to end
+$SQL "drop table t" > drop.out 2>&1
+droprc=$?
+droptook=$((SECONDS - start))
+wait $ddlpid
+echo "drop rc $droprc after ${droptook}s: $(cat drop.out)" | tee -a $output
+echo "ddl: $(cat ddl.out)" | tee -a $output
+
+$SQL "select 1" >/dev/null 2>&1 || fail "$dbnm went down"
+[[ -n "$locks" ]] || fail "the ddl statement on partition t held no table lock on its shard 0"
+(( droprc == 0 )) || fail "drop of t failed"
+(( droptook >= SLEEPMS / 1000 - 2 )) ||
+    fail "drop of t finished after ${droptook}s, while a ddl statement on t was still running"
+left=$($SQLT "select count(*) from comdb2_timepartitions where name='t'")
+[[ "$left" == "0" ]] || fail "partition t still exists after its drop"
+
+echo "Success"
