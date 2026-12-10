@@ -1524,5 +1524,7 @@ with and once without `-DSQLITE_BUILDING_FOR_COMDB2`.
   calls it. A search of BBGitHub found no application code that uses it
   either.
 
-  `tests/auth.test/t09.expected` lists `sqlite_record()` among the completion
-  candidates, and that line needs to be removed once the tree builds.
+  `tests/auth.test/t09` used to snapshot every `comdb2_completion()`
+  candidate, including `sqlite_record()`. That snapshot was removed, because
+  the test is about a non-op user's DISTINCT over a system table, not about
+  the completion list.
