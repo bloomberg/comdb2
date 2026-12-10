@@ -326,6 +326,15 @@ REGISTER_TUNABLE("debug_fail_push_write_on_replay_rc", "Error code for debug_fai
                  NULL, NULL);
 REGISTER_TUNABLE("debug_fail_push_write_start", "Fail starting the local txn for a 2pc push write.  (Default: off)",
                  TUNABLE_BOOLEAN, &gbl_debug_fail_push_write_start, EXPERIMENTAL | INTERNAL, NULL, NULL, NULL, NULL);
+REGISTER_TUNABLE("debug_ddl_stmt_sleep_ms",
+                 "The next DDL statement sleeps this long once it holds its table locks; used once, then reset.  "
+                 "(Default: 0)",
+                 TUNABLE_INTEGER, &gbl_debug_ddl_stmt_sleep_ms, EXPERIMENTAL | INTERNAL, NULL, NULL, NULL, NULL);
+REGISTER_TUNABLE("debug_dist_ddl_sleep_before_mark_ms",
+                 "The next distributed DDL sleeps this long after pushing to its first remote shard, before "
+                 "marking that remote write; used once, then reset.  (Default: 0)",
+                 TUNABLE_INTEGER, &gbl_debug_dist_ddl_sleep_before_mark_ms, EXPERIMENTAL | INTERNAL, NULL, NULL, NULL,
+                 NULL);
 REGISTER_TUNABLE("all_waitdie", "Enable waitdie for all transactions.  (Default: off)", TUNABLE_BOOLEAN,
                  &gbl_all_waitdie, READONLY | EXPERIMENTAL | INTERNAL, NULL, NULL, NULL, NULL);
 REGISTER_TUNABLE("debug_disable_waitdie_deadlock_detection", "Disable waitdie deadlock detection.  (Default: off)",

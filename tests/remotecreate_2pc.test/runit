@@ -1508,6 +1508,12 @@ function test_coordinator_table_exists
     echo "test_coordinator_table_exists PASSED"
 }
 
+# Count the coordinator's log lines matching pattern
+function coordinator_log_count
+{
+    cat $LOGDIR/${DBNAME}*.db 2>/dev/null | grep -c "$1"
+}
+
 # Count the quaternary's log lines matching pattern
 function quaternary_log_count
 {
@@ -3112,6 +3118,100 @@ function test_prepare_record_lists_comdb2_tables
 }
 
 ########################################
+# TEST 53: a distributed drop that a concurrent drop of the same table
+# overtakes fails cleanly.  Drop B pushes to its first remote shard, then
+# sleeps (debug_dist_ddl_sleep_before_mark_ms) before marking that remote
+# write, holding the coordinator table's read lock.  Drop A runs meanwhile; it
+# commits only once B's statement released that lock, so B never uses the
+# table, or its shard map, after A freed them: B fails, A succeeds and the
+# coordinator stays up.  On the master, A's own commit needs the table B
+# locked, while B pushes to shards where A is pending: neither may wait for
+# the other until a timeout.
+########################################
+function concurrent_drop_overtakes_drop
+{
+    local on_master=$1 name=test_concurrent_drop_overtakes_drop${1:+_on_master}
+    echo "=== TEST: $name ==="
+    if [[ -n "$on_master" && -z "$CLUSTER" ]]; then
+        echo "$name needs CLUSTER: without replicants every drop already runs on the master"
+        return
+    fi
+    setup_outcome_ddl drop
+    [[ -f $stopfile ]] && return
+
+    local sql="$C_SQL"
+    if [[ -n "$on_master" ]]; then
+        local master=$(master_of $DBNAME "$CDB2_OPTIONS")
+        if [[ -z "$master" ]]; then
+            fail_exit "$name: no master for ${DBNAME}"
+            return
+        fi
+        echo "running both drops on ${DBNAME}'s master $master"
+        sql="$CDB2SQL_EXE $CDB2_OPTIONS $DBNAME --host $master"
+    fi
+
+    local slept=$(coordinator_log_count "before marking the remote ddl write")
+    set_tunable $DBNAME "$CDB2_OPTIONS" debug_dist_ddl_sleep_before_mark_ms 10000
+
+    local outb=$TMPDIR/overtaken_drop.out
+    rm -f $outb
+    local start=$SECONDS
+    ( $sql "drop table t" > $outb 2>&1; echo "rc $?" >> $outb ) &
+    local bpid=$!
+    local waited=0
+    while (( $(coordinator_log_count "before marking the remote ddl write") <= slept )); do
+        if (( waited++ >= 30 )); then
+            set_tunable $DBNAME "$CDB2_OPTIONS" debug_dist_ddl_sleep_before_mark_ms 0
+            wait $bpid
+            fail_exit "$name: drop B did not sleep after its first remote push"
+            return
+        fi
+        sleep 1
+    done
+    # on a cluster, nodes B did not run on still have it: drop A must not sleep
+    set_tunable $DBNAME "$CDB2_OPTIONS" debug_dist_ddl_sleep_before_mark_ms 0
+
+    local outa
+    outa=$($sql "drop table t" 2>&1)
+    local rca=$?
+    echo "drop A rc $rca after $((SECONDS - start))s: $outa"
+    wait $bpid
+    local took=$((SECONDS - start))
+    echo "drop B after ${took}s: $(cat $outb)"
+
+    if ! block_until_cluster_is_up $DBNAME "$CDB2_OPTIONS" 30; then
+        fail_exit "$name: coordinator ${DBNAME} went down"
+        return
+    fi
+    # B sleeps 10s: a wait for a timeout takes far longer
+    if (( took > 60 )); then
+        fail_exit "$name: the drops took ${took}s, waiting for each other"
+        return
+    fi
+    if (( rca != 0 )); then
+        fail_exit "$name: drop A failed"
+        return
+    fi
+    if grep -q "^rc 0$" $outb; then
+        fail_exit "$name: drop B succeeded after drop A dropped t"
+        return
+    fi
+    verify_ddl_outcome drop 1
+    [[ -f $stopfile ]] && return
+    echo "$name PASSED"
+}
+
+function test_concurrent_drop_overtakes_drop
+{
+    concurrent_drop_overtakes_drop
+}
+
+function test_concurrent_drop_overtakes_drop_on_master
+{
+    concurrent_drop_overtakes_drop 1
+}
+
+########################################
 # TEST 49: undoing a participant's committed schema change reloads its schema
 # A participant commits its prepared schema change with a dist-commit record.
 # If that commit is later undone (log truncation: a master that loses an
@@ -3353,6 +3453,7 @@ for testcase in test_coordinator_decides_abort test_replicant_hides_prepare test
                 test_local_sp_on_prepared_participant test_prepared_create_not_in_reverse_master_scan \
                 test_prepare_record_lists_comdb2_tables test_intrans_wait_keeps_txn \
                 test_pending_table_wait_stops_for_client \
+                test_concurrent_drop_overtakes_drop test_concurrent_drop_overtakes_drop_on_master \
                 test_truncate_undoes_participant_create; do
     run_testcase $testcase
     clear_debug_tunables

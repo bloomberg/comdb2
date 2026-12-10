@@ -4,6 +4,8 @@
 #include "comdb2build.h"
 #include "comdb2vdbe.h"
 #include <stdlib.h>
+#include <poll.h>
+#include <comdb2_atomic.h>
 #include <stdarg.h>
 #include <string.h>
 #include <schemachange.h>
@@ -410,7 +412,11 @@ int comdb2PrepareSC(Vdbe *v, Parse *pParse, int int_arg,
                     vdbeFuncArgFree freeFunc)
 {
     comdb2WriteTransaction(pParse);
-    Table *t = sqlite3LocateTable(pParse, LOCATE_NOERR, arg->tablename, NULL);
+    /* lock the table for the statement; sqlite knows an aliased table (a generic
+     * shard, a time partition's shard 0) only by its alias, as sqlmaster names it */
+    struct dbtable *db = get_dbtable_by_name(arg->tablename);
+    const char *sqlname = (db && db->sqlaliasname) ? db->sqlaliasname : arg->tablename;
+    Table *t = sqlite3LocateTable(pParse, LOCATE_NOERR, sqlname, NULL);
     if (t) {
         sqlite3VdbeAddTable(v, t);
     }
@@ -646,9 +652,19 @@ oom:
     return NULL;
 }
 
+/* test: the next ddl statement sleeps this long once it holds its table locks */
+int gbl_debug_ddl_stmt_sleep_ms = 0;
+
 static int comdb2SqlSchemaChange_int(OpFunc *f, int usedb)
 {
     struct schema_change_type *s = (struct schema_change_type*)f->arg;
+
+    int sleepms = gbl_debug_ddl_stmt_sleep_ms;
+    if (sleepms > 0 && CAS32(gbl_debug_ddl_stmt_sleep_ms, sleepms, 0)) {
+        logmsg(LOGMSG_USER, "%s sleeping %d ms in the ddl statement on %s on debug tunable\n", __func__, sleepms,
+               s->tablename);
+        poll(NULL, 0, sleepms);
+    }
 
     char **dbnames = NULL, **shardnames = NULL, **columns = NULL;
     uint32_t nshards = 0, numcols = 0;

@@ -6699,6 +6699,8 @@ static fdb_push_connector_t *fdb_push_connector_create(const char *dbname,
     return push;
 }
 
+/* test: the next distributed DDL sleeps after its first remote push, before marking it */
+int gbl_debug_dist_ddl_sleep_before_mark_ms = 0;
 
 static int _running_dist_ddl(struct schema_change_type *sc, char **errmsg, uint32_t nshards,
                              char **dbnames, uint32_t numcols, char **columns, char **shardnames,
@@ -6844,6 +6846,12 @@ static int _running_dist_ddl(struct schema_change_type *sc, char **errmsg, uint3
                        dbnames[i], rc, err.errstr);
             goto abort;
         }  else if (pushes[i]) {
+            int sleepms = gbl_debug_dist_ddl_sleep_before_mark_ms;
+            if (sleepms > 0 && CAS32(gbl_debug_dist_ddl_sleep_before_mark_ms, sleepms, 0)) {
+                logmsg(LOGMSG_USER, "%s sleeping %d ms before marking the remote ddl write to %s on debug tunable\n",
+                       __func__, sleepms, dbnames[i]);
+                poll(NULL, 0, sleepms);
+            }
             /* need to mark the create as a remote write */
             fdb_t *fdb = get_fdb(dbnames[i], FDB_GET_LOCK);
             fdb_tran_t * tran = fdb_get_subtran(clnt->dbtran.dtran, fdb);
