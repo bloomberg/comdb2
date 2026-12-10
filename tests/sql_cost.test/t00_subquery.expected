@@ -53,10 +53,10 @@ Cost: 0.00 NRows: 0
 (i=9, j=1, x=NULL, y=NULL)
 (i=10, j=1, x=NULL, y=NULL)
 Cost: 131.00 NRows: 10
-    index 0 on table t2 finds 1
     table t1 finds 10
-    index 0 on table t1 finds 1 next/prev 10
     temp index finds 10 
+    index 0 on table t2 finds 1
+    index 0 on table t1 finds 1 next/prev 10
 
 Cost: 0.00 NRows: 0
 
