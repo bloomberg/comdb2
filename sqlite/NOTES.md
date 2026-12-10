@@ -1192,6 +1192,20 @@ with and once without `-DSQLITE_BUILDING_FOR_COMDB2`.
   if changing the flag would break like fdb queries or something, but I don't
   think the AST itself is serialized, so maybe the actual flag value doesn't
   matter? In that case it should be safe to just pick a different flag value...
+- **DECISION**: comdb2's DECIMAL and SMALL affinities are kept out of SQLite's
+  "collapse to NUMERIC" shortcuts.
+
+  comdb2 numbers DECIMAL and SMALL after NUMERIC, so SQLite's "is this a
+  number type?" check says yes for them, which is what we want. 3.51 added
+  checks that go further and treat every type from NUMERIC on as one of
+  SQLite's own: `computeIndexAffStr()` collapses them to NUMERIC, and
+  `sqlite3ExprNeedsNoAffinityChange()` skips the conversion. That is wrong for
+  our types, because converting to DECIMAL or SMALL changes the value, so
+  index lookups broke. `sqlite3IsComdb2NumericAffinity()` names the two
+  types, and those two functions plus `whereAddIndexedExpr()` use it. We
+  rejected reordering the letters so FLEXNUM comes before our types: the code
+  still changes in the same places, and any type a future merge adds at the
+  end would quietly be treated like ours.
 
 ### `sqlite/src/status.c`
 
