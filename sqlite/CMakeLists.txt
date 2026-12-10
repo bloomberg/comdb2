@@ -111,7 +111,7 @@ set(sqlite_extension_sources
   ext/misc/carray.c
 
   # Provides support for SQL completion (e.g. in REPLs).
-  # TODO(sqlite-upgrade): This has Comdb2 changes but doesn't seem to be used?
+  # Backs the comdb2_completion table (ext/comdb2/tables.c).
   ext/misc/completion.c
 
   # Implements the `regexp()` function.

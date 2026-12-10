@@ -1407,7 +1407,7 @@ void sqlite3Insert(
       pNx = pNx->pNextUpsert;
     }while( pNx!=0 );
 #if defined(SQLITE_BUILDING_FOR_COMDB2)
-    /* TODO: This isn't going to work correctly for multiple upsert clauses... */
+    /* comdb2's grammar allows only one ON CONFLICT clause. */
     if( !pUpsert->pUpsertTarget ){
       comdb2SetUpsertIdx(v, MAXINDEX+1);
     }
