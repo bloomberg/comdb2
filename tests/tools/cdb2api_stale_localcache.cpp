@@ -9,14 +9,36 @@
 #include <assert.h>
 #include <signal.h>
 #include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
 
 #include <cdb2api.h>
 #include <cdb2api_test.h>
 
-static void run_query(const char *dbname, const char *type)
+/* A handle opened on a tier first sends a dbinfo query and caches that
+ * connection, so on a cluster the query itself then hits the cache. Querying one
+ * host directly keeps the counts the same on one node and on a cluster. */
+static char *get_host(const char *dbname)
 {
     cdb2_hndl_tp *hndl = NULL;
-    int rc = cdb2_open(&hndl, dbname, type, 0);
+    int rc = cdb2_open(&hndl, dbname, "default", 0);
+    assert(rc == CDB2_OK);
+    rc = cdb2_run_statement(hndl, "SELECT comdb2_host()");
+    assert(rc == CDB2_OK);
+    rc = cdb2_next_record(hndl);
+    assert(rc == CDB2_OK);
+    char *host = strdup((const char *)cdb2_column_value(hndl, 0));
+    while ((rc = cdb2_next_record(hndl)) == CDB2_OK)
+        ;
+    assert(rc == CDB2_OK_DONE);
+    cdb2_close(hndl);
+    return host;
+}
+
+static void run_query(const char *dbname, const char *host)
+{
+    cdb2_hndl_tp *hndl = NULL;
+    int rc = cdb2_open(&hndl, dbname, host, CDB2_DIRECT_CPU);
     assert(rc == CDB2_OK);
     rc = cdb2_run_statement(hndl, "SELECT 1");
     assert(rc == CDB2_OK);
@@ -42,10 +64,13 @@ int main(int argc, char **argv)
     /* Keep connections out of the external sockpool. set_fail_sockpool() would
      * also bypass the local cache under test. */
     cdb2_disable_sockpool();
+
+    /* Before enabling the local cache, so the lookup leaves the counts at zero */
+    char *host = get_host(dbname);
     set_local_connections_limit(10);
 
     /* First query: cache miss, connection goes into local cache on close */
-    run_query(dbname, "default");
+    run_query(dbname, host);
     assert(get_num_cache_misses() == 1);
     assert(get_num_cache_hits() == 0);
     assert(get_num_stale_cache_rejects() == 0);
@@ -57,7 +82,7 @@ int main(int argc, char **argv)
 
     /* This query hits the cache, finds the socket stale, discards it, and
      * opens a fresh TCP connection to the database */
-    run_query(dbname, "default");
+    run_query(dbname, host);
     assert(get_num_stale_cache_rejects() == 1);
     assert(get_num_tcp_connects() > connects_before);
 
@@ -65,9 +90,10 @@ int main(int argc, char **argv)
     set_fail_local_cache_peek(0);
 
     int hits_before = get_num_cache_hits();
-    run_query(dbname, "default");
+    run_query(dbname, host);
     assert(get_num_cache_hits() == hits_before + 1);
     assert(get_num_stale_cache_rejects() == 1); /* no new stale rejects */
 
+    free(host);
     return 0;
 }
