@@ -281,6 +281,15 @@ its own PR against `main`; none has been opened yet.
   samples. Fixed on `sqlite-wip` by "fix: let ANALYZE rewind its sampled index
   cursor", which applies to `main` as is; `tests/analyze.test/t17_01.req`
   covers it.
+- **`put skipscan` doesn't reach every SQL thread**: only `reload_analyze()`
+  re-reads `disableskipscan` from llmeta, and only for a thread whose analyze
+  gen is older than the global one. A thread that opened its engine in
+  `prepare_engine()` after the gen bump took the new gen, loaded stats with
+  the node's old flag, and never reloaded. A node could keep using skip-scan
+  indefinitely, which is why `skipscan` failed on main and was quarantined
+  until 2026-12-01. Fixed on `sqlite-wip` by "fix: refresh disableskipscan
+  before a SQL thread opens its engine", which applies to `main` as is;
+  `tests/skipscan.test` now checks every node right after each put.
 
 ## TODO
 
