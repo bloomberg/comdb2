@@ -1,0 +1,15 @@
+A replicant that was master can have extended a file in log the new master
+never had. When its log truncate rolls back such an allocation, recovery's
+limbo pass puts the page on the free list stamped INIT_LSN, without logging it.
+If the new master later extends its file to the same page number and its txn
+aborts, it frees the page in a compensating txn whose pg_free logs a zero page
+LSN. If the file had not allocated or freed a page before, its meta page still
+has the not-logged LSN (0:1) it was created with, and the pg_free logs that as
+its meta LSN. Replaying that pg_free on the INIT_LSN page matched neither redo
+condition and was skipped, so the page kept INIT_LSN and the next pg_alloc of it
+hit a log sequence error and aborted the replicant.
+
+The test isolates the master so it alone allocates in t1's fresh files, has the
+rest of the cluster elect a new master that aborts an allocating insert (dup
+key) and then reallocates, and checks that the old master survives its truncate
+and catch-up.
