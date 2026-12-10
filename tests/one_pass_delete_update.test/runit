@@ -3,26 +3,33 @@
 set -e
 dbnm=$1
 
-cdb2sql --tabs ${CDB2_OPTIONS} $dbnm default - <<EOF
+cdb2sql --tabs ${CDB2_OPTIONS} $dbnm default - <<EOF2
 DROP TABLE IF EXISTS t_one_pass
 CREATE TABLE t_one_pass(c0 integer, c1 integer, c2 integer, c3 integer)\$\$
-INSERT INTO t_one_pass VALUES (0, 1, 2, 3)
+INSERT INTO t_one_pass VALUES (0, 1, 0, 10), (0, 1, 5, 11), (1, 1, 0, 12), (0, 2, 0, 13), (0, 3, 7, 14)
 CREATE INDEX t_one_pass_c0_c1_c2 on t_one_pass(c0, c1, c2)
-EOF
+EOF2
 
-index=`cdb2sql --tabs ${CDB2_OPTIONS} $dbnm default 'EXPLAIN DELETE FROM t_one_pass WHERE c0 = 0 and c2 < 0' | grep OpenWrite | grep -i t_one_pass_c0_c1_c2 | awk '{print $3}'`
-column=`cdb2sql --tabs ${CDB2_OPTIONS} $dbnm default 'EXPLAIN DELETE FROM t_one_pass WHERE c0 = 0 and c2 < 0' | grep t_one_pass.c2 | awk '{print $3}'`
+query='DELETE FROM t_one_pass WHERE c0 = 0 and c2 < 1'
 
-if [ "$index" != "$column" ]; then
-    echo OP_Column not operating on the index! >&2
+# The one-pass delete path under test moves the table cursor only at
+# FinishSeek. If the plan reads a table column, that read moves the cursor
+# instead, and the DELETE passes whether or not that path works.
+explain=`cdb2sql --tabs ${CDB2_OPTIONS} $dbnm default "EXPLAIN $query"`
+tbl=`echo "$explain" | awk '$2 == "DeferredSeek" {print $5}'`
+finish=`echo "$explain" | awk -v c="$tbl" '$2 == "FinishSeek" && $3 == c' | wc -l`
+reads=`echo "$explain" | awk -v c="$tbl" '$2 == "Column" && $3 == c' | wc -l`
+if [ -z "$tbl" ] || [ "$finish" -eq 0 ] || [ "$reads" -ne 0 ]; then
+    echo "Plan does not exercise the DeferredSeek one-pass path:" >&2
+    echo "$explain" >&2
     exit 1
 fi
 
-cdb2sql --tabs ${CDB2_OPTIONS} $dbnm default 'DELETE FROM t_one_pass WHERE c0 = 0 and c2 < 1'
+cdb2sql --tabs ${CDB2_OPTIONS} $dbnm default "$query"
 
-cnt=`cdb2sql --tabs ${CDB2_OPTIONS} $dbnm default 'SELECT COUNT(*) FROM t_one_pass'`
+remaining=`cdb2sql --tabs ${CDB2_OPTIONS} $dbnm default 'SELECT group_concat(c3) FROM (SELECT c3 FROM t_one_pass ORDER BY c3)'`
 
-if [ "$cnt" != "1" ]; then
-    echo Wrong entries deleted! >&2
+if [ "$remaining" != "11,12,14" ]; then
+    echo "Wrong entries deleted: $remaining" >&2
     exit 1
 fi
