@@ -3096,8 +3096,11 @@ static void disttxn_ddl_committed(struct ireq *iq, int commit_rc, struct block_e
     }
     if (written && (commit_rc || gbl_coordinator_block_until_durable)) {
         DB_LSN commit_lsn = {.file = iq->commit_file, .offset = iq->commit_offset};
+        /* the wait gives way to a master downgrade only while we hold the read lock */
+        bdb_get_readlock(thedb->bdb_env, 0, "disttxn_ddl_block_durable", __func__, __LINE__);
         if (bdb_block_durable(thedb->bdb_env, &commit_lsn))
             rc = LOCK_DESIRED;
+        bdb_rellock(thedb->bdb_env, __func__, __LINE__);
     }
     if (coordinator_ddl_committed(dist_txnid, rc) == HAS_COMMITTED) {
         if (gbl_coordinator_wait_propagate) {
