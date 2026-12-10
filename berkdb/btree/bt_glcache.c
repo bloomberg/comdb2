@@ -17,7 +17,7 @@
 #include <comdb2_atomic.h>
 #include <logmsg.h>
 
-int gbl_genid_leaf_cache = 0;
+int gbl_genid_leaf_cache = 1;
 int gbl_genid_leaf_cache_slots = 0;
 int gbl_genid_leaf_cache_mb = 0;
 int gbl_genid_leaf_cache_test_delay_us = 0;

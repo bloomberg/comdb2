@@ -705,7 +705,7 @@ REGISTER_TUNABLE("init_with_bthash", NULL, TUNABLE_INTEGER,
                  NULL);
 REGISTER_TUNABLE("genid_leaf_cache",
                  "Cache of data B-tree leaf pages by genid range, for exact "
-                 "genid reads. (Default: off)",
+                 "genid reads. (Default: on)",
                  TUNABLE_BOOLEAN, &gbl_genid_leaf_cache, EXPERIMENTAL, NULL, NULL, NULL, NULL);
 REGISTER_TUNABLE("genid_leaf_cache_slots",
                  "Most leaf slots (12 bytes each) one data file's genid leaf "
