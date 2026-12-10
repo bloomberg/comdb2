@@ -31,7 +31,7 @@ EOF
 
 # The client only sees "no such table"; the schema error is in the server log.
 for i in $(seq 1 10); do
-    err=$(cat ${TESTDIR}/logs/${DBNAME}*.db 2>/dev/null | grep -o "failed to find table .*remsch2 rc=.*" | head -1)
+    err=$(cat ${TESTDIR}/logs/${DBNAME}*.db 2>/dev/null | tr -d '\r' | grep -o "failed to find table .*remsch2 rc=.*" | head -1)
     [[ -n "$err" ]] && break
     sleep 1
 done
