@@ -4562,6 +4562,13 @@ int bdb_am_i_coherent(bdb_state_type *bdb_state)
     return coherent;
 }
 
+void bdb_wait_for_locked_txns(bdb_state_type *bdb_state)
+{
+    if (bdb_state->parent)
+        bdb_state = bdb_state->parent;
+    __rep_wait_for_locked_txns(bdb_state->dbenv);
+}
+
 int bdb_try_am_i_coherent(bdb_state_type *bdb_state)
 {
     int coherent = 0;

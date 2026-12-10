@@ -2521,6 +2521,8 @@ struct __db_env {
 			__P((DB_ENV *, void *state, u_int64_t ltranid,
 			DB_LSN *lsn));
 	DB_LSN last_locked_lsn;
+	DB_LSN serial_apply_lsn;	/* txn __rep_process_txn_int has locked
+					 * but not yet applied; ZERO if none */
 	pthread_mutex_t locked_lsn_lk;
 
 	/* Transactions. */
