@@ -31,6 +31,17 @@ if ! diff -u $testname.expected $testname.output; then
 fi
 echo "passed $testname"
 
+# SET EXPLAIN ON names each column read from a system table.
+testname=t14_explain_vcolumn
+printf 'set explain on\nselect tablename, columnname from comdb2_columns\n' |
+    cdb2sql ${CDB2_OPTIONS} $1 default - 2>&1 |
+    sed -n "s/.*VColumn\]: *R\[[0-9]*\] = \(.*\)')$/\1/p" > $testname.output
+if ! diff -u $testname.expected $testname.output; then
+    echo "failed $testname"
+    exit 1
+fi
+echo "passed $testname"
+
 for script in *.fdb.sh; do
     testname=${script%.fdb.sh}
     bash $script 2>&1 | sed "s/${SECONDARY_DBNAME}/SECONDARY/g" > $testname.output
