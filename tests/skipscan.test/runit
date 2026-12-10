@@ -116,6 +116,30 @@ if ! diff out1.txt out3.txt > /dev/null ; then
     failexit "out3 should be same as out1"
 fi
 
+check_plan_on_every_node() {
+    local -r expect_skipscan=$1
+    local -r label=$2
+    local node uses_skipscan
+    for node in ${CLUSTER:-$(hostname)}; do
+        uses_skipscan=0
+        if echo "set explain on
+select a from $table where b < 34" | cdb2sql --host $node ${CDB2_OPTIONS} $dbnm default - | grep "begin skip-scan" > /dev/null ; then
+            uses_skipscan=1
+        fi
+        if (( uses_skipscan != expect_skipscan )); then
+            failexit "$label: node $node uses skip-scan=$uses_skipscan, expected $expect_skipscan"
+        fi
+    done
+}
+
+# A successful put must be visible on every node, so check without polling.
+for cycle in $(seq 1 10); do
+    cdb2sql ${CDB2_OPTIONS} $dbnm default "put skipscan disable $table"
+    check_plan_on_every_node 0 "cycle $cycle after disable"
+    cdb2sql ${CDB2_OPTIONS} $dbnm default "put skipscan enable $table"
+    check_plan_on_every_node 1 "cycle $cycle after enable"
+done
+
 # {175177284}
 cat << EOF | cdb2sql ${CDB2_OPTIONS} $dbnm default - >out4.txt 2>&1
 DROP TABLE IF EXISTS t
