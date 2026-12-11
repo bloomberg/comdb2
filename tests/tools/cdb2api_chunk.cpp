@@ -1,3 +1,4 @@
+#undef NDEBUG
 #include <cstdio>
 #include <cstdlib>
 #include <cdb2api.h>
