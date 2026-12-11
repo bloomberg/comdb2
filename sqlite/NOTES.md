@@ -290,8 +290,75 @@ its own PR against `main`; none has been opened yet.
   until 2026-12-01. Fixed on `sqlite-wip` by "fix: refresh disableskipscan
   before a SQL thread opens its engine", which applies to `main` as is;
   `tests/skipscan.test` now checks every node right after each put.
+- **2PC DDL waits for durability without the bdb read lock**: after the
+  coordinator of a distributed `CREATE TABLE` commits,
+  `disttxn_ddl_committed()` in `db/toblock.c` waits for the commit to become
+  durable on the block processor thread, which doesn't hold the bdb read lock.
+  A Debug build asserts in `bdb_block_durable()`, so `remotecreate_2pc` failed
+  on `sqlite-wip`; main's RelWithDebInfo CI compiles the assert out. Fixed on
+  `main` by #6568 (`437dad5f9`), which takes the read lock around the wait.
+  `remotecreate_2pc` passed in RoboRivers run 6873 on `7bea00b06`. Test 25
+  (`test_scabort_cancels_participant`) still fails in local single-node runs,
+  where a restarted participant can't register with portmux; nobody is
+  looking into it.
 
 ## TODO
+
+### Before #6341 merges
+
+These block merging the upgrade into `main`.
+
+- **TODO**: Build RelWithDebInfo with `-Werror` again just before merging.
+  The root `CMakeLists.txt` adds `-Wall -Werror` to every build type except
+  Debug, so CI on `sqlite-wip`, which defaults to Debug, doesn't catch new
+  warnings. At `de708d9d7` (2026-12-11), `all` and `test-tools` built with no
+  warnings under gcc 13.3.1 and clang 21.1.2 with `-DCOMDB2_TEST=1`, the same
+  as `main`.
+
+- **TODO** (parked): Decide how a reader releases its page locks once a scan
+  has ended, now that SQLite no longer closes the scan's cursors early. Not
+  being worked on yet; measure how much longer writers wait (`sqlite-wip`
+  against `main` on the same workload) before choosing an option.
+
+  3.28 had a compile-time option, `SQLITE_ENABLE_EARLY_CURSOR_CLOSE`, that made
+  `sqlite3WhereEnd()` close each scan cursor as soon as its loop finished.
+  comdb2 built with it, and comdb2's `sqlite3BtreeCloseCursor()` drops the
+  cursor's page lock, so a query that scans and then sorts held no page locks
+  during the sort or while it returned rows. Upstream removed the option in
+  3.39.0 (`a76ac88a`, the RIGHT JOIN work, with no reason given), and we have
+  dropped the flag. In 3.51 the cursors stay open until the statement ends.
+
+  During a sort this is already handled: `comdb2_sort_release_check()` drops
+  page locks if a writer is waiting. While sorted rows are returned to a fast
+  client, nothing releases them: reading sorter output moves no btree cursor,
+  `sql_release_locks_on_emit_row` is off by default, and the slow-reader path
+  only runs when the socket blocks. A writer that wants one of those pages
+  waits until the query ends. Plans that never closed early on 3.28, such as
+  MULTI-INDEX OR, already behaved this way.
+
+  Options being weighed:
+  - Restore the deleted block in `sqlite3WhereEnd()`. This is a local SQLite
+    patch, and in 3.51 it closes left-side cursors that the RIGHT JOIN
+    post-processing then uses. It only works because `OP_NullRow` reopens a
+    closed cursor, so it would have to be skipped for queries with a RIGHT
+    JOIN (`JT_LTORJ`).
+  - Check for a page-lock waiter while sorted rows are read out, reusing
+    `comdb2_sort_release_check()`.
+  - Check for a page-lock waiter whenever a row is emitted, releasing page
+    locks only.
+  - Release page locks when a scan reaches its end. Page-lock cursors cannot
+    be released one at a time, so this would need a new bdb call.
+
+  First measure how long a writer actually waits, both during the sort and
+  while rows are returned, on main, on `sqlite-wip`, and with each option.
+  Earlier measurements only showed whether the lock was held, with no writer
+  waiting. `sql_cost` also changed when the early close went away, because
+  comdb2 lists cost lines in the order cursors close.
+
+### After #6341 merges
+
+None of these block the merge. Some are checks that can be done at any
+time now that the tree builds; others are cleanups or design work for later.
 
 - **TODO**: Simplify our copies of `sqlite3VdbeSerialType()` /
   `sqlite3VdbeSerialPut()` in `db/sqlglue.c`.
@@ -301,7 +368,7 @@ its own PR against `main`; none has been opened yet.
   integers as 8 bytes, so serial types 1-5, 8 and 9 (the shorter integer
   encodings) should never come up. If that's true, most of the code in both
   functions can go, and they no longer need to match upstream's layout.
-  Confirm it once the tree builds, e.g. with a `default:` case that asserts.
+  Confirm it with a `default:` case that asserts, then run the tests.
 
   Rename them to `comdb2SerialType()` / `comdb2SerialPut()` at the same time.
   They only kept the SQLite names so we didn't have to change the callers in
@@ -314,8 +381,9 @@ its own PR against `main`; none has been opened yet.
   `db/sqlinterfaces.c` skips `typessql_initialize()` when `Vdbe.hasScalarFunc`
   is set. Upstream deleted the code block that used to set it, so we moved our
   call to just before `sqlite3VdbeAddFunctionCall()` in the `TK_FUNCTION` case
-  of `expr.c`. That's where the flag was set before, but it can't be tested
-  until `func.c` is merged and the tree builds.
+  of `expr.c`. That's where the flag was set before. Confirm it with a
+  statement that calls a scalar function, such as the ones in
+  `tests/typessql.test`.
 
 - **TODO**: Check whether the `sqlite3MemCompare()` `MEM_Small` fix changes the
   expected output of any test.
@@ -323,7 +391,8 @@ its own PR against `main`; none has been opened yet.
   Comparing a `float` column with a string or blob that isn't a number used to
   return an arbitrary result. It now sorts the way upstream does (numbers
   before text and blobs). Any test whose expected output recorded the old
-  result will now fail. We can't run tests until the tree builds.
+  result will now fail. Look for such failures in the RoboRivers runs of
+  `sqlite-wip`.
 
 - **TODO**: Build SQLite as the amalgamation, and benchmark the workloads that
   lose inlining.
@@ -389,7 +458,7 @@ its own PR against `main`; none has been opened yet.
   case to `tests/alias.test`.
 
 - **TODO**: Check the comdb2 code in `db/` that tests `MEM_Int` but not
-  `MEM_IntReal`, once the tree builds.
+  `MEM_IntReal`.
 
   ```sql
   CREATE TABLE t(r REAL);
@@ -406,8 +475,6 @@ its own PR against `main`; none has been opened yet.
 - **TODO**: Add a `tests/upsert.test` case for `ON CONFLICT DO UPDATE` without a conflict target, which 3.51 added and 3.28 rejected: `INSERT INTO t1 VALUES(1, 'a') ON CONFLICT DO UPDATE SET b = 'b'`.
 
 - **TODO**: Give `SQLITE_NEXTSEQ` (`(SQLITE_MAX_U32-2)`, a u64) a value that fits in the `int` that `sqlite3_value_type()` returns, and drop the `(int)` casts in `func.c` and `db/sqlinterfaces.c`.
-
-- **TODO**: `PRAGMA integrity_check` reports "wrong # of entries in index" for every index, because the `sqlite3BtreeIntegrityCheck()` stub in `db/sqlglue.c` never writes the `aCnt[]` counts that 3.51 now compares (upstream `d90ecb5d6e`).
 
 - **TODO**: Make `get_one_explain_line()` in `db/sqlexplain.c` describe every 3.51 opcode and P5 flag; it misses `OP_ElseEq` and the `SQLITE_NULLEQ`/`SQLITE_NOTNULL` comparison flags, among others.
 
@@ -447,20 +514,6 @@ its own PR against `main`; none has been opened yet.
   at the end of the stored procedure (the thread must not free the parent's
   storage).
 
-- **TODO**: Come back to `remotecreate_2pc`, which fails on `sqlite-wip`. It
-  fails because this branch builds Debug, not because of the upgrade: main
-  built Debug fails the same way.
-
-  In test 1, the first distributed `CREATE TABLE` hits
-  `assert(bdb_lockref() > 0)` in `bdb_block_durable()`. After the 2PC DDL
-  coordinator commits, `disttxn_ddl_committed()` in `db/toblock.c` waits for
-  the commit to become durable, and it does so on the block processor thread,
-  which doesn't hold the bdb read lock. Main's CI builds RelWithDebInfo, which
-  defines NDEBUG, so it never sees the assert. Holding the read lock around the
-  call gets tests 1-24 through. Test 25 (`test_scabort_cancels_participant`)
-  then fails because a restarted participant can't register with portmux;
-  that hasn't been looked into yet.
-
 - **TODO**: Decide when to bring bb-plugins' sqlitex up to date with the 3.51
   btree interface.
 
@@ -481,44 +534,6 @@ its own PR against `main`; none has been opened yet.
   them could mean disabling those three opcodes when sqlitex is built against
   3.51 or later, or isolating sqlitex behind one adapter (the design parked on
   the `sqlitex-isolate` branch of the `schakravorti/bb-plugins` fork).
-
-- **TODO**: Decide how a reader releases its page locks once a scan has ended,
-  now that SQLite no longer closes the scan's cursors early.
-
-  3.28 had a compile-time option, `SQLITE_ENABLE_EARLY_CURSOR_CLOSE`, that made
-  `sqlite3WhereEnd()` close each scan cursor as soon as its loop finished.
-  comdb2 built with it, and comdb2's `sqlite3BtreeCloseCursor()` drops the
-  cursor's page lock, so a query that scans and then sorts held no page locks
-  during the sort or while it returned rows. Upstream removed the option in
-  3.39.0 (`a76ac88a`, the RIGHT JOIN work, with no reason given), and we have
-  dropped the flag. In 3.51 the cursors stay open until the statement ends.
-
-  During a sort this is already handled: `comdb2_sort_release_check()` drops
-  page locks if a writer is waiting. While sorted rows are returned to a fast
-  client, nothing releases them: reading sorter output moves no btree cursor,
-  `sql_release_locks_on_emit_row` is off by default, and the slow-reader path
-  only runs when the socket blocks. A writer that wants one of those pages
-  waits until the query ends. Plans that never closed early on 3.28, such as
-  MULTI-INDEX OR, already behaved this way.
-
-  Options being weighed:
-  - Restore the deleted block in `sqlite3WhereEnd()`. This is a local SQLite
-    patch, and in 3.51 it closes left-side cursors that the RIGHT JOIN
-    post-processing then uses. It only works because `OP_NullRow` reopens a
-    closed cursor, so it would have to be skipped for queries with a RIGHT
-    JOIN (`JT_LTORJ`).
-  - Check for a page-lock waiter while sorted rows are read out, reusing
-    `comdb2_sort_release_check()`.
-  - Check for a page-lock waiter whenever a row is emitted, releasing page
-    locks only.
-  - Release page locks when a scan reaches its end. Page-lock cursors cannot
-    be released one at a time, so this would need a new bdb call.
-
-  First measure how long a writer actually waits, both during the sort and
-  while rows are returned, on main, on `sqlite-wip`, and with each option.
-  Earlier measurements only showed whether the lock was held, with no writer
-  waiting. `sql_cost` also changed when the early close went away, because
-  comdb2 lists cost lines in the order cursors close.
 
 - **TODO**: Make test clients that check results only with `assert()` fail in
   release builds too, on `main`.
@@ -547,8 +562,8 @@ its own PR against `main`; none has been opened yet.
 
 ## Post-merge checklist
 
-Loose ends found while merging `sqlite/src`. None of them can be checked
-until the tree builds.
+Loose ends found while merging `sqlite/src`. The tree builds now, so each
+of them can be checked.
 
 - [x] Replace `SQLITE_STOREP2` in `db/sqlexplain.c`. 3.51 removed it, so the
   EXPLAIN output code that tests for it no longer compiles.
@@ -599,6 +614,11 @@ until the tree builds.
 
 - We have cherry-picked specific extensions from SQLite rather than support all
   of them, presumably to reduce maintenance surface area.
+- `PRAGMA integrity_check` reports "wrong # of entries in index" for every
+  index, because the `sqlite3BtreeIntegrityCheck()` stub in `db/sqlglue.c`
+  never writes the `aCnt[]` counts that 3.51 now compares (upstream
+  `d90ecb5d6e`). We are leaving it, because comdb2 users don't run this
+  pragma.
 
 ### `db/dohast.c`
 
