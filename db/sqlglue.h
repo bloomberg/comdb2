@@ -19,6 +19,7 @@ struct schema_mem {
     struct schema *sc;
     Mem *min;
     Mem *mout;
+    int old_col0_overwrite; /* copy each result's type onto min[0], as builds before the CHECK fix did */
 };
 
 struct mem_info {
