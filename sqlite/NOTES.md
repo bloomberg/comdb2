@@ -309,10 +309,12 @@ its own PR against `main`; none has been opened yet.
 These block merging the upgrade into `main`. The last one is in other
 repositories, which have to change when the upgrade ships.
 
-- **TODO**: Build RelWithDebInfo cleanly with `-Werror` at the tip. The root
-  `CMakeLists.txt` adds `-Wall -Werror` to every build type except Debug, so
-  CI on `sqlite-wip`, which defaults to Debug, doesn't see these warnings.
-  Debug stays the default build type on this branch for now.
+- **TODO**: Build RelWithDebInfo with `-Werror` again just before merging.
+  The root `CMakeLists.txt` adds `-Wall -Werror` to every build type except
+  Debug, so CI on `sqlite-wip`, which defaults to Debug, doesn't catch new
+  warnings. At `de708d9d7` (2026-12-11), `all` and `test-tools` built with no
+  warnings under gcc 13.3.1 and clang 21.1.2 with `-DCOMDB2_TEST=1`, the same
+  as `main`.
 
 - **TODO** (needs research): Make yast's EXPLAIN QUERY PLAN checks pass on
   release builds too. Choose an approach before fixing anything; the options
