@@ -621,6 +621,16 @@ its own PR against `main`; none has been opened yet.
   Run yast with `LANG=C.UTF-8`. Otherwise tclsh reads the test files as
   Latin-1, and `regexp1-2.20` to `2.22` and `3.1` fail on every build type.
 
+- **TODO**: Run queries with `NULLS FIRST` / `NULLS LAST` in their `ORDER BY`
+  in parallel.
+
+  3.51 accepts `NULLS FIRST` and `NULLS LAST`, but parallel SQL doesn't
+  support them yet. `describeExprList()` in `db/dohast.c` returns NULL for
+  an `ORDER BY` term with a non-default NULL order, so such a query runs
+  serially. Supporting it needs both halves: the SQL text that `dohast.c`
+  generates for each branch must carry the NULL order, and the merge in
+  `db/dohsql.c` (`_cmp()`) must sort NULLs the same way.
+
 ## Post-merge checklist
 
 Loose ends found while merging `sqlite/src`. None of them can be checked
