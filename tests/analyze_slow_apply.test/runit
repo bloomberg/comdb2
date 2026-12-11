@@ -1,0 +1,52 @@
+#!/usr/bin/env bash
+bash -n "$0" || exit 1
+
+# ANALYZE on a replica, right after the same session's insert, must see every
+# inserted row.  A replica acks a transaction once it holds the transaction's
+# page locks, before it writes the pages, and ANALYZE's sampler reads index
+# files without page locks.  processor_thd_poll makes the replica wait 2s
+# between the ack and the writes, so an ANALYZE that does not wait for them
+# samples an index with none of the new rows.
+
+dbnm=$1
+
+if [[ -z "$CLUSTER" ]]; then
+    echo "Needs a cluster: a single node has no replica to apply to"
+    exit 0
+fi
+
+rep=$(cdb2sql --tabs ${CDB2_OPTIONS} $dbnm default "select host from comdb2_cluster where is_master='N' and coherent_state='coherent' limit 1")
+if [[ -z "$rep" ]]; then
+    echo "Failed to find a coherent replica"
+    exit 1
+fi
+echo "Using replica $rep"
+
+r="cdb2sql --tabs ${CDB2_OPTIONS} $dbnm --host $rep"
+
+# Every replicated transaction pays the delay, schema changes included, so
+# create the table before turning it on.
+$r "create table t(a int, b int)" || exit 1
+$r "create index t_b on t(b)" || exit 1
+
+$r "put tunable processor_thd_poll 2000" || exit 1
+trap '$r "put tunable processor_thd_poll 0" >/dev/null' EXIT
+
+out=$($r -s - <<'SQL' 2>&1
+insert into t select value, value from generate_series(1, 200)
+analyze t
+select stat from sqlite_stat1 where tbl='t' and idx is not null
+select count(*) from sqlite_stat4 where tbl='t'
+SQL
+)
+expected=$'200\n200 1\n24'
+if [[ "$out" != "$expected" ]]; then
+    echo "ANALYZE on $rep missed rows from the insert before it"
+    echo "expected:"
+    echo "$expected"
+    echo "got:"
+    echo "$out"
+    exit 1
+fi
+
+echo "Success"
