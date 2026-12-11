@@ -1709,6 +1709,19 @@ int bplog_schemachange_wait(struct ireq *iq, int rc)
         sc = iq->sc;
     }
 
+    int transfer_master = 0;
+    if (rc == 0) {
+        int crc = sc_commit_map_barrier(iq, iq->sc_pending);
+        if (crc == SC_TRANSFER_MASTER) {
+            crc = sc_transfer_master_rc(iq->sc_pending);
+            transfer_master = crc == SC_MASTER_DOWNGRADE;
+        }
+        if (crc == SC_MASTER_DOWNGRADE)
+            rc = ERR_NOMASTER;
+        else if (crc)
+            rc = ERR_SC;
+    }
+
     int locked = 0;
     if (!rc && iq->sorese && iq->sorese->dist_txnid)
         locked = !(rc = bplog_2pc_schemachange_lock(iq));
@@ -1744,6 +1757,9 @@ int bplog_schemachange_wait(struct ireq *iq, int rc)
             iq->osql_flags &= ~OSQL_FLAGS_SCDONE;
         }
     }
+    /* released; the block processor transfers once this request is done, when
+     * nothing it does can need this node to be the master any more */
+    iq->sc_transfer_master = transfer_master;
     logmsg(LOGMSG_INFO, ">>> DDL SCHEMA CHANGE RC %d <<<\n", rc);
 
     assert(!iq->sc_locked);
@@ -1876,6 +1892,7 @@ void osql_resume_2pc_retry(uuid_t uuid)
  * downgrade through its status */
 static int _resume_sc_multiddl_txn_finalize(struct ireq *iq, int downgraded)
 {
+    int transfer_master = 0; /* read after abort_sc */
     struct schema_change_type *sc, *next;
     tran_type *parent_trans = NULL;
     int error = 0;
@@ -1913,6 +1930,18 @@ static int _resume_sc_multiddl_txn_finalize(struct ireq *iq, int downgraded)
     iq->sc_locked = 0;
     iq->sc_tran = NULL;
     iq->sc_logical_tran = NULL;
+
+    if (!downgraded && !error && !iq->errstat.errval) {
+        int crc = sc_commit_map_barrier(iq, iq->sc_pending);
+        if (crc == SC_TRANSFER_MASTER) {
+            crc = sc_transfer_master_rc(iq->sc_pending);
+            transfer_master = crc == SC_MASTER_DOWNGRADE;
+        }
+        if (crc == SC_MASTER_DOWNGRADE)
+            downgraded = 1;
+        else if (crc)
+            error = 1;
+    }
 
     if (downgraded) {
         /* a downgrade is resumable: release the rest like bplog_schemachange_wait
@@ -2048,6 +2077,9 @@ abort_sc:
     osql_postabort_handle(iq);
     sc_list_2pc_free(iq->sc_resume_2pc);
     free(iq);
+    /* after the abort above, which still writes */
+    if (transfer_master)
+        sc_transfer_master();
     return rc;
 }
 

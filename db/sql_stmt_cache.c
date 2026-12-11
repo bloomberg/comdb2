@@ -488,15 +488,29 @@ int stmt_cache_get(struct sqlthdstate *thd, struct sqlclntstate *clnt,
     }
 
     if (rec->stmt) {
+        const char *sql = rec->sql;
         rec->sql = sqlite3_sql(rec->stmt); // save expanded query
         if ((prepFlags & PREPARE_ONLY) == 0) {
             int rc = sqlite3LockStmtTables(rec->stmt);
             if (rc) {
+                /* e.g. a table changed since this snapshot began: finalize the
+                 * statement, or the engine can never be closed again */
                 stmt_cache_remove_entry(thd->stmt_cache, rec->stmt_entry, 1);
+                rec->sql = sql; /* pointed into the statement */
+                stmt_cache_free_vdbe(rec->stmt, clnt);
                 stmt_cache_free_entry(rec->stmt_entry);
                 rec->stmt_entry = NULL;
                 rec->stmt = NULL;
-                rec->status = CACHE_DISABLED;
+                /* a request with only the hint is prepared again from its full text */
+                void *data;
+                int data_sz;
+                if ((rec->status & CACHE_HAS_HINT) &&
+                    find_sql_hint_table(rec->cache_hint, (char **)&rec->sql, &data, &data_sz) == 0) {
+                    rec->status = CACHE_HAS_HINT | CACHE_FOUND_STR;
+                    query_data_func(clnt, &data, &data_sz, QUERY_HINT_DATA, QUERY_DATA_SET);
+                } else {
+                    rec->status = CACHE_DISABLED;
+                }
             }
         }
     }
