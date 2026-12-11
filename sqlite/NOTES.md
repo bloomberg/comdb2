@@ -290,263 +290,26 @@ its own PR against `main`; none has been opened yet.
   until 2026-12-01. Fixed on `sqlite-wip` by "fix: refresh disableskipscan
   before a SQL thread opens its engine", which applies to `main` as is;
   `tests/skipscan.test` now checks every node right after each put.
+- **2PC DDL waits for durability without the bdb read lock**: after the
+  coordinator of a distributed `CREATE TABLE` commits,
+  `disttxn_ddl_committed()` in `db/toblock.c` waits for the commit to become
+  durable on the block processor thread, which doesn't hold the bdb read lock.
+  A Debug build asserts in `bdb_block_durable()`, so `remotecreate_2pc` failed
+  on `sqlite-wip`; main's RelWithDebInfo CI compiles the assert out. Fixed on
+  `sqlite-wip` by `5d940aa33`, which takes the read lock around the wait, and
+  on `main` by #6568 (`437dad5f9`). `remotecreate_2pc` passed in RoboRivers run
+  6873 on `7bea00b06`. Test 25 (`test_scabort_cancels_participant`) still
+  fails in local single-node runs, where a restarted participant can't
+  register with portmux; nobody is looking into it.
 
 ## TODO
 
-- **TODO**: Simplify our copies of `sqlite3VdbeSerialType()` /
-  `sqlite3VdbeSerialPut()` in `db/sqlglue.c`.
+### Before #6341 merges
 
-  In a comdb2 build, `OP_MakeRecord` is the only code in SQLite that picks
-  serial types, and it goes through our copies. Our copies always store
-  integers as 8 bytes, so serial types 1-5, 8 and 9 (the shorter integer
-  encodings) should never come up. If that's true, most of the code in both
-  functions can go, and they no longer need to match upstream's layout.
-  Confirm it once the tree builds, e.g. with a `default:` case that asserts.
-
-  Rename them to `comdb2SerialType()` / `comdb2SerialPut()` at the same time.
-  They only kept the SQLite names so we didn't have to change the callers in
-  `db/sqlglue.c`, `db/fdb_bend.c`, `db/fdb_fend.c` and `db/sqlmaster.c` before
-  we could test anything.
-
-- **TODO**: Check that `typessql` is still skipped for statements that call a
-  scalar function (see `tests/typessql.test` and the fix in `4c00fcf29`).
-
-  `db/sqlinterfaces.c` skips `typessql_initialize()` when `Vdbe.hasScalarFunc`
-  is set. Upstream deleted the code block that used to set it, so we moved our
-  call to just before `sqlite3VdbeAddFunctionCall()` in the `TK_FUNCTION` case
-  of `expr.c`. That's where the flag was set before, but it can't be tested
-  until `func.c` is merged and the tree builds.
-
-- **TODO**: Check whether the `sqlite3MemCompare()` `MEM_Small` fix changes the
-  expected output of any test.
-
-  Comparing a `float` column with a string or blob that isn't a number used to
-  return an arbitrary result. It now sorts the way upstream does (numbers
-  before text and blobs). Any test whose expected output recorded the old
-  result will now fail. We can't run tests until the tree builds.
-
-- **TODO**: Build SQLite as the amalgamation, and benchmark the workloads that
-  lose inlining.
-
-  Upstream builds a single `sqlite3.c` from `src/*.c` with
-  `tool/mksqlite3c.tcl`. We compile each file separately instead, and we
-  make up for the lost inlining with `tool/mkvdbeauxinlines.tcl`, which
-  copies the comparison code from `vdbeaux.c` into `serialget.c`,
-  `memcompare.c` and `vdbecompare.c` for other files to `#include`. With the
-  amalgamation, we can delete the script, the `START_INLINE_*`/`END_INLINE_*`
-  markers in `vdbeaux.c`, the `#include`s of the generated files (in
-  `expr.c`, `analyze.c`, `vdbesort.c`, `vdbemem.c`, `vdbe.c`, `where.c`,
-  `func.c`, `db/sqlglue.c` and `db/dohsql.c`), and their rules in
-  `CMakeLists.txt`.
-
-  One thing to watch: the amalgamation defines `SQLITE_PRIVATE` as `static`
-  unless it is already defined, but `db/` and `ext/comdb2` call many
-  `SQLITE_PRIVATE` functions. We will have to define it as empty.
-
-  See the `sqlite3IntFloatCompare()` DECISION under `vdbeaux.c` for why the
-  callers in `db/` probably won't miss the inlining. Compare three builds
-  (before the `sqlite3IntFloatCompare()` change, after it, and with the
-  amalgamation) on workloads like these:
-
-  - Mixed integer and real comparisons (what the `sqlite3IntFloatCompare()`
-    change affects): `WHERE intcol < 1.5` over a large table without an
-    index, a seek on an integer index with a real key, and `ORDER BY` on a
-    column that holds both integers and reals.
-  - Temp-table sorts and lookups, the one real hot loop in `db/`: `ORDER BY`
-    or `GROUP BY` on a column without an index, `SELECT DISTINCT`, `UNION`,
-    large `IN (...)` lists, and subqueries or joins that build a temporary
-    index. Use a large table with multi-column keys, so every comparison has
-    to unpack a record.
-  - Seeks with a truncated key: find-by-truncate turned on, and an equality
-    or range lookup on an indexed string column with a search string longer
-    than the column, over many rows that share the same prefix.
-  - Parallel `UNION ALL` with `ORDER BY` (`db/dohsql.c`), with several
-    shards and many rows each.
-  - Remote-table seeks (`cursor_find_remote()`), only to confirm there is no
-    difference, since the network should dominate.
-
-  If the `db/` callers do turn out to matter, link-time optimisation can
-  inline across files: `-flto` with gcc on Linux, and `-xipo=2` together
-  with `-xipo_archive=readonly` with Studio `cc` on Solaris. gcc's `-flto`
-  doesn't work on Solaris, because the Solaris linker has no LTO plugin.
-
-- **TODO**: Fix this parallel `UNION ALL` through an fdb alias:
-
-  ```sql
-  PUT ALIAS foo 'db2.realtable'
-  SELECT a FROM foo WHERE a > 0 UNION ALL SELECT a FROM foo WHERE a <= 0
-  ```
-
-  Parallel SQL runs each branch from text that `db/dohast.c` generates, such
-  as `SELECT "realtable"."a" FROM "foo" WHERE ("realtable"."a" > 0)`, which
-  should fail with "no such column". `sqlite_struct_to_string()` writes the
-  FROM term from the table name that the user typed, but column references
-  from the real table name (`pSTab->zName`, in `sqlite3ExprDescribe_inner()`
-  in `expr.c`).
-
-  Not yet reproduced, and 3.28 had the same bug. The likely fix is to write
-  `"db2"."realtable" as "foo"`, as we now do for views. Add a `UNION ALL`
-  case to `tests/alias.test`.
-
-- **TODO**: Check the comdb2 code in `db/` that tests `MEM_Int` but not
-  `MEM_IntReal`, once the tree builds.
-
-  ```sql
-  CREATE TABLE t(r REAL);
-  INSERT INTO t VALUES(1);
-  ```
-
-  Since 3.51, the `1` gets the flag `MEM_IntReal` instead of `MEM_Real`
-  (OP_Affinity sets it). That flag is separate from `MEM_Int`, so
-  `flags & MEM_Int` is false. Comdb2 never stores values as `MEM_IntReal`,
-  so anything that reads values from a record is safe. A site is at risk
-  only if it is handed a `Mem` straight from the VDBE. If one is, read the
-  value as an integer.
-
-- **TODO**: Add a `tests/upsert.test` case for `ON CONFLICT DO UPDATE` without a conflict target, which 3.51 added and 3.28 rejected: `INSERT INTO t1 VALUES(1, 'a') ON CONFLICT DO UPDATE SET b = 'b'`.
-
-- **TODO**: Give `SQLITE_NEXTSEQ` (`(SQLITE_MAX_U32-2)`, a u64) a value that fits in the `int` that `sqlite3_value_type()` returns, and drop the `(int)` casts in `func.c` and `db/sqlinterfaces.c`.
+These block merging the upgrade into `main`. The last one is in other
+repositories, which have to change when the upgrade ships.
 
 - **TODO**: `PRAGMA integrity_check` reports "wrong # of entries in index" for every index, because the `sqlite3BtreeIntegrityCheck()` stub in `db/sqlglue.c` never writes the `aCnt[]` counts that 3.51 now compares (upstream `d90ecb5d6e`).
-
-- **TODO**: Make `get_one_explain_line()` in `db/sqlexplain.c` describe every 3.51 opcode and P5 flag; it misses `OP_ElseEq` and the `SQLITE_NULLEQ`/`SQLITE_NOTNULL` comparison flags, among others.
-
-- **TODO**: Implement `sqlite3BtreeIsEmpty()` in `db/sqlglue.c` without a recorded seek, so `OP_IfEmpty` can skip empty inner tables of 3+-way joins and empty EXCEPT/INTERSECT left-hand sides; the stub always answers "not empty".
-
-- **TODO**: Add a test to `tests/nextsequence.test` that checks `831363a46` hasn't regressed. That commit stopped the comparison opcodes from cutting `Mem.flags` down to u16. If they do it again, this reproducer from its commit message asserts in `sqlite3VdbeSerialType()` on a Debug build:
-
-  ```sql
-  create table t { schema { int a longlong b dbstore=nextsequence }
-                   keys { "b" = b { where b > 50 } } }$$
-  insert into t(a) values(1)
-  ```
-
-- **TODO**: Before `sqlite-wip` merges into main, put the default `MAX_TEST_FAILURES` in `tests/runtestcase` back to 10. We raised it to 1000 so RoboRivers runs the whole suite on the upgrade PR, which fails more than 10 tests. On main, the cap stops a broken build from holding a test host for the full run.
-
-- **TODO**: After the upgrade lands on main, remove the `SQLITE_INNOCUOUS` shim near the top of `ext/misc/regexp.c`. It defines the flag as 0 because 3.28 lacks it; 3.51 defines it, so the shim does nothing and its comment is wrong. We leave it alone until then so that rebasing onto main's `regexp.c` changes doesn't conflict.
-
-- **TODO**: After the upgrade, stop passing Lua temp tables to threads by
-  acting out a `CREATE TEMP TABLE`.
-
-  When a stored procedure passes a `db:table()` to `db:create_thread()`, the
-  thread's SQLite connection has to learn about the table. Today
-  `clone_temp_tables()` in `lua/sp.c` runs `CREATE TEMP TABLE` on the thread's
-  connection while the thread-global `tmptbl_clone` in `db/sqlglue.c` is set,
-  and any temp table created during that statement points at the parent's
-  storage. The parent does the same thing with `set_tmptbl()` to attach the
-  shared lock. This depends on `CREATE TABLE` creating exactly one temp table.
-  3.51 broke that: the `UPDATE sqlite_temp_master` inside `CREATE TABLE` now
-  keeps its row IDs in a throwaway temp table instead of a RowSet. For the
-  upgrade we made both globals apply only to the next table created in the
-  connection's temp database.
-
-  The cleaner design is to add the parent's storage to the thread's temp
-  database explicitly, under a new root page, and then register the table the
-  way SQLite does when it opens an existing database: write the
-  `sqlite_temp_master` row and parse its `CREATE` text with `db->init.busy`
-  set, which allocates nothing. Then neither global is needed. Watch schema
-  reloads (the row must be there so the table comes back) and the `DROP TABLE`
-  at the end of the stored procedure (the thread must not free the parent's
-  storage).
-
-- **TODO**: Come back to `remotecreate_2pc`, which fails on `sqlite-wip`. It
-  fails because this branch builds Debug, not because of the upgrade: main
-  built Debug fails the same way.
-
-  In test 1, the first distributed `CREATE TABLE` hits
-  `assert(bdb_lockref() > 0)` in `bdb_block_durable()`. After the 2PC DDL
-  coordinator commits, `disttxn_ddl_committed()` in `db/toblock.c` waits for
-  the commit to become durable, and it does so on the block processor thread,
-  which doesn't hold the bdb read lock. Main's CI builds RelWithDebInfo, which
-  defines NDEBUG, so it never sees the assert. Holding the read lock around the
-  call gets tests 1-24 through. Test 25 (`test_scabort_cancels_participant`)
-  then fails because a restarted participant can't register with portmux;
-  that hasn't been looked into yet.
-
-- **TODO**: Decide when to bring bb-plugins' sqlitex up to date with the 3.51
-  btree interface.
-
-  sqlitex is a copy of SQLite 3.8.9 in the bb-plugins repository. It calls
-  the btree functions in `db/sqlglue.c` through its own prototypes in
-  `sqlitex/sqlite_btree.h`, and the linker only matches names, so a changed
-  argument list still links. 3.51 changed three of them:
-  `sqlite3BtreeCount()` now takes a leading `sqlite3*`,
-  `sqlite3BtreeClearTable()` writes an `i64` where sqlitex passes an `int*`,
-  and `sqlite3BtreeIntegrityCheck()` has a different signature. sqlitex's
-  `Next`, `Previous` and `Insert` prototypes already differ from comdb2's on
-  main.
-
-  None of this runs today. sqlitex only prepares statements, and the only
-  bytecode it executes is the `sqlite_master` scan when it loads the schema.
-  The calls are in its `OP_Count`, `OP_Clear` and `OP_IntegrityCk`. If
-  sqlitex ever executes more than that, the mismatches corrupt memory. Fixing
-  them could mean disabling those three opcodes when sqlitex is built against
-  3.51 or later, or isolating sqlitex behind one adapter (the design parked on
-  the `sqlitex-isolate` branch of the `schakravorti/bb-plugins` fork).
-
-- **TODO**: Decide how a reader releases its page locks once a scan has ended,
-  now that SQLite no longer closes the scan's cursors early.
-
-  3.28 had a compile-time option, `SQLITE_ENABLE_EARLY_CURSOR_CLOSE`, that made
-  `sqlite3WhereEnd()` close each scan cursor as soon as its loop finished.
-  comdb2 built with it, and comdb2's `sqlite3BtreeCloseCursor()` drops the
-  cursor's page lock, so a query that scans and then sorts held no page locks
-  during the sort or while it returned rows. Upstream removed the option in
-  3.39.0 (`a76ac88a`, the RIGHT JOIN work, with no reason given), and we have
-  dropped the flag. In 3.51 the cursors stay open until the statement ends.
-
-  During a sort this is already handled: `comdb2_sort_release_check()` drops
-  page locks if a writer is waiting. While sorted rows are returned to a fast
-  client, nothing releases them: reading sorter output moves no btree cursor,
-  `sql_release_locks_on_emit_row` is off by default, and the slow-reader path
-  only runs when the socket blocks. A writer that wants one of those pages
-  waits until the query ends. Plans that never closed early on 3.28, such as
-  MULTI-INDEX OR, already behaved this way.
-
-  Options being weighed:
-  - Restore the deleted block in `sqlite3WhereEnd()`. This is a local SQLite
-    patch, and in 3.51 it closes left-side cursors that the RIGHT JOIN
-    post-processing then uses. It only works because `OP_NullRow` reopens a
-    closed cursor, so it would have to be skipped for queries with a RIGHT
-    JOIN (`JT_LTORJ`).
-  - Check for a page-lock waiter while sorted rows are read out, reusing
-    `comdb2_sort_release_check()`.
-  - Check for a page-lock waiter whenever a row is emitted, releasing page
-    locks only.
-  - Release page locks when a scan reaches its end. Page-lock cursors cannot
-    be released one at a time, so this would need a new bdb call.
-
-  First measure how long a writer actually waits, both during the sort and
-  while rows are returned, on main, on `sqlite-wip`, and with each option.
-  Earlier measurements only showed whether the lock was held, with no writer
-  waiting. `sql_cost` also changed when the early close went away, because
-  comdb2 lists cost lines in the order cursors close.
-
-- **TODO**: Make test clients that check results only with `assert()` fail in
-  release builds too, on `main`.
-
-  `main`'s CI builds RelWithDebInfo with `-DNDEBUG`, which compiles `assert()`
-  out. A test client whose checks are all asserts then always exits 0 and
-  passes whatever happens, unless it crashes or hangs. `sqlite-wip` builds
-  Debug, which turned those checks back on and showed that
-  `tests/tools/cdb2api_stale_localcache.cpp` had been passing on `main`
-  without checking anything. On `main` it bypasses the local cache it is
-  meant to test, so a Debug build fails its first check. Many other
-  `tests/tools` clients use the same assert-only style and haven't been
-  surveyed. Adding `#undef NDEBUG` to the test tools was turned down. The fix
-  is to replace the asserts with checks that print the failure and exit
-  non-zero in every build type.
-
-- **TODO**: Give `generate_series` a start argument in the other repos that
-  query comdb2 without one.
-
-  SQLite 3.51's `generate_series` requires a start argument, so
-  `select * from generate_series limit 10` is now an error instead of
-  counting from 0. comdb2's own tests pass `generate_series(0)`, but these
-  still use the old form: cdb2api `tests/carray.cpp` and `tests/hasql.cpp`,
-  cdb2perf `tests/Docker/scripts/runit.sh` (whose recorded query
-  fingerprints in `test_sample_queries.exp` change with it), and bb-plugins
-  `comdb2tests/luatests/tmp_tbl_and_thread`.
 
 - **TODO**: Make yast's EXPLAIN QUERY PLAN checks pass on release builds too,
   preferably by going back to upstream's own assertions.
@@ -621,6 +384,252 @@ its own PR against `main`; none has been opened yet.
   Run yast with `LANG=C.UTF-8`. Otherwise tclsh reads the test files as
   Latin-1, and `regexp1-2.20` to `2.22` and `3.1` fail on every build type.
 
+- **TODO**: Decide how a reader releases its page locks once a scan has ended,
+  now that SQLite no longer closes the scan's cursors early.
+
+  3.28 had a compile-time option, `SQLITE_ENABLE_EARLY_CURSOR_CLOSE`, that made
+  `sqlite3WhereEnd()` close each scan cursor as soon as its loop finished.
+  comdb2 built with it, and comdb2's `sqlite3BtreeCloseCursor()` drops the
+  cursor's page lock, so a query that scans and then sorts held no page locks
+  during the sort or while it returned rows. Upstream removed the option in
+  3.39.0 (`a76ac88a`, the RIGHT JOIN work, with no reason given), and we have
+  dropped the flag. In 3.51 the cursors stay open until the statement ends.
+
+  During a sort this is already handled: `comdb2_sort_release_check()` drops
+  page locks if a writer is waiting. While sorted rows are returned to a fast
+  client, nothing releases them: reading sorter output moves no btree cursor,
+  `sql_release_locks_on_emit_row` is off by default, and the slow-reader path
+  only runs when the socket blocks. A writer that wants one of those pages
+  waits until the query ends. Plans that never closed early on 3.28, such as
+  MULTI-INDEX OR, already behaved this way.
+
+  Options being weighed:
+  - Restore the deleted block in `sqlite3WhereEnd()`. This is a local SQLite
+    patch, and in 3.51 it closes left-side cursors that the RIGHT JOIN
+    post-processing then uses. It only works because `OP_NullRow` reopens a
+    closed cursor, so it would have to be skipped for queries with a RIGHT
+    JOIN (`JT_LTORJ`).
+  - Check for a page-lock waiter while sorted rows are read out, reusing
+    `comdb2_sort_release_check()`.
+  - Check for a page-lock waiter whenever a row is emitted, releasing page
+    locks only.
+  - Release page locks when a scan reaches its end. Page-lock cursors cannot
+    be released one at a time, so this would need a new bdb call.
+
+  First measure how long a writer actually waits, both during the sort and
+  while rows are returned, on main, on `sqlite-wip`, and with each option.
+  Earlier measurements only showed whether the lock was held, with no writer
+  waiting. `sql_cost` also changed when the early close went away, because
+  comdb2 lists cost lines in the order cursors close.
+
+- **TODO**: Before `sqlite-wip` merges into main, put the default `MAX_TEST_FAILURES` in `tests/runtestcase` back to 10. We raised it to 1000 so RoboRivers runs the whole suite on the upgrade PR, which fails more than 10 tests. On main, the cap stops a broken build from holding a test host for the full run.
+
+- **TODO**: Give `generate_series` a start argument in the other repos that
+  query comdb2 without one.
+
+  SQLite 3.51's `generate_series` requires a start argument, so
+  `select * from generate_series limit 10` is now an error instead of
+  counting from 0. comdb2's own tests pass `generate_series(0)`, but these
+  still use the old form: cdb2api `tests/carray.cpp` and `tests/hasql.cpp`,
+  cdb2perf `tests/Docker/scripts/runit.sh` (whose recorded query
+  fingerprints in `test_sample_queries.exp` change with it), and bb-plugins
+  `comdb2tests/luatests/tmp_tbl_and_thread`.
+
+### After #6341 merges
+
+None of these block the merge. Some are checks that can be done at any
+time now that the tree builds; others are cleanups or design work for later.
+
+- **TODO**: Simplify our copies of `sqlite3VdbeSerialType()` /
+  `sqlite3VdbeSerialPut()` in `db/sqlglue.c`.
+
+  In a comdb2 build, `OP_MakeRecord` is the only code in SQLite that picks
+  serial types, and it goes through our copies. Our copies always store
+  integers as 8 bytes, so serial types 1-5, 8 and 9 (the shorter integer
+  encodings) should never come up. If that's true, most of the code in both
+  functions can go, and they no longer need to match upstream's layout.
+  Confirm it with a `default:` case that asserts, then run the tests.
+
+  Rename them to `comdb2SerialType()` / `comdb2SerialPut()` at the same time.
+  They only kept the SQLite names so we didn't have to change the callers in
+  `db/sqlglue.c`, `db/fdb_bend.c`, `db/fdb_fend.c` and `db/sqlmaster.c` before
+  we could test anything.
+
+- **TODO**: Check that `typessql` is still skipped for statements that call a
+  scalar function (see `tests/typessql.test` and the fix in `4c00fcf29`).
+
+  `db/sqlinterfaces.c` skips `typessql_initialize()` when `Vdbe.hasScalarFunc`
+  is set. Upstream deleted the code block that used to set it, so we moved our
+  call to just before `sqlite3VdbeAddFunctionCall()` in the `TK_FUNCTION` case
+  of `expr.c`. That's where the flag was set before. Confirm it with a
+  statement that calls a scalar function, such as the ones in
+  `tests/typessql.test`.
+
+- **TODO**: Check whether the `sqlite3MemCompare()` `MEM_Small` fix changes the
+  expected output of any test.
+
+  Comparing a `float` column with a string or blob that isn't a number used to
+  return an arbitrary result. It now sorts the way upstream does (numbers
+  before text and blobs). Any test whose expected output recorded the old
+  result will now fail. Look for such failures in the RoboRivers runs of
+  `sqlite-wip`.
+
+- **TODO**: Build SQLite as the amalgamation, and benchmark the workloads that
+  lose inlining.
+
+  Upstream builds a single `sqlite3.c` from `src/*.c` with
+  `tool/mksqlite3c.tcl`. We compile each file separately instead, and we
+  make up for the lost inlining with `tool/mkvdbeauxinlines.tcl`, which
+  copies the comparison code from `vdbeaux.c` into `serialget.c`,
+  `memcompare.c` and `vdbecompare.c` for other files to `#include`. With the
+  amalgamation, we can delete the script, the `START_INLINE_*`/`END_INLINE_*`
+  markers in `vdbeaux.c`, the `#include`s of the generated files (in
+  `expr.c`, `analyze.c`, `vdbesort.c`, `vdbemem.c`, `vdbe.c`, `where.c`,
+  `func.c`, `db/sqlglue.c` and `db/dohsql.c`), and their rules in
+  `CMakeLists.txt`.
+
+  One thing to watch: the amalgamation defines `SQLITE_PRIVATE` as `static`
+  unless it is already defined, but `db/` and `ext/comdb2` call many
+  `SQLITE_PRIVATE` functions. We will have to define it as empty.
+
+  See the `sqlite3IntFloatCompare()` DECISION under `vdbeaux.c` for why the
+  callers in `db/` probably won't miss the inlining. Compare three builds
+  (before the `sqlite3IntFloatCompare()` change, after it, and with the
+  amalgamation) on workloads like these:
+
+  - Mixed integer and real comparisons (what the `sqlite3IntFloatCompare()`
+    change affects): `WHERE intcol < 1.5` over a large table without an
+    index, a seek on an integer index with a real key, and `ORDER BY` on a
+    column that holds both integers and reals.
+  - Temp-table sorts and lookups, the one real hot loop in `db/`: `ORDER BY`
+    or `GROUP BY` on a column without an index, `SELECT DISTINCT`, `UNION`,
+    large `IN (...)` lists, and subqueries or joins that build a temporary
+    index. Use a large table with multi-column keys, so every comparison has
+    to unpack a record.
+  - Seeks with a truncated key: find-by-truncate turned on, and an equality
+    or range lookup on an indexed string column with a search string longer
+    than the column, over many rows that share the same prefix.
+  - Parallel `UNION ALL` with `ORDER BY` (`db/dohsql.c`), with several
+    shards and many rows each.
+  - Remote-table seeks (`cursor_find_remote()`), only to confirm there is no
+    difference, since the network should dominate.
+
+  If the `db/` callers do turn out to matter, link-time optimisation can
+  inline across files: `-flto` with gcc on Linux, and `-xipo=2` together
+  with `-xipo_archive=readonly` with Studio `cc` on Solaris. gcc's `-flto`
+  doesn't work on Solaris, because the Solaris linker has no LTO plugin.
+
+- **TODO**: Fix this parallel `UNION ALL` through an fdb alias:
+
+  ```sql
+  PUT ALIAS foo 'db2.realtable'
+  SELECT a FROM foo WHERE a > 0 UNION ALL SELECT a FROM foo WHERE a <= 0
+  ```
+
+  Parallel SQL runs each branch from text that `db/dohast.c` generates, such
+  as `SELECT "realtable"."a" FROM "foo" WHERE ("realtable"."a" > 0)`, which
+  should fail with "no such column". `sqlite_struct_to_string()` writes the
+  FROM term from the table name that the user typed, but column references
+  from the real table name (`pSTab->zName`, in `sqlite3ExprDescribe_inner()`
+  in `expr.c`).
+
+  Not yet reproduced, and 3.28 had the same bug. The likely fix is to write
+  `"db2"."realtable" as "foo"`, as we now do for views. Add a `UNION ALL`
+  case to `tests/alias.test`.
+
+- **TODO**: Check the comdb2 code in `db/` that tests `MEM_Int` but not
+  `MEM_IntReal`.
+
+  ```sql
+  CREATE TABLE t(r REAL);
+  INSERT INTO t VALUES(1);
+  ```
+
+  Since 3.51, the `1` gets the flag `MEM_IntReal` instead of `MEM_Real`
+  (OP_Affinity sets it). That flag is separate from `MEM_Int`, so
+  `flags & MEM_Int` is false. Comdb2 never stores values as `MEM_IntReal`,
+  so anything that reads values from a record is safe. A site is at risk
+  only if it is handed a `Mem` straight from the VDBE. If one is, read the
+  value as an integer.
+
+- **TODO**: Add a `tests/upsert.test` case for `ON CONFLICT DO UPDATE` without a conflict target, which 3.51 added and 3.28 rejected: `INSERT INTO t1 VALUES(1, 'a') ON CONFLICT DO UPDATE SET b = 'b'`.
+
+- **TODO**: Give `SQLITE_NEXTSEQ` (`(SQLITE_MAX_U32-2)`, a u64) a value that fits in the `int` that `sqlite3_value_type()` returns, and drop the `(int)` casts in `func.c` and `db/sqlinterfaces.c`.
+
+- **TODO**: Make `get_one_explain_line()` in `db/sqlexplain.c` describe every 3.51 opcode and P5 flag; it misses `OP_ElseEq` and the `SQLITE_NULLEQ`/`SQLITE_NOTNULL` comparison flags, among others.
+
+- **TODO**: Implement `sqlite3BtreeIsEmpty()` in `db/sqlglue.c` without a recorded seek, so `OP_IfEmpty` can skip empty inner tables of 3+-way joins and empty EXCEPT/INTERSECT left-hand sides; the stub always answers "not empty".
+
+- **TODO**: Add a test to `tests/nextsequence.test` that checks `831363a46` hasn't regressed. That commit stopped the comparison opcodes from cutting `Mem.flags` down to u16. If they do it again, this reproducer from its commit message asserts in `sqlite3VdbeSerialType()` on a Debug build:
+
+  ```sql
+  create table t { schema { int a longlong b dbstore=nextsequence }
+                   keys { "b" = b { where b > 50 } } }$$
+  insert into t(a) values(1)
+  ```
+
+- **TODO**: After the upgrade lands on main, remove the `SQLITE_INNOCUOUS` shim near the top of `ext/misc/regexp.c`. It defines the flag as 0 because 3.28 lacks it; 3.51 defines it, so the shim does nothing and its comment is wrong. We leave it alone until then so that rebasing onto main's `regexp.c` changes doesn't conflict.
+
+- **TODO**: After the upgrade, stop passing Lua temp tables to threads by
+  acting out a `CREATE TEMP TABLE`.
+
+  When a stored procedure passes a `db:table()` to `db:create_thread()`, the
+  thread's SQLite connection has to learn about the table. Today
+  `clone_temp_tables()` in `lua/sp.c` runs `CREATE TEMP TABLE` on the thread's
+  connection while the thread-global `tmptbl_clone` in `db/sqlglue.c` is set,
+  and any temp table created during that statement points at the parent's
+  storage. The parent does the same thing with `set_tmptbl()` to attach the
+  shared lock. This depends on `CREATE TABLE` creating exactly one temp table.
+  3.51 broke that: the `UPDATE sqlite_temp_master` inside `CREATE TABLE` now
+  keeps its row IDs in a throwaway temp table instead of a RowSet. For the
+  upgrade we made both globals apply only to the next table created in the
+  connection's temp database.
+
+  The cleaner design is to add the parent's storage to the thread's temp
+  database explicitly, under a new root page, and then register the table the
+  way SQLite does when it opens an existing database: write the
+  `sqlite_temp_master` row and parse its `CREATE` text with `db->init.busy`
+  set, which allocates nothing. Then neither global is needed. Watch schema
+  reloads (the row must be there so the table comes back) and the `DROP TABLE`
+  at the end of the stored procedure (the thread must not free the parent's
+  storage).
+
+- **TODO**: Decide when to bring bb-plugins' sqlitex up to date with the 3.51
+  btree interface.
+
+  sqlitex is a copy of SQLite 3.8.9 in the bb-plugins repository. It calls
+  the btree functions in `db/sqlglue.c` through its own prototypes in
+  `sqlitex/sqlite_btree.h`, and the linker only matches names, so a changed
+  argument list still links. 3.51 changed three of them:
+  `sqlite3BtreeCount()` now takes a leading `sqlite3*`,
+  `sqlite3BtreeClearTable()` writes an `i64` where sqlitex passes an `int*`,
+  and `sqlite3BtreeIntegrityCheck()` has a different signature. sqlitex's
+  `Next`, `Previous` and `Insert` prototypes already differ from comdb2's on
+  main.
+
+  None of this runs today. sqlitex only prepares statements, and the only
+  bytecode it executes is the `sqlite_master` scan when it loads the schema.
+  The calls are in its `OP_Count`, `OP_Clear` and `OP_IntegrityCk`. If
+  sqlitex ever executes more than that, the mismatches corrupt memory. Fixing
+  them could mean disabling those three opcodes when sqlitex is built against
+  3.51 or later, or isolating sqlitex behind one adapter (the design parked on
+  the `sqlitex-isolate` branch of the `schakravorti/bb-plugins` fork).
+
+- **TODO**: Make test clients that check results only with `assert()` fail in
+  release builds too, on `main`.
+
+  `main`'s CI builds RelWithDebInfo with `-DNDEBUG`, which compiles `assert()`
+  out. A test client whose checks are all asserts then always exits 0 and
+  passes whatever happens, unless it crashes or hangs. `sqlite-wip` builds
+  Debug, which turned those checks back on and showed that
+  `tests/tools/cdb2api_stale_localcache.cpp` had been passing on `main`
+  without checking anything. On `main` it bypasses the local cache it is
+  meant to test, so a Debug build fails its first check. Many other
+  `tests/tools` clients use the same assert-only style and haven't been
+  surveyed. Adding `#undef NDEBUG` to the test tools was turned down. The fix
+  is to replace the asserts with checks that print the failure and exit
+  non-zero in every build type.
+
 - **TODO**: Run queries with `NULLS FIRST` / `NULLS LAST` in their `ORDER BY`
   in parallel.
 
@@ -633,8 +642,8 @@ its own PR against `main`; none has been opened yet.
 
 ## Post-merge checklist
 
-Loose ends found while merging `sqlite/src`. None of them can be checked
-until the tree builds.
+Loose ends found while merging `sqlite/src`. The tree builds now, so each
+of them can be checked.
 
 - [x] Replace `SQLITE_STOREP2` in `db/sqlexplain.c`. 3.51 removed it, so the
   EXPLAIN output code that tests for it no longer compiles.
