@@ -75,6 +75,13 @@
           *(volatile uint32_t *)&(mem) = (val);                                                                        \
           (void)0;                                                                                                     \
       })
+#define ATOMIC_STORE64_REL(mem, val)                                                                                   \
+    ({                                                                                                                 \
+        COMDB2_ATOMIC_SIZE(mem, 8);                                                                                    \
+        COMDB2_COMPILER_BARRIER();                                                                                     \
+        *(volatile uint64_t *)&(mem) = (val);                                                                          \
+        (void)0;                                                                                                       \
+    })
 #elif defined(_LINUX_SOURCE)
   #define CAS32(mem, oldv, newv)                                                                                       \
       (COMDB2_ATOMIC_SIZE(mem, 4), COMDB2_ATOMIC_SIZE(oldv, 4),                                                        \
@@ -91,6 +98,7 @@
   #define ATOMIC_ADD32_PTR(mem, val) (COMDB2_ATOMIC_SIZE(*(mem), 4), __atomic_add_fetch((mem), (val), __ATOMIC_SEQ_CST))
   #define ATOMIC_LOAD32_ACQ(mem) (COMDB2_ATOMIC_SIZE(mem, 4), __atomic_load_n(&(mem), __ATOMIC_ACQUIRE))
   #define ATOMIC_STORE32_REL(mem, val) (COMDB2_ATOMIC_SIZE(mem, 4), __atomic_store_n(&(mem), (val), __ATOMIC_RELEASE))
+#define ATOMIC_STORE64_REL(mem, val) (COMDB2_ATOMIC_SIZE(mem, 8), __atomic_store_n(&(mem), (val), __ATOMIC_RELEASE))
 #else
   #error "Missing atomic primitives"
 #endif

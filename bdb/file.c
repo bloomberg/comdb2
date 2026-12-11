@@ -4541,6 +4541,8 @@ deadlock_again:
                     exit(1);
                 }
 
+                if (dtanum == 0)
+                    dbp->is_datafile = 1;
                 bdb_state->dbp_data[dtanum][strnum] = dbp;
             }
 

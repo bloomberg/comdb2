@@ -66,6 +66,7 @@ static const char revid[] = "$Id: db.c,v 11.283 2003/11/14 05:32:29 ubell Exp $"
 #include "dbinc/mp.h"
 #include "dbinc/qam.h"
 #include "dbinc/txn.h"
+#include <btree/bt_glcache.h>
 #include "logmsg.h"
 #include <tohex.h>
 
@@ -1109,6 +1110,8 @@ __db_close(dbp, txn, flags)
 	if (F_ISSET(dbenv, DB_ENV_DBLOCAL) && db_ref == 0 &&
 		(t_ret = __dbenv_close(dbenv, 0)) != 0 && ret == 0)
 		ret = t_ret;
+
+	glc_free(dbp);
 
 	/* Free bthash. */
 	if (F_ISSET(dbp, DB_AM_HASH) && dbp->pg_hash) {

@@ -1951,7 +1951,10 @@ clipper_usage:
             logmsg(LOGMSG_ERROR, "cache coll: %u\n", rcache_collide);
         }
 #endif
-        else if (tokcmp(tok, ltok, "autoanalyze") == 0) {
+        else if (tokcmp(tok, ltok, "glcache") == 0) {
+            extern void glc_print_stats(void);
+            glc_print_stats();
+        } else if (tokcmp(tok, ltok, "autoanalyze") == 0) {
             stat_auto_analyze();
         } else if (tokcmp(tok, ltok, "alias") == 0) {
             fdb_stat_alias();

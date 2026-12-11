@@ -1,0 +1,309 @@
+#!/usr/bin/env bash
+# Genid leaf cache: exact genid reads of data B-trees that go straight to a
+# cached leaf page must return the same rows as an ordinary root descent.
+#
+# Stable rows (ids that are multiples of 10) are never modified. Readers look
+# them up by primary key (index, then data by genid), by rowid (data by genid
+# directly) and through a secondary index, and compare values computed here.
+# A writer frees leaves between stable rows and splits the leaves under
+# them (in-place updates that grow rows), so cached ranges go stale while
+# readers use them. Rowids of deleted rows must not be found. Variants:
+# genid_leaf_cache.test (on), genid_leaf_cache_delay (on, with a pause
+# between finding a cached leaf and locking it), genid_leaf_cache_deep
+# (three-level trees and an array that fills up) and genid_leaf_cache_off
+# (off).
+set -euo pipefail
+dbname=${1:?database name required}
+sql=${CDB2SQL_EXE:-cdb2sql}
+read -r -a sql_options <<< "${CDB2_OPTIONS:-}"
+readers=${GLC_READERS:-4}
+reader_iterations=${GLC_READER_ITERATIONS:-8}
+delay=0
+[[ ${TESTCASE:-} == *delay* ]] && delay=1
+if (( delay )); then
+    reader_iterations=${GLC_READER_ITERATIONS:-2}
+    stable=${GLC_STABLE_ROWS:-1500}
+    regions=${GLC_REGIONS:-4}
+else
+    stable=${GLC_STABLE_ROWS:-6000}
+    regions=${GLC_REGIONS:-8}
+fi
+chunk=${GLC_WRITER_CHUNK:-40}
+block=${GLC_BLOCK:-400}
+
+query()
+{
+    "$sql" "${sql_options[@]}" --tabs -s "$dbname" default "$1"
+}
+
+fail()
+{
+    echo "FAIL: $*" >&2
+    exit 1
+}
+
+expect()
+{
+    local actual
+    actual=$(query "$1")
+    if [[ "$actual" != "$2" ]]; then
+        printf 'query: %s\nexpected: %s\nactual: %s\n' "$1" "$2" "$actual" >&2
+        return 1
+    fi
+}
+
+node_stat()
+{
+    local host=()
+    [[ -n ${1:-} ]] && host=(--host "$1")
+    "$sql" "${sql_options[@]}" --tabs "$dbname" "${host[@]:-default}" \
+        "exec procedure sys.cmd.send('stat glcache')"
+}
+
+# Sum a counter over every node: each node has its own SQL workers and caches.
+# A node whose output lacks the counter fails the test instead of counting 0.
+count()
+{
+    local node total=0 v nodes=("")
+    [[ -n ${CLUSTER:-} ]] && read -r -a nodes <<< "$CLUSTER"
+    for node in "${nodes[@]}"; do
+        v=$(node_stat "$node" | awk -v k="$1" '$1 == k {print $2; exit}')
+        [[ $v =~ ^[0-9]+$ ]] || fail "node '$node': no numeric '$1' in 'stat glcache' (got '$v')"
+        total=$((total + v))
+    done
+    echo "$total"
+}
+
+fallbacks()
+{
+    count fallbacks
+}
+
+# Entries allocated for all files' arrays (first line of 'stat glcache'),
+# summed over every node.
+entries()
+{
+    local node total=0 v nodes=("")
+    [[ -n ${CLUSTER:-} ]] && read -r -a nodes <<< "$CLUSTER"
+    for node in "${nodes[@]}"; do
+        v=$(node_stat "$node" | awk '/^genid_leaf_cache:/ {print $3; exit}')
+        [[ $v =~ ^[0-9]+$ ]] || fail "node '$node': cannot read entries in 'stat glcache' (got '$v')"
+        total=$((total + v))
+    done
+    echo "$total"
+}
+
+enabled=$(node_stat "" | awk '/^genid_leaf_cache:/ {sub(/,$/, "", $2); print $2; exit}')
+case $enabled in
+    on|off) ;;
+    *) fail "cannot read 'stat glcache' (got '$enabled')" ;;
+esac
+lookups0=$(count lookups)
+entries0=$(entries)
+direct0=$(count direct)
+merges0=$(count merges)
+evictions0=$(count evictions)
+fb0=$(fallbacks)
+
+payload="printf('%08d', id)"
+
+# Empty and root-only data trees.
+query "create table t(id int primary key, v int, payload varchar(200))" >/dev/null
+query "create index t_v on t(v)" >/dev/null
+query "create table r(rid largeint)" >/dev/null
+expect "select count(*) from t where rowid = 1" 0
+query "insert into t(id, v, payload) select value * 10, value % 97, '' from generate_series(1, 5)" >/dev/null
+query "update t set payload = $payload where 1" >/dev/null
+for i in 1 5; do
+    expect "select v, substr(payload, 1, 8) from t where id = $((i * 10))" "$((i % 97))"$'\t'"$(printf '%08d' $((i * 10)))"
+done
+query "delete from t where 1" >/dev/null
+
+# Multi-level trees. Data trees are ordered by genid, which grows with every
+# insert, so stable rows and "victim" rows (id = 10 * n + 5, v = -3) are loaded
+# in alternating blocks: deleting victims empties leaves between stable ones.
+query "insert into t(id, v, payload) select id, v, printf('%08d', id) from (select value * 10 + k * 5 as id, case k when 0 then value % 97 else -3 end as v, value / $block as b, k from generate_series(1, $stable) cross join (select 0 as k union all select 1 as k)) order by b, k, id" >/dev/null
+v_sum=0 id_sum=0 v13=0 v13_sum=0 pin_n=0 pin_v=0 pin_id=0
+for ((i = 1; i <= stable; ++i)); do
+    ((v_sum += i % 97)); ((id_sum += i * 10))
+    if (( i % 4 == 0 )); then ((++pin_n)); ((pin_v += i % 97)); ((pin_id += i * 10)); fi
+    if (( i % 97 == 13 )); then ((++v13)); ((v13_sum += i * 10)); fi
+done
+pk_join="select count(*), sum(t.v), sum(cast(substr(t.payload, 1, 8) as int)) from generate_series(1, $stable) g cross join t on t.id = g.value * 10"
+pk_expect="$stable"$'\t'"$v_sum"$'\t'"$id_sum"
+
+# An in-place update changes a row's rowid, so rowid lookups use "pinned"
+# stable rows (id % 40 = 0) that the writer never updates; their leaves still
+# split when neighbouring rows grow. Plus rowids of rows that no longer exist.
+query "insert into r select rowid from t where v >= 0 and id % 40 = 0" >/dev/null
+query "insert into t(id, v, payload) select value, -2, 'gone' from generate_series(1, $((stable * 10))) where value % 10 = 7 and value % 3 = 0" >/dev/null
+query "insert into r select rowid from t where v = -2" >/dev/null
+query "delete from t where v = -2" >/dev/null
+rowid_join="select count(*), sum(t.v), sum(cast(substr(t.payload, 1, 8) as int)) from r cross join t on t.rowid = r.rid"
+rowid_expect="$pin_n"$'\t'"$pin_v"$'\t'"$pin_id"
+
+expect "$pk_join" "$pk_expect"
+expect "$pk_join" "$pk_expect"
+expect "$rowid_join" "$rowid_expect"
+expect "select count(*) from r cross join t on t.rowid = r.rid where t.v = -2" 0
+expect "select v, substr(payload, 1, 8) from t where id = 10" "1"$'\t'"00000010"
+expect "select v, substr(payload, 1, 8) from t where id = $((stable * 10))" "$((stable % 97))"$'\t'"$(printf '%08d' $((stable * 10)))"
+expect "select count(*), sum(id) from t where v = 13" "$v13"$'\t'"$v13_sum"
+
+# Leaf splits under cached ranges: warm the cache with parallel reads, then
+# grow every unpinned stable row in place, in chunks, while readers run
+# (splitting the leaves that hold them, also between a reader's cache lookup
+# and its leaf lock; the delay variant widens that window), and read again.
+# Cached leaves that lost keys must fall back, not miss rows.
+parallel_reads()
+{
+    local i pids=() rc=0
+    for ((i = 0; i < 8; ++i)); do
+        { expect "$pk_join" "$pk_expect" && expect "$rowid_join" "$rowid_expect"; } &
+        pids+=($!)
+    done
+    for i in "${pids[@]}"; do
+        wait "$i" || rc=1
+    done
+    return $rc
+}
+fb_split0=$(fallbacks)
+parallel_reads || fail "reads before leaf splits"
+parallel_reads || fail "reads before leaf splits"
+grow()
+{
+    local c
+    for ((c = 1; c <= stable; c += 300)); do
+        query "update t set payload = substr(payload, 1, 8) || substr(hex(randomblob(75)), 1, 150) where id between $((c * 10)) and $(( (c + 299) * 10 )) and v >= 0 and id % 40 != 0" >/dev/null
+    done
+}
+grow &
+grow_pid=$!
+parallel_reads || fail "reads during leaf splits"
+parallel_reads || fail "reads during leaf splits"
+wait $grow_pid || fail "grow failed"
+parallel_reads || fail "reads after leaf splits"
+fb_split=$(( $(fallbacks) - fb_split0 ))
+if [[ $enabled == on ]] && (( fb_split == 0 )); then
+    fail "no fallbacks after splitting cached leaves"
+fi
+echo "split phase: fallbacks=$fb_split"
+
+reader()
+{
+    local i id
+    RANDOM=$1
+    for ((i = 0; i < reader_iterations; ++i)); do
+        expect "$pk_join" "$pk_expect"
+        expect "$rowid_join" "$rowid_expect"
+        expect "select count(*), sum(id) from t where v = 13" "$v13"$'\t'"$v13_sum"
+        id=$(( (RANDOM * 32768 + RANDOM) % stable + 1 ))
+        expect "select v, substr(payload, 1, 8) from t where id = $((id * 10))" "$((id % 97))"$'\t'"$(printf '%08d' $((id * 10)))"
+        expect "select count(*) from t where id = $((id * 10 + 5)) and v >= 0" 0
+    done
+}
+
+# The writer changes the data trees under the stable rows without changing
+# what readers see: it deletes victim rows (freeing leaves between stable
+# ones), grows stable rows' payloads in place from 8 to 158 characters and
+# back (splitting the leaves that hold them; records are fixed size, so only
+# compression makes them grow), and inserts the victims again.
+writer()
+{
+    local r=0 lo hi c
+    while [[ ! -f $stopfile ]]; do
+        lo=$(( (r % regions) * (stable / regions) + 1 )); hi=$(( lo + stable / regions - 1 ))
+        query "delete from t where v = -3 and id between $((lo * 10)) and $((hi * 10 + 5))" >/dev/null
+        for ((c = lo; c <= hi; c += chunk)); do
+            [[ -f $stopfile ]] && break
+            query "update t set payload = substr(payload, 1, 8) || substr(hex(randomblob(75)), 1, 150) where id between $((c * 10)) and $(( (c + chunk - 1) * 10 )) and v >= 0 and id % 40 != 0" >/dev/null
+        done
+        for ((c = lo; c <= hi; c += chunk)); do
+            [[ -f $stopfile ]] && break
+            query "update t set payload = substr(payload, 1, 8) where id between $((c * 10)) and $(( (c + chunk - 1) * 10 )) and v >= 0 and id % 40 != 0" >/dev/null
+        done
+        query "insert into t(id, v, payload) select value * 10 + 5, -3, printf('%08d', value * 10 + 5) from generate_series($lo, $hi)" >/dev/null
+        ((++r))
+    done
+    echo $r > $stopfile.rounds
+}
+
+stopfile=${TMPDIR:-/tmp}/glc_writer_stop.$$
+concurrent_phase()
+{
+    rm -f $stopfile $stopfile.rounds
+    writer &
+    writer_pid=$!
+    pids=()
+    for ((r = 0; r < readers; ++r)); do
+        reader $((r + 1)) &
+        pids+=($!)
+    done
+    rc=0
+    for pid in "${pids[@]}"; do
+        wait "$pid" || rc=1
+    done
+    touch $stopfile
+    wait $writer_pid || rc=1
+    (( rc == 0 )) || fail "concurrent phase failed"
+    rounds=$(cat $stopfile.rounds)
+    rm -f $stopfile $stopfile.rounds
+    (( rounds > 0 )) || fail "writer made no progress"
+}
+concurrent_phase
+
+expect "select count(*) from t where v >= 0" "$stable"
+expect "select count(*) from t where v = -3" "$stable"
+expect "$pk_join" "$pk_expect"
+expect "$rowid_join" "$rowid_expect"
+expect "select count(*), sum(id) from t where +v = 13" "$v13"$'\t'"$v13_sum"
+
+# Snapshot isolation reads versioned pages: it must never use the cache.
+# (Counters only move on cache-eligible searches, so any change is a use.)
+before=$(count lookups)
+for ((i = 0; i < 3; ++i)); do
+    out=$(printf '%s\n' "set transaction snapshot isolation" "begin" "$pk_join" "$rowid_join" "commit" |
+        "$sql" "${sql_options[@]}" --tabs -s "$dbname" default - 2>&1)
+    [[ $out == "$pk_expect"$'\n'"$rowid_expect" ]] || fail "snapshot reads: got '$out'"
+done
+after=$(count lookups)
+(( after == before )) || fail "snapshot isolation used the genid leaf cache ($((after - before)) lookups)"
+
+# New files (rebuild, truncate) while the old ones' ranges are cached.
+query "rebuild t" >/dev/null
+expect "$pk_join" "$pk_expect"
+expect "$pk_join" "$pk_expect"
+query "truncate t" >/dev/null
+expect "select count(*) from generate_series(1, $stable) g cross join t on t.id = g.value * 10" 0
+query "insert into t(id, v, payload) select value * 10, value % 97, printf('%08d', value * 10) from generate_series(1, $stable)" >/dev/null
+expect "$pk_join" "$pk_expect"
+expect "$pk_join" "$pk_expect"
+
+query "drop table t" >/dev/null
+query "drop table r" >/dev/null
+# Closing the dropped tables' files frees their arrays.
+for ((i = 0; i < 30; ++i)); do [[ $(entries) == "$entries0" ]] && break; sleep 1; done
+[[ $(entries) == "$entries0" ]] || fail "arrays not freed: $(entries) entries allocated, $entries0 before the test"
+
+lookups=$(( $(count lookups) - lookups0 ))
+direct=$(( $(count direct) - direct0 ))
+merges=$(( $(count merges) - merges0 ))
+fb=$(( $(fallbacks) - fb0 ))
+slots=$(query "select value from comdb2_tunables where name = 'genid_leaf_cache_slots'")
+evictions=$(( $(count evictions) - evictions0 ))
+count budget >/dev/null
+count nobudget >/dev/null
+if [[ $enabled == on ]]; then
+    (( direct > 0 )) || fail "cache on but no direct leaf hits"
+    (( merges > 0 )) || fail "cache on but no parent pages copied"
+    # A per-file limit (the deep variant) makes the caches fill and evict.
+    if [[ $slots =~ ^[1-9][0-9]*$ ]]; then
+        (( evictions > 0 )) || fail "genid_leaf_cache_slots $slots but no evictions"
+    fi
+elif [[ $enabled == off ]]; then
+    (( lookups == 0 )) || fail "cache off but $lookups lookups"
+fi
+echo "PASS: cache=$enabled delay=$delay stable=$stable readers=$readers x $reader_iterations writer_rounds=$rounds lookups=$lookups direct=$direct merges=$merges fallbacks=$fb"
+for c in lookups misses direct fallbacks merges evictions; do
+    echo "  $c $(count $c)"
+done
