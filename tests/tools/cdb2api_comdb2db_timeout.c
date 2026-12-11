@@ -7,6 +7,7 @@
  * connection goes through it: it accepts "rte", answers dbinfo with itself as
  * the only node, and never responds to any sql query.
  */
+#undef NDEBUG
 #include <arpa/inet.h>
 #include <inttypes.h>
 #include <netinet/in.h>

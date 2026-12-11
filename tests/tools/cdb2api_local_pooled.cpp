@@ -15,6 +15,7 @@
  * pooled open and the dbinfo through the pool.
  */
 
+#undef NDEBUG
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>

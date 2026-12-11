@@ -8,6 +8,7 @@
  * failing with "Maximum number of retries done".
  */
 
+#undef NDEBUG
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>

@@ -11,6 +11,7 @@
  * opens a new socket, and the first failed TCP connect fails the whole pass.
  */
 
+#undef NDEBUG
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>

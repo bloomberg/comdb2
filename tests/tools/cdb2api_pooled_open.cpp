@@ -7,6 +7,7 @@
  * pooled connection in cdb2_open. The config is found through COMDB2_ROOT.
  */
 
+#undef NDEBUG
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
