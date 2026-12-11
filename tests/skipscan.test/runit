@@ -67,6 +67,34 @@ wait_for_skipscan_table_status() {
     done
 }
 
+# Wait until the planner on every node uses (want=1) or avoids (want=0) skipscan.
+# The llmeta flag becomes visible on a replicant before it processes the
+# sc_analyze scdone that makes its sql threads reload disableskipscan, so a
+# matching llmeta is not enough: poll the plan itself.
+skipscan_plan_on_node() {
+    local -r node=$1
+    echo "set explain on
+select a from $table where b < 34" | cdb2sql --host $node ${CDB2_OPTIONS} $dbnm default - | grep -c "begin skip-scan"
+}
+
+wait_for_skipscan_plan() {
+    local -r want=$1
+    local nodes=${CLUSTER:-$(hostname)}
+    local node n i
+    for node in $nodes; do
+        for (( i = 0; i < 30; i++ )); do
+            n=$(skipscan_plan_on_node $node)
+            if (( (n > 0) == want )); then
+                break
+            fi
+            sleep 1
+        done
+        if (( i == 30 )); then
+            failexit "planner on $node did not switch to skipscan=$want"
+        fi
+    done
+}
+
 i=1
 while [ $i -le 25 ] ; do
     j=1
@@ -93,6 +121,7 @@ fi
 echo "disable skipscan, check plan"
 cdb2sql ${CDB2_OPTIONS} $dbnm default "put skipscan disable $table"
 wait_for_skipscan_table_status $table 0
+wait_for_skipscan_plan 0
 
 echo "set explain on
 select a from $table where b < 34" | cdb2sql ${CDB2_OPTIONS} $dbnm default -  > out2.txt
@@ -108,6 +137,7 @@ fi
 echo "enable skipscan, check plan"
 cdb2sql ${CDB2_OPTIONS} $dbnm default "put skipscan enable $table"
 wait_for_skipscan_table_status $table 1
+wait_for_skipscan_plan 1
 
 echo "set explain on
 select a from $table where b < 34" | cdb2sql ${CDB2_OPTIONS} $dbnm default - > out3.txt
