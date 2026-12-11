@@ -390,8 +390,10 @@ repositories, which have to change when the upgrade ships.
   Run yast with `LANG=C.UTF-8`. Otherwise tclsh reads the test files as
   Latin-1, and `regexp1-2.20` to `2.22` and `3.1` fail on every build type.
 
-- **TODO**: Decide how a reader releases its page locks once a scan has ended,
-  now that SQLite no longer closes the scan's cursors early.
+- **TODO** (parked): Decide how a reader releases its page locks once a scan
+  has ended, now that SQLite no longer closes the scan's cursors early. Not
+  being worked on yet; measure how much longer writers wait (`sqlite-wip`
+  against `main` on the same workload) before choosing an option.
 
   3.28 had a compile-time option, `SQLITE_ENABLE_EARLY_CURSOR_CLOSE`, that made
   `sqlite3WhereEnd()` close each scan cursor as soon as its loop finished.
