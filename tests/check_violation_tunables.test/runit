@@ -1,0 +1,50 @@
+#!/usr/bin/env bash
+bash -n "$0" || exit 1
+source ${TESTSROOTDIR}/tools/runit_common.sh
+
+# Builds before the CHECK evaluation fix accepted some rows that break a CHECK on tables with two or more CHECKs.
+# By default those rows are still accepted, with a warning; err_on_check_violation rejects them.
+
+dbnm=$1
+
+function set_tunable() {
+    local node
+    for node in ${CLUSTER:-default}; do
+        [ "$node" = default ] && node_opt=default || node_opt="--host $node"
+        cdb2sql ${CDB2_OPTIONS} $dbnm $node_opt "PUT TUNABLE '$1' $2" >/dev/null || failexit "put tunable $1 on $node"
+    done
+}
+
+function ok() {
+    local out
+    out=$(cdb2sql ${CDB2_OPTIONS} $dbnm default "$1" 2>&1) || failexit "expected to work: $1 -> $out"
+    echo "ok: $1"
+}
+
+function rejected() {
+    local out
+    out=$(cdb2sql ${CDB2_OPTIONS} $dbnm default "$1" 2>&1) && failexit "expected a CHECK violation: $1"
+    echo "$out" | grep -q "CHECK constraint failed" || failexit "expected a CHECK violation: $1 -> $out"
+    echo "rejected: $1"
+}
+
+ok "CREATE TABLE t(a INT, b INT, CHECK (b > 0), CHECK (a > 0))"
+
+# default: the old builds accepted (-1, NULL) (b > 0 is NULL, which overwrote a's type with NULL), so it is accepted
+ok "INSERT INTO t VALUES (-1, NULL)"
+# the old builds rejected these too, so they stay rejected
+rejected "INSERT INTO t VALUES (-1, 1)"
+rejected "INSERT INTO t VALUES (1, -1)"
+
+cat ${TESTDIR}/logs/${dbnm}*.db 2>/dev/null | grep -q "failed for a row in table t; accepting it" ||
+    failexit "no warning in the db logs for the accepted row"
+echo "ok: warning logged"
+
+set_tunable err_on_check_violation 1
+rejected "INSERT INTO t VALUES (-2, NULL)"
+ok "INSERT INTO t VALUES (2, NULL)"
+set_tunable err_on_check_violation 0
+
+n=$(cdb2sql --tabs ${CDB2_OPTIONS} $dbnm default "SELECT COUNT(*) FROM t")
+[ "$n" = 2 ] || failexit "expected 2 rows, got $n"
+echo "passed"

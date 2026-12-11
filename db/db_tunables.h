@@ -1300,6 +1300,13 @@ REGISTER_TUNABLE("debug_sc_allow_oversized_index",
                  "older build. Testing only. "
                  "(Default: off)",
                  TUNABLE_BOOLEAN, &gbl_debug_sc_allow_oversized_index, EXPERIMENTAL | INTERNAL, NULL, NULL, NULL, NULL);
+REGISTER_TUNABLE("warn_on_check_violation",
+                 "Log a warning when a row is accepted only because err_on_check_violation is off. (Default: on)",
+                 TUNABLE_BOOLEAN, &gbl_warn_on_check_violation, 0, NULL, NULL, NULL, NULL);
+REGISTER_TUNABLE("err_on_check_violation",
+                 "Reject rows that break a CHECK but that builds before the CHECK evaluation fix accepted (tables "
+                 "with two or more CHECKs only). When off, accept them as those builds did. (Default: off)",
+                 TUNABLE_BOOLEAN, &gbl_err_on_check_violation, 0, NULL, NULL, NULL, NULL);
 REGISTER_TUNABLE("test_sc_resume_race",
                  "Test race between schemachange resume and blockprocessor",
                  TUNABLE_BOOLEAN, &gbl_test_sc_resume_race, READONLY, NULL,

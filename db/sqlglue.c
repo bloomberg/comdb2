@@ -14061,8 +14061,7 @@ int verify_indexes_column_value(struct sqlclntstate *clnt, sqlite3_stmt *stmt, v
         pTo->n = 0;
         pTo->z = NULL;
         pTo->flags &= ~MEM_Dyn;
-        /* This would allow us to check the column type. */
-        if (psm->min)
+        if (psm->old_col0_overwrite && psm->min)
             psm->min->flags = pFrom->flags;
         if (pFrom->flags & (MEM_Blob | MEM_Str)) {
             if (pFrom->zMalloc && pFrom->szMalloc) {
@@ -14095,7 +14094,7 @@ int verify_indexes_column_value(struct sqlclntstate *clnt, sqlite3_stmt *stmt, v
 static int run_verify_indexes_query(char *sql, struct schema *sc, Mem *min,
                                      Mem *mout, int *exist)
 {
-    struct schema_mem sm;
+    struct schema_mem sm = {0};
     sm.sc = sc;
     sm.min = min;
     sm.mout = mout;
@@ -14526,15 +14525,18 @@ int verify_dbstore_client_function(const char *dbstore)
     return rc;
 }
 
-/* Verify all CHECK constraints against this record.
+int gbl_warn_on_check_violation = 1;
+int gbl_err_on_check_violation = 0;
+
+/* Run all CHECK constraints against this record.  With old_col0_overwrite, evaluate them the way builds before the
+ * CHECK fix did: each CHECK's result type overwrote column 0's type for the CHECKs after it.
  * @return
  *     <1 : Internal error
  *     0  : Success
  *     >1 : (n+1)th CHECK constraint failed
  * */
-int verify_check_constraints(struct dbtable *table, uint8_t *rec,
-                             blob_buffer_t *blobs, size_t maxblobs,
-                             int is_alter)
+static int run_check_constraints(struct dbtable *table, uint8_t *rec, blob_buffer_t *blobs, size_t maxblobs,
+                                 int old_col0_overwrite)
 {
     struct schema *sc;
     Mem *m = NULL;
@@ -14585,6 +14587,7 @@ int verify_check_constraints(struct dbtable *table, uint8_t *rec,
         sm.sc = sc;
         sm.min = m;
         sm.mout = &mout;
+        sm.old_col0_overwrite = old_col0_overwrite;
 
         start_internal_sql_clnt_named(&clnt, 0, "internal_check_constraints");
         clnt.dbtran.mode = TRANLEVEL_SOSQL;
@@ -14611,8 +14614,6 @@ int verify_check_constraints(struct dbtable *table, uint8_t *rec,
             }
         } else if (sm.mout->flags & MEM_Null) {
             /* Check constraint passed */
-        } else if (sm.min->flags & MEM_Null) { // CREATE TABLE ... CHECK (NULL) -- allow all ?
-            /* Check constraint passed */
         } else {
             /* CHECK constraint failed */
             rc = i + 1;
@@ -14630,6 +14631,33 @@ done:
     if (m)
         free(m);
     return rc;
+}
+
+/* Verify all CHECK constraints against this record (return values as run_check_constraints).
+ * Builds before the CHECK fix accepted some rows that break a CHECK on tables with two or more CHECKs.  Until
+ * err_on_check_violation is turned on, a row those builds accepted is still accepted, with a warning if
+ * warn_on_check_violation is on.  Every other row gets the fixed result. */
+int verify_check_constraints(struct dbtable *table, uint8_t *rec, blob_buffer_t *blobs, size_t maxblobs, int is_alter)
+{
+    int rc = run_check_constraints(table, rec, blobs, maxblobs, 0);
+    if (rc <= 0 || gbl_err_on_check_violation || table->n_check_constraints < 2)
+        return rc;
+    if (run_check_constraints(table, rec, blobs, maxblobs, 1) != 0)
+        return rc; /* the old builds rejected it too */
+    if (gbl_warn_on_check_violation) {
+        /* ponytail: at most one line per second per node, so a busy table can't flood the log; a quiet table hit
+         * in the same second goes unreported until its next hit. */
+        static int last_warn;
+        int now = comdb2_time_epoch();
+        if (now != last_warn) {
+            last_warn = now;
+            logmsg(LOGMSG_WARN,
+                   "CHECK constraint '%s' failed for a row in table %s; accepting it because "
+                   "err_on_check_violation is off\n",
+                   table->check_constraints[rc - 1].consname, table->tablename);
+        }
+    }
+    return 0;
 }
 
 /**
