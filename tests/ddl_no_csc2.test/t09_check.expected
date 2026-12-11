@@ -147,3 +147,10 @@ constraints
 (rows inserted=1)
 (foo_only=NULL)
 (foo_only='foo')
+(test='12. Each CHECK sees the row, not the previous CHECK result')
+(rows inserted=1)
+[INSERT INTO t1 VALUES(3, 1)] failed with rc 403 CHECK constraint violation CHECK constraint failed for '$CONSTRAINT_73CB2722' unable to add record rc = 320
+(a=NULL, b=1)
+[INSERT INTO t2 VALUES(-1, NULL)] failed with rc 403 CHECK constraint violation CHECK constraint failed for '$CONSTRAINT_5FEADA4A' unable to add record rc = 320
+(rows inserted=1)
+(a=1, b=NULL)

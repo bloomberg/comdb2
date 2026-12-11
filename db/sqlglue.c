@@ -14061,9 +14061,6 @@ int verify_indexes_column_value(struct sqlclntstate *clnt, sqlite3_stmt *stmt, v
         pTo->n = 0;
         pTo->z = NULL;
         pTo->flags &= ~MEM_Dyn;
-        /* This would allow us to check the column type. */
-        if (psm->min)
-            psm->min->flags = pFrom->flags;
         if (pFrom->flags & (MEM_Blob | MEM_Str)) {
             if (pFrom->zMalloc && pFrom->szMalloc) {
                 pTo->szMalloc = pFrom->szMalloc;
@@ -14610,8 +14607,6 @@ int verify_check_constraints(struct dbtable *table, uint8_t *rec,
                 /* Check constraint passed */
             }
         } else if (sm.mout->flags & MEM_Null) {
-            /* Check constraint passed */
-        } else if (sm.min->flags & MEM_Null) { // CREATE TABLE ... CHECK (NULL) -- allow all ?
             /* Check constraint passed */
         } else {
             /* CHECK constraint failed */
