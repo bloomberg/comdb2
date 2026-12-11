@@ -27,6 +27,7 @@ int gbl_dohast_disable = 0;
 int gbl_dohast_verbose = 0;
 int gbl_dohsql_joins = 1;
 int gbl_dohsql_select_to_sql = 0;
+int gbl_dohsql_legacy_fixes = 1;
 
 static void node_free(dohsql_node_t **pnode, sqlite3 *db);
 static void _save_params(Parse *pParse, dohsql_node_t *node);
@@ -206,6 +207,8 @@ char *sqlite_struct_to_string(Vdbe *v, Select *p, Expr *extraRows,
     int i;
     Expr *whereExpr = NULL;
     Expr *joinExpr = NULL;
+    /* dohsql_legacy_fixes: keep a SELECT DISTINCT distinct */
+    const char *distinct = (gbl_dohsql_legacy_fixes && (p->selFlags & SF_Distinct)) ? "DiSTiNCT " : "";
 
     if (!dohsql_shape_supported(p))
         return NULL;
@@ -251,7 +254,8 @@ char *sqlite_struct_to_string(Vdbe *v, Select *p, Expr *extraRows,
                 tmp = tbl;
                 jt ^= JT_NATURAL;
             }
-            if (jt & JT_INNER) {
+            /* dohsql_legacy_fixes: a natural join without LEFT/RIGHT is an inner join, not RIGHT OUTER */
+            if ((jt & JT_INNER) || (gbl_dohsql_legacy_fixes && !(jt & (JT_LEFT | JT_RIGHT)))) {
                 if (jt & JT_CROSS) {
                     tbl = sqlite3_mprintf("%s CRoSS JoiN ", tmp);
                 } else {
@@ -358,15 +362,11 @@ char *sqlite_struct_to_string(Vdbe *v, Select *p, Expr *extraRows,
     }
 
     if (unlikely(!tbl)) {
-        select =
-            sqlite3_mprintf("SeLeCT %s%s%s%s%s", cols, (where) ? " WHeRe " : "",
-                            (where) ? where : "", (orderby) ? " oRDeR By " : "",
-                            (orderby) ? orderby : "");
+        select = sqlite3_mprintf("SeLeCT %s%s%s%s%s%s", distinct, cols, (where) ? " WHeRe " : "", (where) ? where : "",
+                                 (orderby) ? " oRDeR By " : "", (orderby) ? orderby : "");
     } else if (!p->pLimit) {
-        select = sqlite3_mprintf("SeLeCT %s FRoM %s%s%s%s%s", cols, tbl,
-                                 (where) ? " WHeRe " : "", (where) ? where : "",
-                                 (orderby) ? " oRDeR By " : "",
-                                 (orderby) ? orderby : "");
+        select = sqlite3_mprintf("SeLeCT %s%s FRoM %s%s%s%s%s", distinct, cols, tbl, (where) ? " WHeRe " : "",
+                                 (where) ? where : "", (orderby) ? " oRDeR By " : "", (orderby) ? orderby : "");
     } else {
         limit = sqlite3ExprDescribeParams(v, p->pLimit->pLeft, pParamsOut, p->pSrc);
         if (!limit) {
@@ -387,19 +387,17 @@ char *sqlite_struct_to_string(Vdbe *v, Select *p, Expr *extraRows,
                 sqlite3_free(cols);
                 return NULL;
             }
-            select = sqlite3_mprintf(
-                "SeLeCT %s FRoM %s%s%s%s%s "
-                "LiMit (CaSe wHeN (%s)<0 THeN (%s) eLSe ((%s) + "
-                "(CaSe wHeN (%s)<0 THeN 0 eLSe (%s) eND)"
-                ") eND) oFFSeT (%s)",
-                cols, tbl, (where) ? " WHeRe " : "", (where) ? where : "",
-                (orderby) ? " oRDeR By " : "", (orderby) ? orderby : "", limit,
-                limit, limit, offset, offset, offset);
+            select = sqlite3_mprintf("SeLeCT %s%s FRoM %s%s%s%s%s "
+                                     "LiMit (CaSe wHeN (%s)<0 THeN (%s) eLSe ((%s) + "
+                                     "(CaSe wHeN (%s)<0 THeN 0 eLSe (%s) eND)"
+                                     ") eND) oFFSeT (%s)",
+                                     distinct, cols, tbl, (where) ? " WHeRe " : "", (where) ? where : "",
+                                     (orderby) ? " oRDeR By " : "", (orderby) ? orderby : "", limit, limit, limit,
+                                     offset, offset, offset);
         } else if (!extraRows) {
-            select = sqlite3_mprintf(
-                "SeLeCT %s FRoM %s%s%s%s%s LiMit %s", cols, tbl,
-                (where) ? " WHeRe " : "", (where) ? where : "",
-                (orderby) ? " oRDeR By " : "", (orderby) ? orderby : "", limit);
+            select =
+                sqlite3_mprintf("SeLeCT %s%s FRoM %s%s%s%s%s LiMit %s", distinct, cols, tbl, (where) ? " WHeRe " : "",
+                                (where) ? where : "", (orderby) ? " oRDeR By " : "", (orderby) ? orderby : "", limit);
         } else {
             extra = sqlite3ExprDescribeParams(v, extraRows, pParamsOut, p->pSrc);
             if (!extra) {
@@ -410,15 +408,14 @@ char *sqlite_struct_to_string(Vdbe *v, Select *p, Expr *extraRows,
                 sqlite3_free(cols);
                 return NULL;
             }
-            select = sqlite3_mprintf(
-                "SeLeCT %s FRoM %s%s%s%s%s LiMit (CaSe wHeN (%s)<0 THeN "
-                "(%s) "
-                "eLSe ((%s) + "
-                "(CaSe wHeN (%s)<0 THeN 0 eLSe (%s) eND)"
-                ") eND)",
-                cols, tbl, (where) ? " WHeRe " : "", (where) ? where : "",
-                (orderby) ? " oRDeR By " : "", (orderby) ? orderby : "", limit,
-                limit, limit, extra, extra);
+            select = sqlite3_mprintf("SeLeCT %s%s FRoM %s%s%s%s%s LiMit (CaSe wHeN (%s)<0 THeN "
+                                     "(%s) "
+                                     "eLSe ((%s) + "
+                                     "(CaSe wHeN (%s)<0 THeN 0 eLSe (%s) eND)"
+                                     ") eND)",
+                                     distinct, cols, tbl, (where) ? " WHeRe " : "", (where) ? where : "",
+                                     (orderby) ? " oRDeR By " : "", (orderby) ? orderby : "", limit, limit, limit,
+                                     extra, extra);
         }
     }
 
@@ -475,9 +472,12 @@ static char *order_by_to_sql(Select *p, int *order_size, int **order_dir, struct
 
     str = sqlite3_str_new(NULL);
     for (i = 0; i < lst->nExpr; i++) {
-        /* no table qualifier: a union's ORDER BY is resolved in its last term */
-        char *term =
-            sqlite3ExprToSql(p, lst->a[i].pExpr, SELECT2SQL_STRICT | SELECT2SQL_NO_QUAL, dohsql_var_to_sql, pParamsOut);
+        char *term = NULL;
+        /* the merge compares result columns without a collation: none here; no table qualifier: a union's
+         * ORDER BY is resolved in its last term */
+        if (!ExprHasProperty(lst->a[i].pExpr, EP_Collate))
+            term = sqlite3ExprToSql(p, lst->a[i].pExpr, SELECT2SQL_STRICT | SELECT2SQL_NO_QUAL, dohsql_var_to_sql,
+                                    pParamsOut);
         if (!term) {
             sqlite3_free(sqlite3_str_finish(str));
             if (allocated) {
@@ -1045,13 +1045,8 @@ int comdb2_check_parallel(Parse *pParse)
     dohsql_node_t *node;
     int i;
 
-    if (gbl_dohsql_disable)
-        return 0;
-
+    /* the query's shape first: can it run in parallel at all? */
     if (ast && ast->unsupported)
-        return 0;
-
-    if (has_parallel_sql(NULL) == 0)
         return 0;
 
     if (ast->nused > 1)
@@ -1063,6 +1058,18 @@ int comdb2_check_parallel(Parse *pParse)
         return 0;
 
     node = (dohsql_node_t *)ast->stack[0].obj;
+
+    /*
+     * Then this run.  A re-prepare inside sqlite3_step(), for new bound values,
+     * cannot switch to the coordinator's query: it keeps the statement's plan.
+     * A query that could run in parallel, but does not this time, is not
+     * cached, so that its next run decides again when it is prepared.
+     */
+    if (gbl_dohsql_disable || has_parallel_sql(NULL) == 0 || pParse->pReprepare) {
+        if (node->type == AST_TYPE_UNION)
+            pParse->noStmtCache = 1;
+        return 0;
+    }
 
     if (pParse->explain) {
         if (pParse->explain == 3)
@@ -1097,8 +1104,11 @@ int comdb2_check_parallel(Parse *pParse)
         }
 
         if (!pParse->explain) {
-            if (dohsql_distribute(node))
+            if (dohsql_distribute(node)) {
+                /* could not distribute it now (no threads, ...): decide again next run */
+                pParse->noStmtCache = 1;
                 return 0;
+            }
             return 1;
         } else {
             pParse->explain = 2;

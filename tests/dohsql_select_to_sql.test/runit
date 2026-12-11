@@ -1,0 +1,149 @@
+#!/usr/bin/env bash
+bash -n "$0" | exit 1
+source ${TESTSROOTDIR}/tools/runit_common.sh
+source ${TESTSROOTDIR}/tools/cluster_utils.sh
+
+dbnm=$1
+[ "x$dbnm" = "x" ] && { echo "need a DB name"; exit 1; }
+output=run.log
+rm -f $output; touch $output
+
+# everything on one node: tunables and the parallel request count are per node
+if [[ -n "$CLUSTER" ]]; then
+    node=$(echo $CLUSTER | awk '{print $1}')
+    SQL="cdb2sql ${CDB2_OPTIONS} $dbnm --host $node"
+    SQLT="cdb2sql -tabs ${CDB2_OPTIONS} $dbnm --host $node"
+else
+    SQL="cdb2sql ${CDB2_OPTIONS} $dbnm default"
+    SQLT="cdb2sql -tabs ${CDB2_OPTIONS} $dbnm default"
+fi
+
+fail() { echo "FAILURE: $1" | tee -a $output; exit 1; }
+gorun() { echo "> $1" >> $output; $SQL "$1" >> $output 2>&1 || fail "error running: $1"; }
+
+# ---- data: two tables of the same schema, one to join, and a time partition
+gorun "create table t1(a int, b text, c real, d datetime, e blob)"
+gorun "create table t2(a int, b text, c real, d datetime, e blob)"
+gorun "create table t3(a int, x text)"
+gorun "create table p(a int, b text) partitioned by time period 'daily' retention 3 start '2025-01-01T'"
+for i in 1 2 3 4 5 6; do
+    gorun "insert into t1 values($i, 'x$i', $i.5, '2025-01-0${i}T', x'0$i')"
+    gorun "insert into t2 values($((i + 2)), 'X$i', null, null, null)"
+done
+gorun "insert into t1 values(7, 'it''s', null, null, null)"
+gorun "insert into t1 values(8, 'x_9', 1.5, null, x'')"
+# a duplicate b: count(distinct b) and count(b) differ
+gorun "insert into t1 values(9, 'x1', null, null, null)"
+gorun "insert into t2 values(2, 'x2', 1.5, '2025-02-01T', x'ff')"
+for i in 1 2 3 4; do gorun "insert into t3 values($i, 'y$i')"; done
+for i in 1 2 3 4 5; do gorun "insert into p values($i, 'p$i')"; done
+
+# ---- split cases.sql into case files: @bind lines and one query, "--" between cases
+rm -rf cases; mkdir cases
+awk 'BEGIN { n = 1 }
+     /^#/ || /^[ \t]*$/ { next }
+     /^--$/ { n++; next }
+     { print > sprintf("cases/%03d.sql", n) }' cases.sql
+ncases=$(ls cases | wc -l)
+echo "$ncases cases" | tee -a $output
+
+# parallel requests started on the node (the dynamic count, bumped as one starts)
+parallel_count() {
+    $SQLT "exec procedure sys.cmd.send('stat dohsql')" 2>/dev/null |
+        sed -n 's/.*Num requests: [0-9]* \[\([0-9]*\)\].*/\1/p' | head -1
+}
+
+# run every case: results in out/<mode>/<case>, parallel flag in out/<mode>/<case>.par;
+# with "values", rows without column names
+run_mode() {
+    local mode=$1 sql=$SQL f n before after q
+    [[ "$2" == "values" ]] && sql=$SQLT
+    mkdir -p out/$mode
+    for f in cases/*.sql; do
+        n=$(basename $f .sql)
+        q=$(tail -1 $f)
+        before=$(parallel_count)
+        $sql - < $f 2>&1 | grep -v '^\[@bind .*\] rc 0$' > out/$mode/$n.raw
+        after=$(parallel_count)
+        # a query without ORDER BY returns its rows in any order
+        if echo "$q" | grep -qi "order by"; then
+            cp out/$mode/$n.raw out/$mode/$n
+        else
+            sort out/$mode/$n.raw > out/$mode/$n
+        fi
+        if [[ -n "$before" && -n "$after" ]] && (( after > before )); then
+            echo 1 > out/$mode/$n.par
+        else
+            echo 0 > out/$mode/$n.par
+        fi
+    done
+}
+
+rm -rf out
+gorun "put tunable dohsql_disable 1"
+run_mode base
+run_mode basevals values
+gorun "put tunable dohsql_disable 0"
+gorun "put tunable dohsql_select_to_sql 0"
+# the legacy converter without its fixes (on by default)
+gorun "put tunable dohsql_legacy_fixes 0"
+run_mode old
+# the legacy converter's fixes: its rows, its column names differ anyway
+gorun "put tunable dohsql_legacy_fixes 1"
+run_mode oldfix values
+gorun "put tunable dohsql_select_to_sql 1"
+run_mode new
+gorun "put tunable dohsql_select_to_sql 0"
+
+# ---- compare
+failed=0
+printf "%-5s %-4s %-4s %-4s %-9s %-9s %-9s %s\n" case old fix new old/base fix/base new/base query | tee -a $output
+for f in cases/*.sql; do
+    n=$(basename $f .sql)
+    q=$(tail -1 $f)
+    po=$(cat out/old/$n.par); pf=$(cat out/oldfix/$n.par); pn=$(cat out/new/$n.par)
+    if cmp -s out/base/$n out/old/$n; then ro=same; else ro=DIFF; fi
+    if cmp -s out/basevals/$n out/oldfix/$n; then rf=same; else rf=DIFF; fi
+    if cmp -s out/base/$n out/new/$n; then rn=same; else rn=DIFF; fi
+    printf "%-5s %-4s %-4s %-4s %-9s %-9s %-9s %.80s\n" $n $po $pf $pn $ro $rf $rn "$q" | tee -a $output
+    if grep -q "failed with rc" out/base/$n; then
+        echo "  reference failed: $(grep 'failed with rc' out/base/$n | head -1)" | tee -a $output
+    fi
+    if [[ $rn == DIFF ]]; then
+        failed=1
+        echo "  new converter differs from the reference:" | tee -a $output
+        diff out/base/$n out/new/$n | head -20 | sed 's/^/    /' | tee -a $output
+    fi
+    if [[ $rf == DIFF ]]; then
+        failed=1
+        echo "  legacy converter with dohsql_legacy_fixes differs from the reference rows:" | tee -a $output
+        diff out/basevals/$n out/oldfix/$n | head -20 | sed 's/^/    /' | tee -a $output
+    fi
+    if [[ $ro == DIFF ]]; then
+        echo "  legacy converter differs from the reference (not a failure):" | tee -a $output
+        diff out/base/$n out/old/$n | head -6 | sed 's/^/    /' | tee -a $output
+    fi
+done
+
+# ---- coverage: which cases ran in parallel
+both=0; oldonly=""; newonly=""; neither=0
+for f in cases/*.sql; do
+    n=$(basename $f .sql)
+    po=$(cat out/old/$n.par); pn=$(cat out/new/$n.par)
+    if (( po && pn )); then both=$((both + 1))
+    elif (( po )); then oldonly="$oldonly $n"
+    elif (( pn )); then newonly="$newonly $n"
+    else neither=$((neither + 1)); fi
+done
+{
+    echo "parallel with both converters: $both"
+    echo "parallel with the legacy converter only:${oldonly:- none}"
+    echo "parallel with the new converter only:${newonly:- none}"
+    echo "parallel with neither: $neither"
+} | tee -a $output
+
+if (( both + ${#newonly} == 0 )); then
+    fail "no case ran in parallel: the parallel request count did not work"
+fi
+(( failed )) && fail "a converter returned something the non-parallel run did not"
+echo "Success"

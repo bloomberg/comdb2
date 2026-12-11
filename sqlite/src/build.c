@@ -37,6 +37,7 @@ const char* fdb_parse_comdb2_remote_dbname(const char *zDatabase, const char **f
 int fdb_validate_existing(const char *zDatabase);
 char *fdb_get_alias(const char **p_tablename);
 int comdb2_check_parallel(Parse*);
+void comdb2_set_stmt_no_cache(Vdbe*);
 int comdb2_check_push_remote(Parse*);
 int comdb2_check_push_remote_write(Parse*);
 void comdb2_create_view(Parse *pParse, const char *view_name,
@@ -293,6 +294,8 @@ void sqlite3FinishCoding(Parse *pParse){
         pParse->rc = SQLITE_SCHEMA_DOHSQL;
         return;
       }
+      /* could run in parallel, but not this time: the next run decides again */
+      if( pParse->noStmtCache ) comdb2_set_stmt_no_cache(v);
     }
 #endif /* defined(SQLITE_BUILDING_FOR_COMDB2) */
   }else{
