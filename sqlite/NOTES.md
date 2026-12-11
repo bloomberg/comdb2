@@ -267,6 +267,7 @@ I started tracking this when I got to more important files (`where.c`,
 
 - **Link error**: `os_unix.c` calls `unixDescribeShm()` whenever `SQLITE_DEBUG` is defined, but defines it only without `SQLITE_OMIT_WAL`, so our build fails to link; we guard the call under `SQLITE_BUILDING_FOR_COMDB2` (unfixed as of 3.53.4 and trunk on 2026-10-01).
 - **Compile-time warning**: `expr.c` declares `pCol` in `sqlite3ExprCodeGetColumnOfTable()` unconditionally but uses it only without `SQLITE_OMIT_GENERATED_COLUMNS`, so our build warns "unused variable", which fails the RelWithDebInfo build because it adds `-Werror`; we skip the declaration when both `SQLITE_BUILDING_FOR_COMDB2` and `SQLITE_OMIT_GENERATED_COLUMNS` are defined (unfixed as of 3.55.0 and trunk on 2026-12-09).
+- **Bare `generate_series` with LIMIT fails** (not yet reported to SQLite): when `ZERO_ARGUMENT_GENERATE_SERIES` is defined, `select value from generate_series limit 3` fails with "generate_series.xBestIndex malfunction". In `seriesBestIndex()` in `ext/misc/series.c`, the check that drops OFFSET when there is no LIMIT tests `aIdx[3]==0` and sets `aIdx[4] = 0`, but unused `aIdx` slots are -1. With no start argument, the LIMIT is constraint 0, so the check fires even though there is a LIMIT, and constraint 0 gets two argument slots. We test `aIdx[3]<0` and set `aIdx[4] = -1` under `SQLITE_BUILDING_FOR_COMDB2` (unfixed as of 3.51.2 and trunk on 2026-12-11).
 
 ## Bugs on main
 
@@ -728,6 +729,15 @@ of them can be checked.
   in `CMakeLists.txt`).
 - Reorganized `CMakeLists.txt` to clarify which files are stock SQLite vs.
   Comdb2-related.
+
+### `sqlite/ext/misc/series.c`
+
+- comdb2 builds SQLite with `-DZERO_ARGUMENT_GENERATE_SERIES`, so
+  `generate_series` with no start argument still counts from 0, as it did in
+  3.28. Since 3.37, SQLite rejects that form unless this define is set.
+  SQLite made the change only so that `series.c` could demonstrate an
+  xBestIndex that requires an argument (check-in 459d85a2898d6a53). Users
+  rely on the old form, so comdb2 keeps it.
 
 ### `sqlite/src/alter.c`
 
