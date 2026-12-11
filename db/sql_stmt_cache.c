@@ -513,9 +513,12 @@ int stmt_cache_get(struct sqlthdstate *thd, struct sqlclntstate *clnt,
  * authorizer callback.  This function only needs to handle the
  * EXPLAIN case.
  */
+/* a statement that could run in parallel but did not: see comdb2_check_parallel() */
+extern int comdb2_stmt_no_cache(sqlite3_stmt *pStmt);
+
 static inline int dont_cache_this_sql(struct sql_state *rec)
 {
-    return sqlite3_stmt_isexplain(rec->stmt);
+    return sqlite3_stmt_isexplain(rec->stmt) || comdb2_stmt_no_cache(rec->stmt);
 }
 
 /* return code of 1 means we encountered an error and the caller
