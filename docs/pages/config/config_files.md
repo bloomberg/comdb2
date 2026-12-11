@@ -659,7 +659,7 @@ can be queried with the `stat autonalyze` command.
 |DONT_BLOCK_DELETE_FILES_THREAD | 0 | Don't delete any files that would cause delete files thread to block
 |GENID48_WARN_THRESHOLD | 500000000 | Print a warning when there are only a few genids remaining */
 |NET_INORDER_LOGPUTS | 1 | Attempt to order messages to ensure they go out in LSN order
-|RCACHE_COUNT | 257 | Number of entries in root page cache
+|RCACHE_COUNT | 521 | Number of entries in root page cache
 |RCACHE_PGSZ | 4096 | Size of pages in root page cache
 |REP_VERIFY_LIMIT_ENABLED | 1 | Enable aborting replicant if it doesn't make sufficient progress while rolling back logs to sync up to master.
 |REP_VERIFY_MAX_TIME | 300 | Maximum amount of time we allow a replicant to roll back its logs in an attempt to sync up to the master.
@@ -902,7 +902,7 @@ These options are toggle-able at runtime.
 |query_plan_percentage| 50 | Alarm if the average cost per row of current query plan is n percent above the cost for different query plan.
 |querylimit | | See [query limit commands](#query-limit-commands)
 |queuepoll | 0 | Occasionally wake up and poll consumer queues even when no events require it
-|rcache | set | Keep a lookaside cache of root pages for b-trees
+|rcache | on | Keep a per-SQL-worker cache of B-tree root pages (`rcache_count` entries of `rcache_pgsz` bytes). Plain read searches skip the root page lock and fetch; a root version, bumped whenever the root is write-locked or dirtied, is checked after the child page is locked.
 |reallearly | not set | Ack as soon as a commit record is seen by the replicant (before it's applied).  This effectively makes replication asynchronous, so reads may not see the effects of a committed transaction yet.
 |rep_process_txn_trace | not set | If set, report processing time on replicant for all transactions
 |repchecksum | 0 | Enable to do additional check-summing of replication stream (log records in replication stream already have checksums)
@@ -996,7 +996,6 @@ configurations:
     nochecksums
     nocrc32c
     nokeycompr
-    norcache
     nullfkey off
     nullsort high
     off fix_cstr
