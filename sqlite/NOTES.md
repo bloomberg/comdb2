@@ -548,6 +548,79 @@ its own PR against `main`; none has been opened yet.
   fingerprints in `test_sample_queries.exp` change with it), and bb-plugins
   `comdb2tests/luatests/tmp_tbl_and_thread`.
 
+- **TODO**: Make yast's EXPLAIN QUERY PLAN checks pass on release builds too,
+  preferably by going back to upstream's own assertions.
+
+  On `sqlite-wip`, `yast` passes on Debug but fails 25 EXPLAIN QUERY PLAN
+  cases on RelWithDebInfo: index6-2.103eqp, 2.104eqp and 10.3eqp;
+  index7-2.103eqp and 2.104eqp; indexexpr1-250eqp; orderby5 1.2.2, 1.2.3,
+  1.7, 2.1b, 2.2, 2.5, 2.6 and 2.7; where2-4.4, 4.5 and 4.7; where3-4.0 to
+  4.2 and 5.0 to 5.3; and where9-5.1. CI builds `sqlite-wip` as Debug, so
+  RoboRivers doesn't see it.
+  Only the node ids differ. Plans, indexes, row estimates and temp b-trees
+  are the same in both builds.
+
+  The ids are opcode addresses. 3.51's `sqlite3VdbeReleaseRegisters()` emits
+  `OP_ReleaseReg` only under `SQLITE_DEBUG`, which we define only for Debug
+  builds, so every id after the first one is higher on Debug. 3.28 had no such
+  opcode, so the ids matched on `main`, which passes on both build types.
+  `7f8c9c1fb` refreshed the expectations on Debug, so they hold the debug-only
+  ids. Release builds show the ids users see. Setting
+  `SQLITE_ReleaseReg` in `dbOptFlags` on a Debug build produced the release
+  output exactly, so nothing else (such as `SQLITE_UNTESTABLE`, which only
+  release builds set) differs. The `xx` in these expectations masks the
+  `notused` cost column, not the id.
+
+  How upstream does it: its tests never compare node ids. 3.51.2's `test/`
+  checks plans in three ways:
+  - `do_eqp_test` with a `QUERY PLAN` tree. `query_plan_graph` uses id and
+    parent only to build the tree, then prints the details without them
+    (where9-5.1, where3-5.0a).
+  - A regex on the plan text: index6-2.103eqp is `{/.*INDEX t2a2.*/}`,
+    index6-10.3eqp is `{~/USING INDEX t10x/}`, and orderby5 1.2.x are
+    `{/B-TREE/}` or `{~/B-TREE/}`.
+  - Disabling a case that no longer applies: where3-4.0 to 4.2 sit in
+    `if 0 { # Query planner no longer does this`.
+
+  Our copies replaced many of these with the full raw output, ids included,
+  and kept upstream's assertion as a comment below it (for example
+  `#{/.*INDEX t2a2.*/}` after index6-2.103eqp). That's probably because our
+  index names are mangled (`$T2A2_49F2A39`), so upstream's regexes don't
+  match, and to pin the `(~N rows)` estimates. `tester.tcl` already supports
+  `/re/`, `~/re/` and `QUERY PLAN` trees, and over 40 yast cases use them.
+
+  Adopting upstream's assertions for the 25 cases (regexes rewritten for our
+  index names, trees where upstream uses trees, where3-4.x disabled or turned
+  into regexes):
+  - For: it matches what upstream checks, which is yast's purpose; it works
+    on every build type and survives future debug-only opcodes; Debug keeps
+    `OP_ReleaseReg`'s register checks; and only the 25 failing cases change.
+  - Against: it stops checking what upstream doesn't, such as the exact row
+    estimates (index6/7-2.103 and 2.104 pin `~10`, which `7f8c9c1fb` chose
+    deliberately) and the tree shape in the regex cases. Our
+    `query_plan_graph` also drops `(~N rows)` from tree output. Each case
+    needs hand conversion.
+
+  Two other fixes were tested and pass full `yast` and
+  `yast_stat4scan_generated` on Debug and RelWithDebInfo. They were tested on
+  local branches based on `d0613d766`, single-node inside a cdb2cluster
+  container, with `LANG=C.UTF-8`:
+  - Turn off `OP_ReleaseReg` (branch `bob-yast-release`, `532f6ea27`): set
+    `db->dbOptFlags |= SQLITE_ReleaseReg` in `openDatabase()` next to the
+    `SQLITE_BloomFilter` override, and move the 25 expectations to the
+    release ids. It's the smallest change (+29/-25), but Debug builds lose
+    the check for misused registers. `explain`, `sqlite_upgrade_regressions`,
+    `basic`, `partial_datacopy`, `bind_query_plan` and `cdb2api` still pass.
+  - Number the nodes by position (branch `bob-yast-release-b`, `b0ce00f40`):
+    `grab_cdb2_value` in `tester.tcl` reports the id and parent columns of a
+    4-column `id parent notused detail` result as 1, 2, 3... in the order
+    the nodes appear. It changes only tests, keeps the tree shape and row
+    estimates, and survives future debug-only opcodes. But it's
+    comdb2-specific and rewrites 68 expectations in 11 files.
+
+  Run yast with `LANG=C.UTF-8`. Otherwise tclsh reads the test files as
+  Latin-1, and `regexp1-2.20` to `2.22` and `3.1` fail on every build type.
+
 ## Post-merge checklist
 
 Loose ends found while merging `sqlite/src`. None of them can be checked
