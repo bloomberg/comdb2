@@ -533,6 +533,13 @@ extern int gbl_msgwaittime;
 extern int gbl_scwaittime;
 
 extern int gbl_reorder_idx_writes;
+extern int gbl_rep_write_hints;
+extern int gbl_osqlpf_bp_keys;
+extern int gbl_osqlpf_skip_cached_ix;
+extern int gbl_osqlpf_nolock_walk;
+extern int gbl_osqlpf_async_io;
+extern int bdb_prefetch_leaves_set(int on);
+extern int bdb_prefetch_leaves_on(void);
 extern int gbl_perform_full_clean_exit;
 extern int gbl_clean_exit_on_sigterm;
 extern int gbl_stack_string_refs;
@@ -858,6 +865,30 @@ struct checkctags_st {
     const char *name;
     int code;
 } checkctags_vals[] = {{"OFF", 0}, {"FULL", 1}, {"SOFT", 2}};
+
+/* osqlpf_async_io: off or io_uring. Shows whether io_uring is in use: off where
+ * it does not work (bdb_prefetch_leaves_set logs why), or after a failure
+ * turned it off */
+static int osqlpf_async_io_update(void *context, void *value)
+{
+    comdb2_tunable *tunable = (comdb2_tunable *)context;
+    int st = 0, ltok, len = strlen(value), on;
+    char *tok = segtok(value, len, &st, &ltok);
+
+    if (tokcmp(tok, ltok, "io_uring") == 0)
+        on = 1;
+    else if (tokcmp(tok, ltok, "off") == 0)
+        on = 0;
+    else
+        return 1;
+    *(int *)tunable->var = bdb_prefetch_leaves_set(on);
+    return 0;
+}
+
+static void *osqlpf_async_io_value(void *context)
+{
+    return bdb_prefetch_leaves_on() ? "io_uring" : "off";
+}
 
 static int checkctags_update(void *context, void *value)
 {

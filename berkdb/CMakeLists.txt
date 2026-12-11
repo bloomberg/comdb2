@@ -6,8 +6,10 @@ set(BERK_C
   btree/bt_cursor.c
   btree/bt_delete.c
   btree/bt_method.c
+  btree/bt_nolock.c
   btree/bt_open.c
   btree/bt_pf.c
+  btree/bt_pfleaf.c
   btree/bt_pgcompact.c
   btree/bt_prefix.c
   btree/bt_put.c
@@ -105,6 +107,7 @@ set(BERK_C
   log/log_put.c
 
   mp/mp_alloc.c
+  mp/mp_aread.c
   mp/mp_bh.c
   mp/mp_fget.c
   mp/mp_fingerprint_rtstats.c
@@ -124,6 +127,7 @@ set(BERK_C
   mutex/mutex.c
 
   os/os_abs.c
+  os/os_aio.c
   os/os_alloc.c
   os/os_clock.c
   os/os_config.c
