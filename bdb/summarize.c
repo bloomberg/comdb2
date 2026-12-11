@@ -139,6 +139,9 @@ int sampler_first(sampler_t *sampler)
         return IX_EMPTY;
 
     sampler->pos = 0;
+    free(sampler->data);
+    sampler->data = NULL;
+    sampler->len = 0;
     return (sampler_next(sampler) == IX_FND) ? IX_FND : IX_EMPTY;
 }
 

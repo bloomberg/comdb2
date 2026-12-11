@@ -1243,7 +1243,7 @@ REGISTER_TUNABLE("sql_stat4_scan", "Possibly adjust the cost of a full table "
 REGISTER_TUNABLE("sqlsortermult", NULL, TUNABLE_INTEGER, &gbl_sqlite_sortermult,
                  0, NULL, NULL, NULL, NULL);
 REGISTER_TUNABLE("sqlsorterpenalty",
-                 "Sets the sorter penalty for query planner to prefer plans without explicit sort (Default: 5)",
+                 "Sets the sorter penalty for query planner to prefer plans without explicit sort (Default: 3)",
                  TUNABLE_INTEGER, &gbl_sqlite_sorterpenalty, 0, NULL, NULL, NULL, NULL);
 REGISTER_TUNABLE("sql_time_threshold",
                  "Sets the threshold time in ms after which queries are "

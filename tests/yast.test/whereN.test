@@ -76,12 +76,12 @@ do_eqp_test 1.1 {
   );
 } {
   QUERY PLAN
-  |--CO-ROUTINE xxxxxx
-  |  |--SEARCH TABLE datasource AS DS USING COVERING INDEX $DS1_4EAC5AE (name=?)
-  |  |--SEARCH TABLE rule AS R USING COVERING INDEX $RULE2_F0B4210E (dsid=?)
-  |  |--SEARCH TABLE violation AS V USING INDEX $V1_A527B4F1 (rid=?)
+  |--CO-ROUTINE (subquery-1)
+  |  |--SEARCH DS USING COVERING INDEX $DS1_4EAC5AE (name=?)
+  |  |--SEARCH R USING COVERING INDEX $RULE2_F0B4210E (dsid=?)
+  |  |--SEARCH V USING INDEX $V1_A527B4F1 (rid=?)
   |  `--USE TEMP B-TREE FOR ORDER BY
-  `--SCAN SUBQUERY xxxxxx
+  `--SCAN (subquery-1)
 }
 #       ^^^^---- We want to see three SEARCH terms.  No SCAN terms.
 #                The ORDER BY is implemented by a separate sorter pass.

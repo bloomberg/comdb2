@@ -44,7 +44,6 @@
 #include "comdb2_atomic.h"
 #include "string_ref.h"
 
-#include <carray.h>
 
 extern int64_t comdb2_time_epochus(void);
 
@@ -314,35 +313,35 @@ void eventlog_bind_array(cson_array *arr, const char *name, void *p, int n, int 
     cson_value *val= cson_value_new_array();
     cson_array *carray = cson_value_get_array(val);
     switch (type) {
-    case CARRAY_INT32:
+    case SQLITE_CARRAY_INT32:
         typestr = "int";
         for (int i = 0; i < n; ++i) {
             int32_t v = *((int32_t *)p + i);
             cson_array_append(carray, cson_value_new_integer(v));
         }
         break;
-    case CARRAY_INT64:
+    case SQLITE_CARRAY_INT64:
         typestr = "largeint";
         for (int i = 0; i < n; ++i) {
             int64_t v = *((int64_t *)p + i);
             cson_array_append(carray, cson_value_new_integer(v));
         }
         break;
-    case CARRAY_DOUBLE:
+    case SQLITE_CARRAY_DOUBLE:
         typestr = "doublefloat";
         for (int i = 0; i < n; ++i) {
             double v = *((double *)p + i);
             cson_array_append(carray, cson_value_new_double(v, 1));
         }
         break;
-    case CARRAY_TEXT:
+    case SQLITE_CARRAY_TEXT:
         typestr = "char";
         for (int i = 0; i < n; ++i) {
             char *v = *((char **)p + i);
             cson_array_append(carray, cson_value_new_string(v, strlen(v)));
         }
         break;
-    case CARRAY_BLOB:
+    case SQLITE_CARRAY_BLOB:
         typestr = "blob";
         for (int i = 0; i < n; ++i) {
             struct cdb2vec *v = (struct cdb2vec *)p + i;

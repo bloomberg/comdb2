@@ -103,6 +103,15 @@ if (( $? == 0 )) ; then
     exit 1
 fi
 
+# The count is however many cursors were numbered when the limit was first
+# reached, which depends on SQLite's numbering order, so only its range is checked
+ncursors=`grep -o 'selectv requires too many cursors [0-9]*' $OUT | awk '{print $NF}'`
+if [[ -z "$ncursors" ]] || (( ncursors < 10000 )) ; then
+    echo "FAILURE selectv cursor count '$ncursors' is below the 10000 limit"
+    exit 1
+fi
+sed -i 's/selectv requires too many cursors [0-9]* max/selectv requires too many cursors N max/' $OUT
+
 difs=`diff $OUT $OUT.expected`
 if [[ ! -z "${difs}" ]] ; then
    echo "diff $OUT $OUT.expected"

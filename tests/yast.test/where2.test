@@ -136,7 +136,7 @@ ifcapable subquery {
                          AND x>0 AND x<10
         ORDER BY w
       }
-    } {99 6 10000 10006 100 6 10201 10207 sort t1 i1zyx (id=11, parent=0, notused=0, detail='LIST SUBQUERY 2') (id=12, parent=11, notused=0, detail='COMPOUND QUERY') (id=13, parent=12, notused=0, detail='LEFT-MOST SUBQUERY') (id=15, parent=13, notused=0, detail='SCAN CONSTANT ROW') (id=19, parent=12, notused=0, detail='UNION USING TEMP B-TREE') (id=20, parent=19, notused=0, detail='SCAN CONSTANT ROW')}
+    } {99 6 10000 10006 100 6 10201 10207 sort t1 i1zyx (id=11, parent=0, notused=xx, detail='LIST SUBQUERY 2') (id=12, parent=11, notused=xx, detail='COMPOUND QUERY') (id=13, parent=12, notused=xx, detail='LEFT-MOST SUBQUERY') (id=15, parent=13, notused=xx, detail='SCAN CONSTANT ROW') (id=20, parent=12, notused=xx, detail='UNION USING TEMP B-TREE') (id=21, parent=20, notused=xx, detail='SCAN CONSTANT ROW')}
     do_test where2-4.5 {
       queryplan {
         SELECT * FROM t1 WHERE z IN (SELECT 10207 UNION SELECT 10006)
@@ -144,7 +144,7 @@ ifcapable subquery {
                          AND x>0 AND x<10
         ORDER BY w
       }
-    } {99 6 10000 10006 100 6 10201 10207 sort t1 i1zyx (id=11, parent=0, notused=0, detail='LIST SUBQUERY 2') (id=12, parent=11, notused=0, detail='COMPOUND QUERY') (id=13, parent=12, notused=0, detail='LEFT-MOST SUBQUERY') (id=15, parent=13, notused=0, detail='SCAN CONSTANT ROW') (id=19, parent=12, notused=0, detail='UNION USING TEMP B-TREE') (id=20, parent=19, notused=0, detail='SCAN CONSTANT ROW') (id=37, parent=0, notused=0, detail='LIST SUBQUERY 4') (id=38, parent=37, notused=0, detail='COMPOUND QUERY') (id=39, parent=38, notused=0, detail='LEFT-MOST SUBQUERY') (id=41, parent=39, notused=0, detail='SCAN CONSTANT ROW') (id=45, parent=38, notused=0, detail='UNION USING TEMP B-TREE') (id=46, parent=45, notused=0, detail='SCAN CONSTANT ROW')}
+    } {99 6 10000 10006 100 6 10201 10207 sort t1 i1zyx (id=11, parent=0, notused=xx, detail='LIST SUBQUERY 2') (id=12, parent=11, notused=xx, detail='COMPOUND QUERY') (id=13, parent=12, notused=xx, detail='LEFT-MOST SUBQUERY') (id=15, parent=13, notused=xx, detail='SCAN CONSTANT ROW') (id=20, parent=12, notused=xx, detail='UNION USING TEMP B-TREE') (id=21, parent=20, notused=xx, detail='SCAN CONSTANT ROW') (id=41, parent=0, notused=xx, detail='LIST SUBQUERY 4') (id=42, parent=41, notused=xx, detail='COMPOUND QUERY') (id=43, parent=42, notused=xx, detail='LEFT-MOST SUBQUERY') (id=45, parent=43, notused=xx, detail='SCAN CONSTANT ROW') (id=50, parent=42, notused=xx, detail='UNION USING TEMP B-TREE') (id=51, parent=50, notused=xx, detail='SCAN CONSTANT ROW')}
   }
   do_test where2-4.6a {
     queryplan {
@@ -202,7 +202,7 @@ ifcapable subquery {
            UNION ALL SELECT 10006 UNION ALL SELECT 10207)
         ORDER BY w
       }
-    } {99 6 10000 10006 100 6 10201 10207 sort t1 i1zyx (id=11, parent=0, notused=0, detail='LIST SUBQUERY 4') (id=12, parent=11, notused=0, detail='COMPOUND QUERY') (id=13, parent=12, notused=0, detail='LEFT-MOST SUBQUERY') (id=14, parent=13, notused=0, detail='SCAN CONSTANT ROW') (id=18, parent=12, notused=0, detail='UNION ALL') (id=19, parent=18, notused=0, detail='SCAN CONSTANT ROW') (id=23, parent=12, notused=0, detail='UNION ALL') (id=24, parent=23, notused=0, detail='SCAN CONSTANT ROW') (id=28, parent=12, notused=0, detail='UNION ALL') (id=29, parent=28, notused=0, detail='SCAN CONSTANT ROW')}
+    } {99 6 10000 10006 100 6 10201 10207 sort t1 i1zyx (id=11, parent=0, notused=xx, detail='LIST SUBQUERY 4') (id=12, parent=11, notused=xx, detail='COMPOUND QUERY') (id=13, parent=12, notused=xx, detail='LEFT-MOST SUBQUERY') (id=14, parent=13, notused=xx, detail='SCAN CONSTANT ROW') (id=19, parent=12, notused=xx, detail='UNION ALL') (id=20, parent=19, notused=xx, detail='SCAN CONSTANT ROW') (id=25, parent=12, notused=xx, detail='UNION ALL') (id=26, parent=25, notused=xx, detail='SCAN CONSTANT ROW') (id=31, parent=12, notused=xx, detail='UNION ALL') (id=32, parent=31, notused=xx, detail='SCAN CONSTANT ROW')}
   }
 
 } ;# ifcapable subquery

@@ -273,6 +273,14 @@ proc maybe_trace { message } {
     }
 }
 
+# EXPLAIN QUERY PLAN's notused column holds the planner's cost estimate, which
+# changes with server settings such as sql_stat4_scan even when the plan does
+# not, so expectations show it as xx.
+proc grab_cdb2_value { db index format } {
+    if {[cdb2 colname $db $index] eq "notused"} {return xx}
+    return [maybe_quote_value $db $index $format]
+}
+
 proc grab_cdb2_results { db varName {format csv} } {
     set list [expr {$format eq "list"}]
     set csv [expr {$format eq "csv"}]
@@ -286,7 +294,7 @@ proc grab_cdb2_results { db varName {format csv} } {
         if {$list} {
             set row [list]
             for {set index 0} {$index < [cdb2 colcount $db]} {incr index} {
-                lappend row [maybe_quote_value $db $index $format]
+                lappend row [grab_cdb2_value $db $index $format]
             }
             lappend result $row
         } else {
@@ -294,7 +302,7 @@ proc grab_cdb2_results { db varName {format csv} } {
             if {$csv} {append result \(}
             for {set index 0} {$index < [cdb2 colcount $db]} {incr index} {
                 if {$index > 0} {append result [expr {$csv ? ", " : "\t"}]}
-                set value [maybe_quote_value $db $index $format]
+                set value [grab_cdb2_value $db $index $format]
                 if {$csv} {
                     #
                     # WARNING: String append here, not list element append.
@@ -474,7 +482,12 @@ proc do_it_to_the_index_name {origidx} {
   return [string tolower $idx]
 }
 
+# EQP names a table by its alias when it has one. An autoindex name embeds
+# the real table name, so an autoindex used under an alias shows up as {}.
 proc patch_query_plan {idx orig} {
+  if {[string match -nocase "sqlite_autoindex_${orig}_*" $idx]} {
+    return $orig
+  }
   if {[string match "sqlite_autoindex_*" $idx]} {
     return "\{\}"
   }
@@ -508,75 +521,23 @@ proc queryplan {sql} {
   set plans [split $plans "\n"]
 
   foreach plan $plans {
-    set as ""
-    set idx ""
-    set table ""
     set detail ""
-
     regexp {^\(.*detail='(.+)'\)$} $plan _ detail
-    #puts stderr "detail... $detail"
-    set found [regexp {^SEARCH TABLE ([[:alnum:]]+) AS ([[:alnum:]]+) USING(?: COVERING)?? INDEX ([$_[:alnum:]]+) .*$} $detail _ table as idx]
-    if {$found} {
+    # Unlike upstream, only SEARCH yields an index name: these tests expect
+    # a SCAN through an index as "table *".
+    if {[regexp {^USE TEMP B-TREE FOR (LAST (\d+ )?TERMS? OF )?ORDER BY$} $detail]
+        || [regexp {^COMPOUND SUBQUERIES } $detail]
+        || [regexp {^EXECUTE LIST SUBQUERY } $detail]} {
+    } elseif {[regexp {SCAN CONSTANT} $detail]} {
+      set data [concat $data $plan]
+    } elseif {[regexp {SEARCH (\w+ AS )?(\w+) USING.* INDEX ([$_[:alnum:]]+)\y} $detail all as tab idx]} {
       set idx [do_it_to_the_index_name $idx]
-      set as [patch_query_plan $idx $as]
-      set data [concat $data $as $idx]
-      continue
+      set data [concat $data [patch_query_plan $idx $tab] $idx]
+    } elseif {[regexp {(SCAN|SEARCH) (\w+ AS )?(\w+)\y} $detail all ss as tab]} {
+      lappend data $tab *
+    } else {
+      set data [concat $data $plan]
     }
-
-    set found [regexp {^USE TEMP B-TREE FOR(?: RIGHT PART OF)?? ORDER BY$} $detail ]
-    if {$found} {
-      continue
-    }
-
-    set found [regexp {^COMPOUND SUBQUERIES [[:alnum:]]+ .*$} $detail ]
-    if {$found} {
-      continue
-    }
-
-    set found [regexp {^EXECUTE LIST SUBQUERY [[:alnum:]]+$} $detail ]
-    if {$found} {
-      continue
-    }
-
-    set found [regexp {^SEARCH TABLE ([[:alnum:]]+) USING(?: COVERING)?? INDEX ([$_[:alnum:]]+) .*$} $detail _ table idx]
-    if {$found} {
-      set idx [do_it_to_the_index_name $idx]
-      #AZ matches more without this: set table [patch_query_plan $idx $table]
-      set data [concat $data $table $idx]
-      continue
-    }
-
-    set found [regexp {^SEARCH TABLE ([[:alnum:]]+) USING INTEGER PRIMARY KEY.*$} $detail _ table]
-    if {$found} {
-      set data [concat $data $table "*"]
-      continue
-    }
-
-    set found [regexp {^SCAN TABLE ([[:alnum:]]+) USING INTEGER PRIMARY KEY .*$} $detail _ table]
-    if {$found} {
-      set data [concat $data $table "*"]
-      continue
-    }
-
-    set found [regexp {^SCAN TABLE ([[:alnum:]]+) AS ([[:alnum:]]+) .*$} $detail _ table as]
-    if {$found} {
-      set data [concat $data $as "*"]
-      continue
-    }
-
-    set found [regexp {^SCAN TABLE ([[:alnum:]]+)$} $detail _ table]
-    if {$found} {
-      set data [concat $data $table "*"]
-      continue
-    }
-
-    set found [regexp {^SCAN TABLE ([[:alnum:]]+) .*$} $detail _ table]
-    if {$found} {
-      set data [concat $data $table "*"]
-      continue
-    }
-
-    set data [concat $data $plan]
   }
   return $data
 }

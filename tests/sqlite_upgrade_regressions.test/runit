@@ -1,0 +1,54 @@
+#!/usr/bin/env bash
+bash -n "$0" || exit 1
+
+source ${TESTSROOTDIR}/tools/runstepper.sh
+
+${TESTSROOTDIR}/tools/compare_results.sh -s -d $1
+[ $? -eq 0 ] || exit 1
+
+# cdb2sql strips a statement's trailing semicolon, which SET MULTILINE ON
+# requires, so these run through stepper instead.
+for script in *.stepper; do
+    testname=${script%.stepper}
+    runstepper $1 $script $testname.output 1
+    if ! diff -u $testname.expected $testname.output; then
+        echo "failed $testname"
+        exit 1
+    fi
+    echo "passed $testname"
+done
+
+# A write to a remote table must be pushed to the remote db. The remote db
+# name is only known at run time, so it is substituted into the script here.
+testname=t09_fdb_push_write
+cdb2sql ${SECONDARY_CDB2_OPTIONS} $SECONDARY_DBNAME default "create table t09 (i int)" > /dev/null
+sed "s/REMDB/$SECONDARY_DBNAME/g" $testname.fdb |
+    cdb2sql -s ${CDB2_OPTIONS} $1 default - > $testname.output 2>&1
+cdb2sql ${SECONDARY_CDB2_OPTIONS} $SECONDARY_DBNAME default "select i from t09 order by i" >> $testname.output 2>&1
+if ! diff -u $testname.expected $testname.output; then
+    echo "failed $testname"
+    exit 1
+fi
+echo "passed $testname"
+
+# SET EXPLAIN ON names each column read from a system table.
+testname=t14_explain_vcolumn
+printf 'set explain on\nselect tablename, columnname from comdb2_columns\n' |
+    cdb2sql ${CDB2_OPTIONS} $1 default - 2>&1 |
+    sed -n "s/.*VColumn\]: *R\[[0-9]*\] = \(.*\)')$/\1/p" > $testname.output
+if ! diff -u $testname.expected $testname.output; then
+    echo "failed $testname"
+    exit 1
+fi
+echo "passed $testname"
+
+for script in *.fdb.sh; do
+    testname=${script%.fdb.sh}
+    bash $script 2>&1 | sed "s/${SECONDARY_DBNAME}/SECONDARY/g" > $testname.output
+    if ! diff -u $testname.expected $testname.output; then
+        echo "failed $testname"
+        exit 1
+    fi
+    echo "passed $testname"
+done
+exit 0

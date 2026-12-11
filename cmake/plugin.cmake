@@ -34,4 +34,10 @@ macro(add_plugin LIBNAME TYPE SOURCES)
   else()
     message(FATAL_ERROR "Unsupported COMDB2_PLUGIN_TYPE : ${COMDB2_PLUGIN_TYPE}")
   endif()
+
+  # Every plugin includes <bbinc/comdb2_plugin.h>, which in turn includes <sqlite3.h>.
+  # Plugins built outside this tree might still list sqlite/src, which no longer has sqlite3.h.
+  # BEFORE keeps a system sqlite3.h on another include path from being picked up.
+  add_dependencies(${LIBNAME} sqlite3_header)
+  target_include_directories(${LIBNAME} BEFORE PRIVATE ${PROJECT_BINARY_DIR}/sqlite/include)
 endmacro()

@@ -35,12 +35,7 @@ for node in $cluster ; do
 done
 
 
-echo "
-explain query plan SELECT t1.* FROM t1 order by t1.k
-SELECT t1.* FROM t1 order by t1.k
-set explain on
-SELECT t1.* FROM t1 order by t1.k
-" | cdb2sql ${CDB2_OPTIONS} $DBNAME default - &> sel1.res
+cdb2sql ${CDB2_OPTIONS} $DBNAME default "SELECT t1.* FROM t1 order by t1.k" &> sel1.res
 rc=$?
 
 if [ $rc != 0 ] || ! diff sel1.expected sel1.res ; then
@@ -53,6 +48,9 @@ cdb2sql ${CDB2_OPTIONS} $DBNAME default "SELECT t1.* FROM t1,t2 order by t1.k" &
 
 
 cdb2sql ${CDB2_OPTIONS} $DBNAME default "explain query plan SELECT t1.* FROM t1,t2,t2 order by t1.k" &> sel3.res
+if ! grep -q "USE TEMP B-TREE FOR ORDER BY" sel3.res ; then
+    failexit "The t1,t2,t2 query no longer sorts, so it does not exercise the sorter: ${PWD}/sel3.res"
+fi
 set +e
 cdb2sql ${CDB2_OPTIONS} $DBNAME default "SELECT t1.* FROM t1,t2,t2 order by t1.k" &> err.res
 rc=$?

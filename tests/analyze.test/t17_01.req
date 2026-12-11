@@ -1,0 +1,11 @@
+drop table if exists t17
+create table t17(a int, b int)$$
+create index t17_b on t17(b)
+insert into t17 select value, value from generate_series(1, 200)
+exec procedure sys.cmd.send("setsqlattr analyze_empty_tables off")
+ANALYZE t17
+select count(*) from sqlite_stat4 where tbl="t17"
+exec procedure sys.cmd.send("setsqlattr analyze_empty_tables on")
+ANALYZE t17
+select count(*) from sqlite_stat4 where tbl="t17"
+exec procedure sys.cmd.send("setsqlattr analyze_empty_tables off")

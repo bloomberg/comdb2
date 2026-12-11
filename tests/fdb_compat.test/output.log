@@ -261,8 +261,9 @@ Cost: 13.00 NRows: 3
     index 0 on table t finds 1 next/prev 3
 
 (rows updated=3)
-Cost: 77.00 NRows: 3
+Cost: 78.00 NRows: 3
     table t finds 4 next/prev 3[TABLE SCAN]
+    temp index finds 1 next/prev 3 nwrite 3 
     index 0 on table t finds 3 next/prev 3
     temp index finds 1 next/prev 3 nwrite 3 
 
@@ -274,8 +275,9 @@ NULL
 Cost: 0.00 NRows: 3
     index 0 on table doh1 finds 1 next/prev 3
 
-Cost: 77.00 NRows: 3
+Cost: 78.00 NRows: 3
     table t finds 4 next/prev 3[TABLE SCAN]
+    temp index finds 1 next/prev 3 nwrite 3 
     index 0 on table t finds 3 next/prev 3
     temp index finds 1 next/prev 3 nwrite 3 
 

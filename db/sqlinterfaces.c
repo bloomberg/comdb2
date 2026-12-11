@@ -66,7 +66,6 @@
 
 #include <sqlresponse.pb-c.h>
 #include <sqlite3expert.h>
-#include <carray.h>
 
 #include <fsnapf.h>
 
@@ -2695,22 +2694,22 @@ int typestr_to_type(const char *ctype)
 {
     if (ctype == NULL)
         return SQLITE_TEXT;
-    if ((strcmp("smallint", ctype) == 0) || (strcmp("int", ctype) == 0) ||
-        (strcmp("largeint", ctype) == 0) || (strcmp("integer", ctype) == 0) ||
-        (strcmp("bigint", ctype) == 0))
+    if ((strcasecmp("smallint", ctype) == 0) || (strcasecmp("int", ctype) == 0) ||
+        (strcasecmp("largeint", ctype) == 0) || (strcasecmp("integer", ctype) == 0) ||
+        (strcasecmp("bigint", ctype) == 0))
         return SQLITE_INTEGER;
-    else if ((strcmp("smallfloat", ctype) == 0) ||
-             (strcmp("float", ctype) == 0) ||
-             (strcmp("double", ctype) == 0))
+    else if ((strcasecmp("smallfloat", ctype) == 0) ||
+             (strcasecmp("float", ctype) == 0) ||
+             (strcasecmp("double", ctype) == 0))
         return SQLITE_FLOAT;
-    else if ((strncmp("char", ctype, 4) == 0) ||
-             (strncmp("varchar", ctype, 4) == 0))
+    else if ((strncasecmp("char", ctype, 4) == 0) ||
+             (strncasecmp("varchar", ctype, 4) == 0))
         return SQLITE_TEXT;
-    else if (strncmp("blob", ctype, 4) == 0)
+    else if (strncasecmp("blob", ctype, 4) == 0)
         return SQLITE_BLOB;
-    else if (strncmp("datetimeus", ctype, 9) == 0)
+    else if (strncasecmp("datetimeus", ctype, 9) == 0)
         return SQLITE_DATETIMEUS;
-    else if (strncmp("datetime", ctype, 8) == 0)
+    else if (strncasecmp("datetime", ctype, 8) == 0)
         return SQLITE_DATETIME;
     else if (strstr(ctype, "year") || strstr(ctype, "month"))
         return SQLITE_INTERVAL_YM;
@@ -3725,17 +3724,17 @@ int bind_parameters(struct reqlogger *logger, sqlite3_stmt *stmt, struct sqlclnt
         if (p.arraylen) {
             int flag;
             switch (p.type) {
-            case CLIENT_REAL: flag = CARRAY_DOUBLE; break;
+            case CLIENT_REAL: flag = SQLITE_CARRAY_DOUBLE; break;
             case CLIENT_CSTR: /* fall-through */
-            case CLIENT_VUTF8: flag = CARRAY_TEXT; break;
-            case CLIENT_BLOB: flag = CARRAY_BLOB; break;
+            case CLIENT_VUTF8: flag = SQLITE_CARRAY_TEXT; break;
+            case CLIENT_BLOB: flag = SQLITE_CARRAY_BLOB; break;
             case CLIENT_INT:
             if (p.len == sizeof(int32_t)) {
-                flag = CARRAY_INT32;
+                flag = SQLITE_CARRAY_INT32;
                 break;
             }
             if (p.len == sizeof(int64_t)) {
-                flag = CARRAY_INT64;
+                flag = SQLITE_CARRAY_INT64;
                 break;
             }
             /* fall-through */
@@ -4724,6 +4723,9 @@ check_version:
             /* cache analyze gen first because gbl_analyze_gen is NOT protected
              * by schema_lk */
             thd->analyze_gen = gbl_analyze_gen;
+            /* The stats loaded below count as current for this analyze gen, so
+             * they must not use a disableskipscan value older than it. */
+            get_disable_skipscan_all();
             int rc = sqlite3_open_serial("db", &thd->sqldb, thd);
             if (rc != 0) {
                 logmsg(LOGMSG_ERROR, "%s:sqlite3_open_serial failed %d: %s\n", __func__,
