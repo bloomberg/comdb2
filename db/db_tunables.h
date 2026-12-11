@@ -703,6 +703,27 @@ REGISTER_TUNABLE("inflatelog", NULL, TUNABLE_INTEGER, &gbl_inflate_log,
 REGISTER_TUNABLE("init_with_bthash", NULL, TUNABLE_INTEGER,
                  &gbl_init_with_bthash, READONLY | NOZERO, NULL, NULL, NULL,
                  NULL);
+REGISTER_TUNABLE("genid_leaf_cache",
+                 "Cache of data B-tree leaf pages by genid range, for exact "
+                 "genid reads. (Default: off)",
+                 TUNABLE_BOOLEAN, &gbl_genid_leaf_cache, EXPERIMENTAL, NULL, NULL, NULL, NULL);
+REGISTER_TUNABLE("genid_leaf_cache_slots",
+                 "Most leaf slots (12 bytes each) one data file's genid leaf "
+                 "cache may allocate, in blocks of a parent page's children; 0: "
+                 "limited only by the total for all files (see "
+                 "genid_leaf_cache_mb). (Default: 0)",
+                 TUNABLE_INTEGER, &gbl_genid_leaf_cache_slots, READONLY | EXPERIMENTAL, NULL, NULL, NULL, NULL);
+REGISTER_TUNABLE("genid_leaf_cache_mb",
+                 "Most memory, in MB, all data files' genid leaf caches may "
+                 "allocate together; caching every leaf takes about 0.45% of "
+                 "the data files' size. 0: one 12-byte entry per 256 bytes of "
+                 "buffer pool. (Default: 0)",
+                 TUNABLE_INTEGER, &gbl_genid_leaf_cache_mb, EXPERIMENTAL, NULL, NULL, NULL, NULL);
+REGISTER_TUNABLE("genid_leaf_cache_test_delay_us",
+                 "Pause between finding a cached leaf and locking it. Testing "
+                 "only. (Default: 0)",
+                 TUNABLE_INTEGER, &gbl_genid_leaf_cache_test_delay_us, READONLY | EXPERIMENTAL | INTERNAL, NULL, NULL,
+                 NULL, NULL);
 REGISTER_TUNABLE("init_with_compr", NULL, TUNABLE_ENUM, &gbl_init_with_compr,
                  READONLY, init_with_compr_value, NULL, init_with_compr_update,
                  NULL);

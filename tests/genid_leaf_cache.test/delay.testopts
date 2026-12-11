@@ -1,0 +1,2 @@
+# Widen the window between finding a cached leaf and locking it.
+genid_leaf_cache_test_delay_us 2000

@@ -63,11 +63,13 @@ static const char revid[] = "$Id: bt_search.c,v 11.47 2003/06/30 17:19:35 bostic
 #include <thread_util.h>
 #include <btree/bt_prefix.h>
 #include <btree/bt_cache.h>
+#include <btree/bt_glcache.h>
 
 #include <btree/bt_pf.h>
 
 
 #include <time.h>
+#include <unistd.h>
 #include <util.h>
 
 #include <logmsg.h>
@@ -309,6 +311,103 @@ genidsetzero(void *g)
 }
 
 /*
+ * Searches that may use the genid leaf cache (bt_glcache.h): plain reads of
+ * one 8-byte key in a data file, from its root, by DB_SET, DB_GET_BOTH,
+ * DB_GET_BOTH_RANGE or DB_SET_RANGE, on cursors that read current pages
+ * and take page locks. Files using the genid page hash are left to it, and
+ * page latches are left out because they can wait despite DB_LOCK_NOWAIT.
+ */
+extern int use_page_latches(DB_ENV *);
+
+static inline int
+__bam_glc_ok(DBC *dbc, db_pgno_t root_pgno, const DBT *key,
+    u_int32_t flags, db_recno_t *recnop)
+{
+	DB *dbp = dbc->dbp;
+
+	return (dbp->is_datafile && key->size == GENID_SIZE &&
+	    (flags == (S_READ | S_DUPFIRST) || flags == S_FIND ||
+	    flags == (S_FIND | S_EXACT)) &&
+	    recnop == NULL && root_pgno == PGNO_INVALID &&
+	    !F_ISSET(dbc, DBC_SNAPSHOT | DBC_DIRTY_READ | DBC_OPD |
+		DBC_RECOVER | DBC_COMPENSATE) &&
+	    LOCKING_ON(dbp->dbenv) && !CDB_LOCKING(dbp->dbenv) &&
+	    !use_page_latches(dbp->dbenv) &&
+	    !(F_ISSET(dbp, DB_AM_HASH) && dbp->pg_hash != NULL));
+}
+
+/*
+ * Lock and fetch the leaf cached for key, as the last step of a descent
+ * would (there is no parent to couple with), but without waiting: a stale
+ * entry must not add lock waits a descent would not. Returns 0 with the page
+ * and its lock if it is a leaf to search, or DB_NOTFOUND if the search
+ * should descend from the root instead.
+ */
+static int
+__bam_glc_get(DBC *dbc, const DBT *key, DB_LOCK *lockp, PAGE **hp)
+{
+	DB *dbp = dbc->dbp;
+	db_pgno_t pg;
+
+	if (!glc_find(dbp, key->data, &pg))
+		return (DB_NOTFOUND);
+	if (gbl_genid_leaf_cache_test_delay_us)
+		usleep(gbl_genid_leaf_cache_test_delay_us);
+	if (__db_lget(dbc, 0, pg, DB_LOCK_READ, DB_LOCK_NOWAIT, lockp) != 0) {
+		glc_count(GLC_FALLBACK);
+		return (DB_NOTFOUND);
+	}
+	if (PAGEGET(dbc, dbp->mpf, &pg, 0, hp) == 0) {
+		if (TYPE(*hp) == P_LBTREE)
+			return (0);
+		PAGEPUT(dbc, dbp->mpf, *hp, 0);
+	}
+	/* Not a leaf any more, or past the end of the file. */
+	glc_count(GLC_FALLBACK);
+	(void)__LPUT(dbc, *lockp);
+	glc_drop(dbp, key->data, pg);
+	return (DB_NOTFOUND);
+}
+
+/*
+ * Narrow [*lo, *hi] to the keys that internal page h routes to child indx.
+ * Clears *save if the bounds can't be expressed (overflow or long keys).
+ * A separator shorter than 8 bytes compares like itself padded with zeros.
+ */
+static inline void
+__bam_glc_bounds(DB *dbp, PAGE *h, db_indx_t indx, uint64_t *lo,
+    uint64_t *hi, int *save)
+{
+	BINTERNAL *bi;
+	uint64_t v;
+
+	if (indx > 0) {
+		bi = GET_BINTERNAL(dbp, h, indx);
+		if (B_TYPE(bi) != B_KEYDATA || bi->len > GENID_SIZE) {
+			*save = 0;
+			return;
+		}
+		v = glc_key(bi->data, bi->len);
+		if (v > *lo)
+			*lo = v;
+	}
+	if (indx + 1 < NUM_ENT(h)) {
+		bi = GET_BINTERNAL(dbp, h, indx + 1);
+		if (B_TYPE(bi) != B_KEYDATA || bi->len > GENID_SIZE) {
+			*save = 0;
+			return;
+		}
+		v = glc_key(bi->data, bi->len);
+		if (v == 0) {
+			*save = 0;
+			return;
+		}
+		if (v - 1 < *hi)
+			*hi = v - 1;
+	}
+}
+
+/*
  * __bam_search --
  *	Search a btree for a key.
  *
@@ -348,6 +447,8 @@ __bam_search(dbc, root_pgno, key, flags, stop, recnop, exactp)
 	int add_to_hash = 0;
 	db_pgno_t hash_pg = 0;
 	db_pgno_t pg_copy = 0;
+	int glc_ok = 0, glc_try = 0, glc_save = 0, glc_fast = 0;
+	uint64_t glc_lo, glc_hi;
 
 	struct timeval before, after, diff;
 
@@ -357,6 +458,9 @@ __bam_search(dbc, root_pgno, key, flags, stop, recnop, exactp)
 	t = dbp->bt_internal;
 	recno = 0;
 
+	if (gbl_genid_leaf_cache &&
+	    __bam_glc_ok(dbc, root_pgno, key, flags, recnop))
+		glc_ok = glc_try = 1;
 
 	BT_STK_CLR(cp);
 
@@ -388,6 +492,20 @@ try_again:
 
 	dbp->pg_hash_stat.n_bt_search++;
 	gettimeofday(&before, NULL);
+
+	glc_save = glc_ok;	/* copy the leaves' parent into the cache */
+	glc_lo = 0;
+	glc_hi = UINT64_MAX;
+
+	/* Genid leaf cache: at most one attempt per search. */
+	if (glc_try) {
+		glc_try = 0;
+		if (__bam_glc_get(dbc, key, &lock, &h) == 0) {
+			glc_fast = 1;
+			pg = PGNO(h);
+			goto got_pg;
+		}
+	}
 
 	extern int gbl_rcache;
 
@@ -610,6 +728,30 @@ got_pg:func = t->bt_compare;
 		 * Delete only deletes exact matches.
 		 */
 		if (TYPE(h) == P_LBTREE || TYPE(h) == P_LDUP) {
+			/*
+			 * The key isn't on the cached leaf. A root descent
+			 * would still end here, at base, if the key lies in
+			 * the leaf's range: a smaller key on the leaf or no
+			 * left neighbour, and a larger key on the leaf or no
+			 * right neighbour. Keys and neighbour links change
+			 * only under the leaf's write lock. An empty leaf is
+			 * never trusted: it may be a page just allocated and
+			 * not yet linked.
+			 */
+			if (glc_fast && (NUM_ENT(h) == 0 ||
+			    (base == 0 && PREV_PGNO(h) != PGNO_INVALID) ||
+			    (base >= NUM_ENT(h) && NEXT_PGNO(h) != PGNO_INVALID))) {
+				glc_count(GLC_FALLBACK);
+				goto glc_fallback;
+			}
+			if (glc_fast) {
+				glc_count(GLC_DIRECT);
+#if USE_BTPF
+				/* No descent: forget the last parent pages. */
+				for (i = 1; i < RMBR_LVL; i++)
+					PFX(dbc)->curlf[i] = PGNO_INVALID;
+#endif
+			}
 			*exactp = 0;
 
 			if (LF_ISSET(S_EXACT))
@@ -652,6 +794,16 @@ got_pg:func = t->bt_compare;
 next:		if (recnop != NULL)
 			for (i = 0; i < indx; ++i)
 				recno += GET_BINTERNAL(dbp, h, i)->nrecs;
+
+		if (glc_save) {
+			if (h->level == LEAFLEVEL + 1) {
+				/* h routes [glc_lo, glc_hi] to its leaves. */
+				glc_merge(dbp, h, indx, glc_lo, glc_hi);
+				glc_save = 0;
+			} else
+				__bam_glc_bounds(dbp, h, indx, &glc_lo,
+				    &glc_hi, &glc_save);
+		}
 
 		pg = GET_BINTERNAL(dbp, h, indx)->pgno;
 #if USE_BTPF
@@ -899,8 +1051,16 @@ found:	*exactp = 1;
 	}
 	INTERNAL_PTR_CHECK(cp == dbc->internal);
 
+	if (glc_fast)
+		glc_count(GLC_DIRECT);
+
 #if USE_BTPF
 	// ################### PAGE FAULT
+	if (glc_fast) {
+		/* No descent: forget the last search's parent pages. */
+		for (i = 1; i < RMBR_LVL; i++)
+			PFX(dbc)->curlf[i] = PGNO_INVALID;
+	}
 	trk_leaf(dbc, h, dbc->internal->indx);
 
 	crsr_jump(dbc);
@@ -946,6 +1106,16 @@ notfound:
 err:	BT_STK_POP(cp);
 	__bam_stkrel(dbc, 0);
 	return (ret);
+
+glc_fallback:
+	/*
+	 * The cached leaf can't answer: start from the root. If the array
+	 * routed the key wrongly, copying the leaf's parent repairs it.
+	 */
+	PAGEPUT(dbc, mpf, h, 0);
+	(void)__LPUT(dbc, lock);
+	glc_fast = 0;
+	goto try_again;
 }
 
 /*

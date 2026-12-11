@@ -1,0 +1,6 @@
+# 1 KB data pages in one stripe: data trees of three levels, so each parent
+# covers part of the key space; at most 128 leaf slots per file hold two
+# parents' blocks (up to 56 children each), so they fill up and evict.
+pagesizedta 1024
+dtastripe 1
+genid_leaf_cache_slots 128

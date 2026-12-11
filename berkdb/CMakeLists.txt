@@ -5,6 +5,7 @@ set(BERK_C
   btree/bt_curadj.c
   btree/bt_cursor.c
   btree/bt_delete.c
+  btree/bt_glcache.c
   btree/bt_method.c
   btree/bt_open.c
   btree/bt_pf.c

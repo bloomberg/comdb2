@@ -1,0 +1,6 @@
+# Small buffer pool so leaf pages are evicted and reused while cached.
+cachekbmin 4096
+cache 4 mb
+genid_leaf_cache 1
+enable_snapshot_isolation
+init_with_inplace_updates

@@ -2020,6 +2020,8 @@ struct __db {
 	uint8_t temptable;
 	int offset_bias;
 	uint8_t olcompact;
+	uint8_t is_datafile;	/* comdb2 data file (not blob, not index) */
+	uint64_t glc_table;	/* genid leaf cache table (bt_glcache.c) */
 	struct __db_trigger_subscription *trigger_subscription;
 
     DB_WALKBACK *wb;
