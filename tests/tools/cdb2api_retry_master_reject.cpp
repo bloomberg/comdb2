@@ -4,6 +4,7 @@
  * rather than to another pooled connection to the master.
  */
 
+#undef NDEBUG
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>

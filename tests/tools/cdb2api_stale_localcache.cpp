@@ -6,6 +6,7 @@
  *   - a new TCP connection is made when the cached one is discarded
  *   - normal cache hits resume once the injection is cleared
  */
+#undef NDEBUG
 #include <assert.h>
 #include <signal.h>
 #include <stdio.h>

@@ -1,3 +1,4 @@
+#undef NDEBUG
 #include <string>
 #include <vector>
 #include <limits.h>
