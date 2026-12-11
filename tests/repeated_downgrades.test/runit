@@ -39,7 +39,7 @@ inscript() {
         N=10
         for i in {1..100} ; do
             echo "round $i"
-            echo "set hasql on # insert into $tbl select * from generate_series(0) limit $N" | $c2s -v 2> ins_$tbl.out
+            echo "set hasql on # insert into $tbl select * from generate_series limit $N" | $c2s -v 2> ins_$tbl.out
             ha_assertcnt $tbl $N
             echo "set hasql on # delete from $tbl" | $c2s -v 2> del_$tbl.txt
             ha_assertcnt $tbl 0

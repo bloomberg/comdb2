@@ -29,7 +29,7 @@ static void hasql(const char *db)
 
     /**********************************/
 
-    rc = cdb2_run_statement(hndl, "with foo as (select * from generate_series(0)) select * from foo limit 5");
+    rc = cdb2_run_statement(hndl, "with foo as (select * from generate_series) select * from foo limit 5");
     assert(rc == 0);
 
     while ((rc = cdb2_next_record(hndl)) == CDB2_OK)

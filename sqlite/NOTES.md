@@ -432,17 +432,6 @@ repositories, which have to change when the upgrade ships.
   waiting. `sql_cost` also changed when the early close went away, because
   comdb2 lists cost lines in the order cursors close.
 
-- **TODO**: Give `generate_series` a start argument in the other repos that
-  query comdb2 without one.
-
-  SQLite 3.51's `generate_series` requires a start argument, so
-  `select * from generate_series limit 10` is now an error instead of
-  counting from 0. comdb2's own tests pass `generate_series(0)`, but these
-  still use the old form: cdb2api `tests/carray.cpp` and `tests/hasql.cpp`,
-  cdb2perf `tests/Docker/scripts/runit.sh` (whose recorded query
-  fingerprints in `test_sample_queries.exp` change with it), and bb-plugins
-  `comdb2tests/luatests/tmp_tbl_and_thread`.
-
 ### After #6341 merges
 
 None of these block the merge. Some are checks that can be done at any

@@ -117,7 +117,7 @@ function test1
 
     cdb2sql ${CDB2_OPTIONS} --host $master $dbnm "exec procedure sys.cmd.send('bdb setattr DELAY_WRITES_IN_RECORD_C 0')"
     echo "Insert few more records from $((cnt+1)) up"
-    cdb2sql ${CDB2_OPTIONS} $dbnm default "insert into t1(a,b,c) select value, 'test1'||value, value+100000 from generate_series(0) limit 6000 - $cnt offset $cnt + 1"
+    cdb2sql ${CDB2_OPTIONS} $dbnm default "insert into t1(a,b,c) select value, 'test1'||value, value+100000 from generate_series limit 6000 - $cnt offset $cnt + 1"
     if [[ $? -ne 0 ]]; then
         failexit_wrap "error inserting upto 6000"
     fi

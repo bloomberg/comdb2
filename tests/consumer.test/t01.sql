@@ -50,7 +50,7 @@ local function main()
     end
 end}$$
 CREATE LUA CONSUMER next ON (TABLE t FOR INSERT)
-INSERT INTO t SELECT * FROM generate_series(0) LIMIT 100
+INSERT INTO t SELECT * FROM generate_series LIMIT 100
 EXEC PROCEDURE next()
 
 CREATE PROCEDURE next VERSION 'testsuite' {
@@ -73,5 +73,5 @@ local function main()
         return -201, db:error()
     end
 end}$$
-INSERT INTO t SELECT * FROM generate_series(0) LIMIT 50000
+INSERT INTO t SELECT * FROM generate_series LIMIT 50000
 EXEC PROCEDURE next()

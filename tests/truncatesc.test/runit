@@ -128,7 +128,7 @@ function create_reader
     typeset func="create_reader"
     write_prompt $func "Creating reader_thread"
     repeat_command "create table reader_table(a int)" "create_reader table reader_table" "" >/dev/null
-    repeat_command "insert into reader_table select * from generate_series(0) limit 10000" "insert into reader_table" "" >/dev/null
+    repeat_command "insert into reader_table select * from generate_series limit 10000" "insert into reader_table" "" >/dev/null
     reader_thread &
     export reader_pid=$!
 }
