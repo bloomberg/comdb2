@@ -556,9 +556,10 @@ until the tree builds.
 
 - [ ] Bring the `ext/misc` files that the sqlite library compiles up to
   3.51.2, keeping their comdb2 changes. `completion.c` is 3.51.2 plus comdb2
-  changes. `series.c` is still 3.28 plus comdb2 changes. `carray.c` picked up
-  some later upstream changes (e.g. `e166de4ed`) but is not on 3.51. 3.51
-  moved carray into `src/carray.c`.
+  changes. carray moved to the core as 3.51.2's `src/carray.c` with
+  `SQLITE_ENABLE_CARRAY`; `ext/misc/carray.c` and `carray.h` are gone, and
+  blob arrays use comdb2's `struct cdb2vec`, declared in `sqlite.h.in`.
+  `series.c` is still 3.28 plus comdb2 changes.
 
 - [ ] Check that every vendored file is pristine upstream 3.51.2 plus comdb2
   changes. A byte comparison only catches untouched copies; files with comdb2
