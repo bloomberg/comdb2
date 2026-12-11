@@ -5,6 +5,8 @@
 
 #include "bdb_int.h"
 #include <dbinc/db_swap.h>
+#include <dbinc/db_int.h>
+#include <dbinc/txn.h>
 #include <dbinc_auto/txn_auto.h>
 #include "phys_rep_lsn.h"
 #include "tranlog.h"
@@ -761,6 +763,63 @@ done:
     return diverged;
 }
 
+/* A distributed commit keeps its flags in the prepare record before it, so
+ * replicants look the prepare up to decide; do the same */
+static int dist_commit_udp_acked(DB_ENV *dbenv, void *data)
+{
+    __txn_dist_commit_args *commit = NULL;
+    __txn_dist_prepare_args *prepare = NULL;
+    DB_LOGC *logc = NULL;
+    DBT rec = {0};
+    u_int32_t rectype;
+    int acked = -1;
+    if (__txn_dist_commit_read(dbenv, data, &commit) == 0 && dbenv->log_cursor(dbenv, &logc, 0) == 0 &&
+        logc->get(logc, &commit->prev_lsn, &rec, DB_SET) == 0) {
+        LOGCOPY_32(&rectype, rec.data);
+        normalize_rectype(&rectype);
+        if ((rectype == DB___txn_dist_prepare || rectype == DB___txn_dist_prepare_endianize) &&
+            __txn_dist_prepare_read(dbenv, rec.data, &prepare) == 0)
+            acked = !(prepare->lflags & DB_TXN_SCHEMA_LOCK);
+    }
+    if (logc)
+        logc->close(logc, 0);
+    if (prepare)
+        __os_free(dbenv, prepare);
+    if (commit)
+        __os_free(dbenv, commit);
+    return acked;
+}
+
+/* Whether replicants ack this commit record over udp, as decided by the
+ * early-ack check in __rep_process_txn: yes, unless it is an earlier step of a
+ * multi-step transaction or holds the schema lock.  That check also acks a
+ * permanent commit whose message asks for an ack (DB_LOG_REP_ACK), but the flag
+ * travels in the message header, and a physical replicant re-sends its source's
+ * records without it.  Assumes the default early ack; with other ack settings
+ * replicants ack more, so waits are only undercounted.  Only waits on acked
+ * commits count toward udp ack misses; a record that can't be read is not
+ * counted. */
+static int udp_acked_commit(DB_ENV *dbenv, u_int32_t rectype, void *data)
+{
+    int acked = 1;
+    if (rectype == DB___txn_dist_commit) {
+        acked = dist_commit_udp_acked(dbenv, data);
+    } else if (rectype == DB___txn_regop_rowlocks || rectype == DB___txn_regop_rowlocks_endianize) {
+        __txn_regop_rowlocks_args *args = NULL;
+        acked = -1;
+        if (__txn_regop_rowlocks_read(dbenv, data, &args) == 0) {
+            acked = (args->lflags & DB_TXN_LOGICAL_COMMIT) && !(args->lflags & DB_TXN_SCHEMA_LOCK);
+            __os_free(dbenv, args);
+        }
+    }
+    if (acked < 0) {
+        logmsg(LOGMSG_ERROR, "%s: could not read commit record type %u, not counting its wait toward udp acks\n",
+               __func__, rectype);
+        acked = 0;
+    }
+    return acked;
+}
+
 int physrep_bdb_wait_for_seqnum(bdb_state_type *bdb_state, DB_LSN *lsn, void *data) {
     u_int32_t rectype;
 
@@ -784,7 +843,9 @@ int physrep_bdb_wait_for_seqnum(bdb_state_type *bdb_state, DB_LSN *lsn, void *da
     // seqnum.lease_ms = ?
     // seqnum.commit_generation = ?
 
-    return bdb_wait_for_seqnum_from_all(bdb_state, (seqnum_type *)&seqnum);
+    if (udp_acked_commit(bdb_state->dbenv, rectype, data))
+        return bdb_wait_for_seqnum_from_all(bdb_state, (seqnum_type *)&seqnum);
+    return bdb_wait_for_seqnum_from_all_no_udp_count(bdb_state, (seqnum_type *)&seqnum);
 }
 
 /* physrep logic to ignore replication traffic for some tables */

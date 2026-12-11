@@ -969,8 +969,9 @@ static int bdb_tran_commit_phys_getlsn_flags(bdb_state_type *bdb_state,
         seqnum_type seqnum = {{0}};
         memcpy(&seqnum.lsn, lsn, sizeof(*lsn));
         bdb_state->dbenv->get_rep_gen(bdb_state->dbenv, &seqnum.generation);
-        bdb_wait_for_seqnum_from_all_adaptive_newcoh(bdb_state, &seqnum, 0,
-                                                     &timeoutms);
+        /* Replicants don't ack a prepared commit that holds the schema lock over udp */
+        int count_udp = !(tran->is_prepared && tran->logical_tran->get_schema_lock);
+        bdb_wait_for_seqnum_from_all_int(bdb_state, &seqnum, &timeoutms, 0, count_udp);
     }
 
     tran->logbytes += logbytes;

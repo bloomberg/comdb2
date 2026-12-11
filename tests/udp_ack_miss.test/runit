@@ -101,6 +101,15 @@ load 15
 sleep 15
 [[ $(nwarnings) -eq $before ]] || fail "warned while idle with udp healthy"
 
+# A cluster sync writes a checkpoint and waits for the replicants to reach it.
+# Replicants don't ack a checkpoint over udp, so those waits are not counted.
+end=$((SECONDS + 15))
+while [[ $SECONDS -lt $end ]]; do
+    ${CDB2SQL_EXE} ${CDB2_OPTIONS} --host ${master} ${DBNAME} "exec procedure sys.cmd.send('synccluster')" > /dev/null ||
+        fail "synccluster failed"
+done
+[[ $(nwarnings) -eq $before ]] || fail "warned on synccluster with udp healthy"
+
 # Replicant drops this percentage of its udp: warns about that replicant, rate limited.
 # expect_warnings <percent> [seconds] [writers] [pause between commits]
 function expect_warnings

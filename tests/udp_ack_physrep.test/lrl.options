@@ -1,0 +1,8 @@
+# Already the default; set anyway because the test depends on udp acks
+udp
+# Every write is a multi-step transaction: several commit records, of which
+# replicants ack over udp only the last one
+init_with_rowlocks
+# Short window and low threshold so a miscount shows within seconds
+setattr UDP_DROP_WARN_TIME 5
+setattr UDP_DROP_DELTA_THRESHOLD 2
