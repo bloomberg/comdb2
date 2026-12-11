@@ -44,6 +44,7 @@ set(sqlite_core_sources
   src/btmutex.c
   src/build.c
   src/callback.c
+  src/carray.c
   src/complete.c
   src/dbstat.c
   src/decimal.c
@@ -105,10 +106,6 @@ set(sqlite_extension_sources
   # The expert mode extension is used to analyze a collection of SQL statements
   # and suggest indexes that may improve query performance.
   ext/expert/sqlite3expert.c
-
-  # Support for binding arrays in parameterized queries.
-  # TODO(sqlite-upgrade): ext/misc/carray.c is now ./src/carray.c
-  ext/misc/carray.c
 
   # Provides support for SQL completion (e.g. in REPLs).
   # Backs the comdb2_completion table (ext/comdb2/tables.c).

@@ -72,7 +72,6 @@
 #include "util.h"
 
 #include <event2/util.h> /* missing timeradd on aix */
-#include <carray.h>
 #include <trigger_main.h>
 
 #include "fdb_fend.h"
@@ -1791,7 +1790,7 @@ static int luabb_carray_bind_real(Lua L, int lua_idx, sqlite3_stmt *stmt, int sq
         luabb_toreal(L, -1, &ds[i - 1]);
         lua_pop(L, 1);
     }
-    return sqlite3_carray_bind(stmt, sql_idx, ds, count, CARRAY_DOUBLE, SQLITE_TRANSIENT);
+    return sqlite3_carray_bind(stmt, sql_idx, ds, count, SQLITE_CARRAY_DOUBLE, SQLITE_TRANSIENT);
 }
 
 static int luabb_carray_bind_integer(Lua L, int lua_idx, sqlite3_stmt *stmt, int sql_idx)
@@ -1803,7 +1802,7 @@ static int luabb_carray_bind_integer(Lua L, int lua_idx, sqlite3_stmt *stmt, int
         luabb_tointeger(L, -1, &ints[i - 1]);
         lua_pop(L, 1);
     }
-    return sqlite3_carray_bind(stmt, sql_idx, ints, count, CARRAY_INT64, SQLITE_TRANSIENT);
+    return sqlite3_carray_bind(stmt, sql_idx, ints, count, SQLITE_CARRAY_INT64, SQLITE_TRANSIENT);
 }
 
 struct string_carray_arg {
@@ -1830,7 +1829,7 @@ static int luabb_carray_bind_string(Lua L, int lua_idx, sqlite3_stmt *stmt, int 
         arg->strings[i - 1] = strdup(luabb_tostring(L, -1));
         lua_pop(L, 1);
     }
-    return sqlite3_carray_bind(stmt, sql_idx, arg->strings, count, CARRAY_TEXT, free_string_carray);
+    return sqlite3_carray_bind(stmt, sql_idx, arg->strings, count, SQLITE_CARRAY_TEXT, free_string_carray);
 }
 
 static int luabb_carray_bind_blob(Lua L, int lua_idx, sqlite3_stmt *stmt, int sql_idx)
@@ -1848,7 +1847,7 @@ static int luabb_carray_bind_blob(Lua L, int lua_idx, sqlite3_stmt *stmt, int sq
         blobs[i - 1].data = b.data;
         lua_pop(L, 1);
     }
-    return sqlite3_carray_bind(stmt, sql_idx, blobs, count, CARRAY_BLOB, SQLITE_TRANSIENT);
+    return sqlite3_carray_bind(stmt, sql_idx, blobs, count, SQLITE_CARRAY_BLOB, SQLITE_TRANSIENT);
 }
 
 static int luabb_carray_bind(Lua L, int lua_idx, sqlite3_stmt *stmt, int sql_idx)

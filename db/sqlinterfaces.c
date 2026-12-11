@@ -66,7 +66,6 @@
 
 #include <sqlresponse.pb-c.h>
 #include <sqlite3expert.h>
-#include <carray.h>
 
 #include <fsnapf.h>
 
@@ -3725,17 +3724,17 @@ int bind_parameters(struct reqlogger *logger, sqlite3_stmt *stmt, struct sqlclnt
         if (p.arraylen) {
             int flag;
             switch (p.type) {
-            case CLIENT_REAL: flag = CARRAY_DOUBLE; break;
+            case CLIENT_REAL: flag = SQLITE_CARRAY_DOUBLE; break;
             case CLIENT_CSTR: /* fall-through */
-            case CLIENT_VUTF8: flag = CARRAY_TEXT; break;
-            case CLIENT_BLOB: flag = CARRAY_BLOB; break;
+            case CLIENT_VUTF8: flag = SQLITE_CARRAY_TEXT; break;
+            case CLIENT_BLOB: flag = SQLITE_CARRAY_BLOB; break;
             case CLIENT_INT:
             if (p.len == sizeof(int32_t)) {
-                flag = CARRAY_INT32;
+                flag = SQLITE_CARRAY_INT32;
                 break;
             }
             if (p.len == sizeof(int64_t)) {
-                flag = CARRAY_INT64;
+                flag = SQLITE_CARRAY_INT64;
                 break;
             }
             /* fall-through */

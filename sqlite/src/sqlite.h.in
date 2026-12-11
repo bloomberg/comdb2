@@ -11366,6 +11366,17 @@ int sqlite3_carray_bind(
 #define CARRAY_TEXT      3    /* Data is char* */
 #define CARRAY_BLOB      4    /* Data is struct iovec */
 
+#if defined(SQLITE_BUILDING_FOR_COMDB2)
+/*
+** comdb2 binds blob arrays as cdb2api lays them out, which is not the
+** layout of struct iovec.
+*/
+struct cdb2vec {
+  size_t iov_len;
+  void *iov_base;
+};
+#endif /* defined(SQLITE_BUILDING_FOR_COMDB2) */
+
 /*
 ** Undo the hack that converts floating point types to integer for
 ** builds on processors without floating point support.
