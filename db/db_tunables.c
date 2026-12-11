@@ -699,6 +699,7 @@ extern int gbl_test_sc_abort_before_downgrade_ms;
 extern int gbl_test_sc_finalize_pause_ms;
 extern int gbl_legacy_tpt;
 extern int gbl_dohsql_joins;
+extern int gbl_dohsql_select_to_sql;
 extern int gbl_altersc_latency;
 extern int gbl_altersc_delay_usec;
 extern int gbl_altersc_latency_thr;

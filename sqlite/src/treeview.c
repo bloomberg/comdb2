@@ -736,11 +736,23 @@ void sqlite3TreeViewExprList(
 
 /*****************************************************************************
 ** Regenerate SQL text from a Select object.
+*/
+#if defined(SQLITE_BUILDING_FOR_COMDB2)
+/*
+** COMDB2 MODIFICATION: sqlite3ShowSelectAsSql() returns the text, obtained
+** from sqlite3_malloc(), rather than printing it; the caller frees it with
+** sqlite3_free().  From a debugger:
 **
+**      (gdb) printf "%s\n", sqlite3ShowSelectAsSql(p)
+*/
+#else /* defined(SQLITE_BUILDING_FOR_COMDB2) */
+/*
 ** Intended for interactive use in a debugger:
 **
 **      (gdb) call sqlite3ShowSelectAsSql(p)
-**
+*/
+#endif /* defined(SQLITE_BUILDING_FOR_COMDB2) */
+/*
 ** This is not an API.  This code is subject to change or removal at any
 ** time.  This code is not present in production builds.  The SQLite core
 ** never uses this code.
@@ -788,7 +800,20 @@ struct ShowSql {
   sqlite3_str *pOut;             /* Append SQL text here */
   const ShowSqlScope *pScope;    /* Innermost FROM clause in scope */
   const Expr *pWhere;            /* WHERE clause of the current SELECT */
+#if defined(SQLITE_BUILDING_FOR_COMDB2)
+  int flags;                     /* SELECT2SQL_* */
+  int failed;                    /* something was shown as <...> */
+  Select2SqlVar xVar;            /* shows a bound parameter, or NULL */
+  void *pVarArg;                 /* argument of xVar */
+#endif /* defined(SQLITE_BUILDING_FOR_COMDB2) */
 };
+
+/* Something not understood is shown as <...>; it fails a SELECT2SQL_STRICT conversion */
+#if defined(SQLITE_BUILDING_FOR_COMDB2)
+#define showSqlFail(x) ((x)->failed = 1)
+#else /* defined(SQLITE_BUILDING_FOR_COMDB2) */
+#define showSqlFail(x)
+#endif /* defined(SQLITE_BUILDING_FOR_COMDB2) */
 
 /* Flags for showSqlExprList() */
 #define SHOWSQL_ALIAS   0x01     /* Show AS names (result set) */
@@ -872,10 +897,19 @@ static void showSqlColumn(ShowSql *x, const Expr *pExpr){
   int iCol = pExpr->iColumn;
   if( pExpr->iTable<0 || !ShowSqlUseYTab(pExpr) || pExpr->y.pTab==0 ){
     sqlite3_str_appendf(p, "<column %d:%d>", pExpr->iTable, iCol);
+    showSqlFail(x);
     return;
   }
   pTab = pExpr->y.pTab;
   pItem = showSqlFindSrc(x->pScope, pExpr->iTable);
+#if defined(SQLITE_BUILDING_FOR_COMDB2)
+  if( x->flags & SELECT2SQL_NO_QUAL ){
+    /* the bare column name */
+  }else if( pItem && pItem->zAlias==0 && pItem->pSelect && pItem->zName
+   && (x->flags & SELECT2SQL_VIEW_NAMES) ){
+    zQual = pItem->zName;           /* shown by its view name */
+  }else
+#endif /* defined(SQLITE_BUILDING_FOR_COMDB2) */
   if( pItem==0 ){
     zQual = pTab->zName;
   }else if( pItem->zAlias ){
@@ -895,6 +929,7 @@ static void showSqlColumn(ShowSql *x, const Expr *pExpr){
     showSqlId(p, pTab->aCol[iCol].zName);
   }else{
     sqlite3_str_appendf(p, "<col%d>", iCol);
+    showSqlFail(x);
   }
 }
 
@@ -959,6 +994,7 @@ static void showSqlWindowSpec(ShowSql *x, const Window *pWin){
       case TK_CURRENT: zExclude = "CURRENT ROW"; break;
       case TK_GROUP:   zExclude = "GROUP";       break;
       case TK_TIES:    zExclude = "TIES";        break;
+      default:         showSqlFail(x);           break;
     }
     sqlite3_str_appendf(p, "%sEXCLUDE %s", zSep, zExclude);
   }
@@ -1146,6 +1182,7 @@ static void showSqlExpr(ShowSql *x, const Expr *pExpr, int minPrec){
         }else{
           sqlite3_str_appendf(p, "<agg-column %d:%d>",
                               pExpr->iTable, pExpr->iColumn);
+          showSqlFail(x);
         }
         break;
       }
@@ -1176,6 +1213,12 @@ static void showSqlExpr(ShowSql *x, const Expr *pExpr, int minPrec){
         break;
       }
       case TK_VARIABLE: {
+#if defined(SQLITE_BUILDING_FOR_COMDB2)
+        if( x->xVar ){
+          if( x->xVar(x->pVarArg, pExpr, p) ) showSqlFail(x);
+          break;
+        }
+#endif /* defined(SQLITE_BUILDING_FOR_COMDB2) */
         if( pExpr->u.zToken ){
           sqlite3_str_appendall(p, pExpr->u.zToken);
         }else{
@@ -1226,13 +1269,14 @@ static void showSqlExpr(ShowSql *x, const Expr *pExpr, int minPrec){
       case TK_UPLUS:
       case TK_BITNOT: {
         char cOp = pExpr->op==TK_UMINUS ? '-' : pExpr->op==TK_UPLUS ? '+' : '~';
-        ShowSql y;
+        ShowSql y = *x;
         char *zArg;
         y.pOut = sqlite3_str_new(0);
-        y.pScope = x->pScope;
-        y.pWhere = x->pWhere;
         showSqlExpr(&y, pExpr->pLeft, SQLPREC_UNARY);
         zArg = sqlite3_str_finish(y.pOut);
+#if defined(SQLITE_BUILDING_FOR_COMDB2)
+        if( y.failed || zArg==0 ) showSqlFail(x);
+#endif /* defined(SQLITE_BUILDING_FOR_COMDB2) */
         /* Avoid forming "--", which starts an SQL comment */
         sqlite3_str_appendf(p, "%c%s%s", cOp,
                             (cOp=='-' && zArg && zArg[0]=='-') ? " " : "",
@@ -1362,6 +1406,7 @@ static void showSqlExpr(ShowSql *x, const Expr *pExpr, int minPrec){
 #endif /* SQLITE_OMIT_SUBQUERY */
       default: {
         sqlite3_str_appendf(p, "<op=%d>", pExpr->op);
+        showSqlFail(x);
         break;
       }
     }
@@ -1384,6 +1429,17 @@ static void showSqlExprList(ShowSql *x, const ExprList *pList, int flags){
       sqlite3_str_appendall(p, " AS ");
       showSqlId(p, pItem->zName);
     }
+#if defined(SQLITE_BUILDING_FOR_COMDB2)
+    /* name the column as generateColumnNames() would: an expression, not a
+    ** column reference, by its original text */
+    else if( (flags & SHOWSQL_ALIAS)!=0 && (x->flags & SELECT2SQL_SPAN_ALIAS)!=0
+     && pItem->zName==0 && pItem->zSpan
+     && sqlite3ExprSkipCollate(pItem->pExpr)->op!=TK_COLUMN
+    ){
+      sqlite3_str_appendall(p, " AS ");
+      showSqlId(p, pItem->zSpan);
+    }
+#endif /* defined(SQLITE_BUILDING_FOR_COMDB2) */
     if( flags & SHOWSQL_SORT ){
       if( pItem->sortOrder==SQLITE_SO_DESC ) sqlite3_str_appendall(p, " DESC");
     }
@@ -1457,11 +1513,10 @@ static void showSqlWhereTerms(
 ** it cannot be shown as a bare parenthesized join.
 */
 static int showSqlHasNestedWhere(const ShowSql *x, const Select *pSub){
-  ShowSql y;
+  ShowSql y = *x;
   ShowSqlScope scope;
   scope.pSrc = pSub->pSrc;
   scope.pUp = x->pScope;
-  y.pOut = x->pOut;
   y.pScope = &scope;
   y.pWhere = pSub->pWhere;
   return showSqlHasJoinTerm(&y, pSub->pWhere, -1);
@@ -1493,7 +1548,12 @@ static void showSqlSrcList(ShowSql *x, const SrcList *pSrc){
         sqlite3_str_appendall(p, ", ");
       }
     }
+#if defined(SQLITE_BUILDING_FOR_COMDB2)
+    /* a view, as the legacy dohsql converter shows it: by name */
+    if( pItem->pSelect && !(pItem->zName && (x->flags & SELECT2SQL_VIEW_NAMES)) ){
+#else /* defined(SQLITE_BUILDING_FOR_COMDB2) */
     if( pItem->pSelect ){
+#endif /* defined(SQLITE_BUILDING_FOR_COMDB2) */
       sqlite3_str_append(p, "(", 1);
       if( (pItem->pSelect->selFlags & SF_NestedFrom)!=0
        && !showSqlHasNestedWhere(x, pItem->pSelect)
@@ -1707,6 +1767,7 @@ static void showSqlSelect(ShowSql *x, const Select *p){
   ShowSqlScope scope;
   if( p==0 ){
     sqlite3_str_appendall(x->pOut, "<nil-select>");
+    showSqlFail(x);
     return;
   }
   showSqlWith(x, p->pWith);
@@ -1720,6 +1781,70 @@ static void showSqlSelect(ShowSql *x, const Select *p){
   x->pScope = scope.pUp;
 }
 
+#if defined(SQLITE_BUILDING_FOR_COMDB2)
+/* Finish the text of x: NULL if out of memory, or if strict and it failed */
+static char *showSqlFinish(ShowSql *x){
+  char *z = sqlite3_str_finish(x->pOut);
+  if( z && x->failed && (x->flags & SELECT2SQL_STRICT) ){
+    sqlite3_free(z);
+    z = 0;
+  }
+  return z;
+}
+
+/*
+** Return SQL text that has (approximately) the meaning of the Select object p,
+** obtained from sqlite3_malloc(), or NULL if out of memory.  The caller frees
+** it with sqlite3_free().  See the comment above for limitations.
+**
+** flags are SELECT2SQL_*: with SELECT2SQL_STRICT, anything not understood
+** returns NULL rather than show as <...>.  xVar, if not NULL, shows each bound
+** parameter; it returns nonzero to fail the conversion.
+*/
+char *sqlite3SelectToSql(const Select *p, int flags, Select2SqlVar xVar, void *pVarArg){
+  ShowSql x;
+  memset(&x, 0, sizeof(x));
+  x.pOut = sqlite3_str_new(0);
+  x.flags = flags;
+  x.xVar = xVar;
+  x.pVarArg = pVarArg;
+  if( p && (flags & SELECT2SQL_NO_TAIL) ){
+    /* the caller adds its own ORDER BY and LIMIT */
+    showSqlWith(&x, p->pWith);
+    showSqlTerms(&x, p, p);
+  }else{
+    showSqlSelect(&x, p);
+  }
+  return showSqlFinish(&x);
+}
+
+/*
+** Return SQL text for the expression pExpr, resolved within the FROM clause
+** of pScope (may be NULL), as sqlite3SelectToSql() shows it.
+*/
+char *sqlite3ExprToSql(const Select *pScope, const Expr *pExpr, int flags,
+                       Select2SqlVar xVar, void *pVarArg){
+  ShowSql x;
+  ShowSqlScope scope;
+  memset(&x, 0, sizeof(x));
+  x.pOut = sqlite3_str_new(0);
+  x.flags = flags;
+  x.xVar = xVar;
+  x.pVarArg = pVarArg;
+  if( pScope ){
+    scope.pSrc = pScope->pSrc;
+    scope.pUp = 0;
+    x.pScope = &scope;
+  }
+  showSqlExpr(&x, pExpr, 0);
+  return showSqlFinish(&x);
+}
+
+/* SQL text for the Select object p, for debugging; see sqlite3SelectToSql() */
+char *sqlite3ShowSelectAsSql(const Select *p){
+  return sqlite3SelectToSql(p, 0, 0, 0);
+}
+#else /* defined(SQLITE_BUILDING_FOR_COMDB2) */
 /*
 ** Print on standard output SQL text that has (approximately) the meaning of
 ** the Select object p.  See the comment above for limitations.
@@ -1736,6 +1861,7 @@ void sqlite3ShowSelectAsSql(const Select *p){
   fflush(stdout);
   sqlite3_free(z);
 }
+#endif /* defined(SQLITE_BUILDING_FOR_COMDB2) */
 /* End of sqlite3ShowSelectAsSql()
 ******************************************************************************/
 
