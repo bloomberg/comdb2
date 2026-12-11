@@ -3321,6 +3321,7 @@ struct Parse {
   ast_t *ast;
   int preserve_update;    /* statement replacement, preserve flags */
   u8 readsView;           /* statement reads a view (or time partition) */
+  u8 noStmtCache;         /* could run in parallel, but not this time: do not cache */
 #endif /* defined(SQLITE_BUILDING_FOR_COMDB2) */
 
   /**************************************************************************

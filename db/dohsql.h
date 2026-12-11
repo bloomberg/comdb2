@@ -116,6 +116,9 @@ void dohsql_signal_done(struct sqlclntstate *clnt);
  * sqlite worker engine
  *
  */
+/* the legacy dohsql converter keeps DISTINCT and inner natural joins */
+extern int gbl_dohsql_legacy_fixes;
+
 struct params_info *dohsql_params_append(struct params_info **pparams,
                                          const char *name, int index);
 

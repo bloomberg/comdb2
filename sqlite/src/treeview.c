@@ -1433,8 +1433,7 @@ static void showSqlExprList(ShowSql *x, const ExprList *pList, int flags){
     /* name the column as generateColumnNames() would: an expression, not a
     ** column reference, by its original text */
     else if( (flags & SHOWSQL_ALIAS)!=0 && (x->flags & SELECT2SQL_SPAN_ALIAS)!=0
-     && pItem->zName==0 && pItem->zSpan
-     && sqlite3ExprSkipCollate(pItem->pExpr)->op!=TK_COLUMN
+     && pItem->zName==0 && pItem->zSpan && pItem->pExpr->op!=TK_COLUMN
     ){
       sqlite3_str_appendall(p, " AS ");
       showSqlId(p, pItem->zSpan);

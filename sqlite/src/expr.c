@@ -6547,7 +6547,10 @@ default_prec:
                     pExpr->x.pList->a[0].pExpr, atRuntime, pParamsOut,
                     srcs);
             if (arguments) {
-                char *ret = sqlite3_mprintf("count(%s)", arguments);
+                /* dohsql_legacy_fixes: keep count(DISTINCT x) distinct */
+                char *ret = sqlite3_mprintf("count(%s%s)",
+                        (gbl_dohsql_legacy_fixes && ExprHasProperty(pExpr, EP_Distinct)) ? "DiSTiNCT " : "",
+                        arguments);
                 sqlite3_free(arguments);
                 return ret;
             }
