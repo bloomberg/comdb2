@@ -1,0 +1,67 @@
+#!/usr/bin/env bash
+bash -n "$0" || exit 1
+
+# The election winner must not sit in its phase-2 wait until the election times out: the
+# upgrade that ends phase 2 needs the bdb writelock, and the elect thread holds the readlock.
+# Voters must stop waiting on a winner that died.
+
+. ${TESTSROOTDIR}/tools/cluster_utils.sh
+. ${TESTSROOTDIR}/tools/runit_common.sh
+
+[[ -z "$CLUSTER" ]] && failexit "This test requires a cluster"
+
+metric() { $CDB2SQL_EXE $CDB2_OPTIONS --tabs $DBNAME --host $1 "select value from comdb2_metrics where name='$2'"; }
+
+turns=8
+slow_ms=1500   # vote2s are delayed 1s, so a winner that isn't stuck finishes in just over 1s
+slow=0
+measured=0
+for ((t = 1; t <= turns; t++)); do
+    declare -A before=()
+    for node in $CLUSTER; do
+        before[$node]=$(metric $node election_count)
+    done
+    downgrade_master || failexit "downgrade $t failed"
+    master=$(get_master_and_fail_if_not_found) || failexit "no master after turn $t"
+    count=$(metric $master election_count)
+    ms=$(metric $master last_election_ms)
+    if [[ "$count" == "${before[$master]}" ]]; then
+        echo "turn $t: $master won without an election of its own"
+        continue
+    fi
+    measured=$((measured + 1))
+    echo "turn $t: $master won in ${ms}ms"
+    ((ms >= slow_ms)) && slow=$((slow + 1))
+done
+
+((measured > 0)) || failexit "no turn measured a winner's election"
+# A lost round legitimately costs a full timeout; a stuck winner costs one on most turns
+((slow <= 1)) || failexit "$slow of $measured winners took ${slow_ms}ms or more"
+
+# A winner that dies before upgrading: voters waiting on it must notice the lost connection
+# and re-elect, not sit out the 5-6s election timeout first.
+master=$(get_master_and_fail_if_not_found) || failexit "no master"
+for node in $CLUSTER; do
+    [[ $node != $master ]] && doomed=$node && break
+done
+survivor=$master
+$CDB2SQL_EXE $CDB2_OPTIONS $DBNAME --host $doomed "put tunable 'elect_priority_bias' 100" || failexit "can't bias $doomed"
+$CDB2SQL_EXE $CDB2_OPTIONS $DBNAME --host $doomed "put tunable 'debug_elect_exit_on_win' 1" || failexit "can't arm $doomed"
+start=$(date +%s%3N)
+$CDB2SQL_EXE $CDB2_OPTIONS $DBNAME --host $master "exec procedure sys.cmd.send('downgrade')"
+newmaster=""
+for ((i = 0; i < 300; i++)); do
+    newmaster=$($CDB2SQL_EXE $CDB2_OPTIONS --tabs $DBNAME --host $survivor "select host from comdb2_cluster where is_master='Y'" 2>/dev/null)
+    [[ -n "$newmaster" && "$newmaster" != "$doomed" ]] && break
+    newmaster=""
+    sleep 0.1
+done
+elapsed=$(($(date +%s%3N) - start))
+grep -q "debug_elect_exit_on_win, exiting" $TESTDIR/logs/$DBNAME.$doomed.db || failexit "$doomed never won, so it never died"
+[[ -n "$newmaster" ]] || failexit "no new master after $doomed died"
+echo "winner $doomed died; $newmaster elected after ${elapsed}ms"
+kill_restart_node $doomed 0
+wait_for_cluster
+((elapsed < 6000)) || failexit "re-election after a dead winner took ${elapsed}ms"
+
+echo "Success"

@@ -8876,6 +8876,16 @@ static int sqlite3LockStmtTables_int(sqlite3_stmt *pStmt, int after_recovery)
         dups = 1;
         prev = iTable;
 
+        /* Recovery holds no schema lock: lock the table by name before finding it, or a schema
+         * change finishing in between could free the dbtable we found */
+        const char *tblname;
+        if (after_recovery && (tblname = get_sqlite_tblname(thd, iTable)) &&
+            (rc = bdb_lock_tablename_read_fromlid(thedb->bdb_env, tblname,
+                                                  bdb_get_lid_from_cursortran(clnt->dbtran.cursor_tran))) != 0) {
+            logmsg(LOGMSG_ERROR, "%s lock %s returns %d\n", __func__, tblname, rc);
+            return rc;
+        }
+
         db = get_sqlite_db(thd, iTable, NULL);
 
         if (!db) {
@@ -11029,7 +11039,9 @@ retry:
 
     /* check if we have table locks that were dropped during recovery */
     rc = 0;
-    if (clnt->recover_ddlk) {
+    if (flags & CURTRAN_NO_RELOCK) {
+        /* nothing to re-take */
+    } else if (clnt->recover_ddlk) {
         rc = clnt->recover_ddlk(clnt);
     } else if (clnt->dbtran.pStmt) {
         rc = sqlite3LockStmtTablesRecover(clnt->dbtran.pStmt);
@@ -11210,11 +11222,19 @@ static void unlock_bdb_cursors(struct sql_thread *thd, bdb_cursor_ifn_t *bdbcur,
 /* BIG NOTE:
    carefull about double calling this function
  */
-static int recover_deadlock_flags_int(bdb_state_type *bdb_state,
-                                      struct sqlclntstate *clnt,
-                                      bdb_cursor_ifn_t *bdbcur, int sleepms,
-                                      const char *func, int line,
-                                      uint32_t flags)
+/* A caller's wait, run with the locks released in place of the backoff sleep */
+struct rdlk_wait {
+    int (*fn)(void *);
+    void *arg;
+    int rc;
+    int ran;
+    int report_fail; /* the caller keeps running after the wait, so must see a failed re-take */
+    int relock;      /* re-take table locks: a stored procedure's statements and queue outlive its commit */
+    int64_t wait_us; /* time in fn, kept out of the lock-recovery totals */
+};
+
+static int recover_deadlock_flags_int(bdb_state_type *bdb_state, struct sqlclntstate *clnt, bdb_cursor_ifn_t *bdbcur,
+                                      int sleepms, const char *func, int line, uint32_t flags, struct rdlk_wait *w)
 {
     struct sql_thread *thd = pthread_getspecific(query_info_key);
     if (!thd) return -1; /* Not an SQL thread */
@@ -11237,7 +11257,9 @@ static int recover_deadlock_flags_int(bdb_state_type *bdb_state,
         return clnt->recover_deadlock_rcode;
     }
 
-    clnt->deadlock_recovered++;
+    /* A wait isn't a deadlock: don't count it, or later backoffs (scaled by this) grow */
+    if (!w)
+        clnt->deadlock_recovered++;
 
     /*
      * BIG NOTE: if there is no cursor tran, do not get one here!
@@ -11264,7 +11286,8 @@ static int recover_deadlock_flags_int(bdb_state_type *bdb_state,
         logmsg(LOGMSG_INFO, "THD %p:recover_deadlock\n", (void *)pthread_self());
 
     /* increment global counter */
-    gbl_sql_deadlock_reconstructions++;
+    if (!w)
+        gbl_sql_deadlock_reconstructions++;
 
     /* Read while we still hold our table locks: a reload cannot be running */
     int32_t reload_gen = comdb2_reload_schemas_gen();
@@ -11355,7 +11378,12 @@ static int recover_deadlock_flags_int(bdb_state_type *bdb_state,
     /* Deliberate backoff, not contention -- tracked separately so it cannot be
        mistaken for time spent waiting to get the locks back. */
     rdlk_t = rdlk_now();
-    if (debug_switch_poll_on_lock_desired()) {
+    if (w) {
+        w->rc = w->fn(w->arg);
+        w->ran = 1;
+        if (rdlk_t)
+            w->wait_us = rdlk_now() - rdlk_t;
+    } else if (debug_switch_poll_on_lock_desired()) {
         if (bdb_lock_desired(thedb->bdb_env)) {
             while (bdb_lock_desired(thedb->bdb_env)) {
                 poll(NULL, 0, 10);
@@ -11374,7 +11402,8 @@ static int recover_deadlock_flags_int(bdb_state_type *bdb_state,
         if (sleepms > 0)
             poll(NULL, 0, sleepms);
     }
-    rdlk_add2(&gbl_rdlk_sleep_us, &clnt->rdlk_sleep_us, rdlk_t);
+    if (!w)
+        rdlk_add2(&gbl_rdlk_sleep_us, &clnt->rdlk_sleep_us, rdlk_t);
 
     /* Fake generation-changed failure */
     if (force_fail) {
@@ -11387,7 +11416,8 @@ static int recover_deadlock_flags_int(bdb_state_type *bdb_state,
     } else {
         /* This is the "waiting to get the locks back" number. */
         rdlk_t = rdlk_now();
-        rc = get_curtran_flags(thedb->bdb_env, clnt, curtran_flags);
+        /* A commit frees the curtran's table locks before waiting; only a stored procedure needs them back */
+        rc = get_curtran_flags(thedb->bdb_env, clnt, curtran_flags | ((w && !w->relock) ? CURTRAN_NO_RELOCK : 0));
         rdlk_add2(&gbl_rdlk_reacquire_us, &clnt->rdlk_reacquire_us, rdlk_t);
     }
 
@@ -11433,7 +11463,9 @@ static int recover_deadlock_flags_int(bdb_state_type *bdb_state,
             rc = ERR_RECOVER_DEADLOCK;
             logmsg(LOGMSG_ERROR, "%s: fail to open a new curtran, rc=%d\n", __func__, rc);
         }
-        if (clnt->recover_ddlk_fail) {
+        if (w && !w->report_fail) {
+            /* nothing runs after this commit: the master's reply decides */
+        } else if (clnt->recover_ddlk_fail) {
             clnt->recover_ddlk_fail(clnt, err);
         } else if (clnt->dbtran.pStmt) {
             struct Vdbe *vdbe = (struct Vdbe *)clnt->dbtran.pStmt;
@@ -11532,17 +11564,19 @@ int recover_deadlock_simple(bdb_state_type *bdb_state)
     return recover_deadlock(bdb_state, thd->clnt, NULL, 0);
 }
 
-int recover_deadlock_flags(bdb_state_type *bdb_state, struct sqlclntstate *clnt,
-                           bdb_cursor_ifn_t *bdbcur, int sleepms,
-                           const char *func, int line, uint32_t flags)
+static int recover_deadlock_flags_w(bdb_state_type *bdb_state, struct sqlclntstate *clnt, bdb_cursor_ifn_t *bdbcur,
+                                    int sleepms, const char *func, int line, uint32_t flags, struct rdlk_wait *w)
 {
     /* Total for every recover_deadlock caller, whatever return path it takes.
        Disjoint from gbl_sync_dta_us, which is charged before this in
        release_locks_int. */
     int64_t rdlk_start = rdlk_now();
-    int rc = clnt->recover_deadlock_rcode = recover_deadlock_flags_int(bdb_state, clnt, bdbcur, sleepms, func, line, flags);
+    int rc = clnt->recover_deadlock_rcode =
+        recover_deadlock_flags_int(bdb_state, clnt, bdbcur, sleepms, func, line, flags, w);
     if (gbl_lock_instrumentation)
         ATOMIC_ADD64(gbl_rdlk_count, 1);
+    if (w)
+        rdlk_start += w->wait_us; /* charge the release and re-take, not the caller's wait */
     rdlk_add2(&gbl_rdlk_total_us, &clnt->rdlk_total_us, rdlk_start);
     if (rc != 0) {
         put_curtran_flags(thedb->bdb_env, clnt, CURTRAN_RECOVERY);
@@ -11563,6 +11597,33 @@ int recover_deadlock_flags(bdb_state_type *bdb_state, struct sqlclntstate *clnt,
         clnt->recover_deadlock_stack[0] = '\0';
 #endif
     }
+    return rc;
+}
+
+int recover_deadlock_flags(bdb_state_type *bdb_state, struct sqlclntstate *clnt, bdb_cursor_ifn_t *bdbcur, int sleepms,
+                           const char *func, int line, uint32_t flags)
+{
+    return recover_deadlock_flags_w(bdb_state, clnt, bdbcur, sleepms, func, line, flags, NULL);
+}
+
+/* Run fn with this thread's curtran and bdb readlock released, then take them back.  *fnrc gets fn's
+ * result; returns the re-acquire rc.  With nothing to release, fn just runs. */
+int recover_deadlock_wait(bdb_state_type *bdb_state, struct sqlclntstate *clnt, int (*fn)(void *), void *arg, int *fnrc,
+                          const char *func, int line)
+{
+    /* Chunked transactions re-lock (and re-check versions) at their next chunk themselves */
+    struct rdlk_wait w = {.fn = fn,
+                          .arg = arg,
+                          .report_fail = clnt->recover_ddlk != NULL || clnt->dbtran.maxchunksize > 0,
+                          .relock = clnt->recover_ddlk != NULL};
+    int rc = 0;
+
+    if (pthread_getspecific(query_info_key) && clnt->dbtran.cursor_tran && !clnt->recover_deadlock_rcode)
+        rc = recover_deadlock_flags_w(bdb_state, clnt, NULL, 0, func, line, 0, &w);
+    *fnrc = w.ran ? w.rc : fn(arg);
+    /* A plain commit is decided by the master: don't leave a failed re-take to fail the rest of the statement */
+    if (rc && !w.report_fail)
+        clnt->recover_deadlock_rcode = 0;
     return rc;
 }
 
