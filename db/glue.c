@@ -99,6 +99,7 @@
 #include <bbhrtime.h>
 #include <sqllogfill.h>
 #include <disttxn.h>
+#include "sqlinterfaces.h"
 
 int (*comdb2_ipc_master_set)(char *host) = 0;
 
@@ -3069,6 +3070,39 @@ void thedb_set_master(char *master)
     Pthread_mutex_unlock(&new_master_lk);
 }
 
+/* A query that reads sqlite_master makes this node's sql engine re-read the schema if it
+ * changed since the engine last ran.  That parse sets each dbtable->ix_blob exactly (see
+ * comdb2_ix_blob_parsed()); until then, writes load old blobs that may not be needed (see
+ * dbtable_ix_needs_blobs()).  Re-reading on the master ends that early.  Nothing waits on it. */
+int gbl_debug_new_master_reparse_delay_ms;
+
+static void *reparse_schema_thd(void *unused)
+{
+    comdb2_name_thread(__func__);
+    if (gbl_debug_new_master_reparse_delay_ms)
+        poll(NULL, 0, gbl_debug_new_master_reparse_delay_ms);
+    bdb_thread_event(thedb->bdb_env, BDBTHR_EVENT_START);
+    struct sqlclntstate clnt;
+    start_internal_sql_clnt_named(&clnt, 1, "internal_reparse_schema");
+    clnt.admin = 1;
+    clnt.skip_eventlog = 1;
+    if (run_internal_sql_clnt(&clnt, "select 1 from sqlite_master limit 1"))
+        logmsg(LOGMSG_WARN, "%s: schema re-read failed, writes load old blobs until the next one\n", __func__);
+    end_internal_sql_clnt(&clnt);
+    bdb_thread_event(thedb->bdb_env, BDBTHR_EVENT_DONE);
+    return NULL;
+}
+
+/* For a new master, or a table rebuilt without a syntax check (bulk import, schema change
+ * backout). */
+void reparse_schema_on_master(void)
+{
+    if (!gbl_ready || thedb->master != gbl_myhostname)
+        return;
+    pthread_t tid;
+    Pthread_create(&tid, &gbl_pthread_attr_detached, reparse_schema_thd, NULL);
+}
+
 static void new_master_callback_int(void *bdb_handle, int assert_sc_clear)
 {
     char *host;
@@ -3100,6 +3134,7 @@ static void new_master_callback_int(void *bdb_handle, int assert_sc_clear)
             }
             load_auto_analyze_counters();
             XCHANGE32(gbl_trigger_timepart, 1);
+            reparse_schema_on_master();
         }
         ctrace("I AM NEW MASTER NODE %s\n", host);
         gbl_master_changed_oldfiles = 1;

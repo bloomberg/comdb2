@@ -6499,6 +6499,7 @@ int reload_db_tran(dbtable *db, tran_type *tran)
     update_dbstore(db);
     create_sqlmaster_records(tran);
     create_sqlite_master();
+    reparse_schema_on_master(); /* load_new_ondisk() left ix_blob unknown */
     return 0;
 }
 

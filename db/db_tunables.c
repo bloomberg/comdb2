@@ -694,6 +694,7 @@ extern int gbl_partition_sc_reorder;
 extern int gbl_retro_tpt;
 extern int gbl_retro_tpt_verbose;
 extern int gbl_retro_tpt_start;
+extern int gbl_debug_new_master_reparse_delay_ms;
 extern int gbl_debug_retro_resume_fail_shard;
 extern int gbl_debug_sc_seed_read_error;
 extern int gbl_debug_scabort_cancel_delay_ms;

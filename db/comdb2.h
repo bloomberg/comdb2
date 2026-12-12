@@ -644,10 +644,8 @@ typedef struct dbtable {
 
     int numblobs;
 
-    /* we do not necessarily have as many sql indexes as there are comdb2
-     * indexes - only indexes free of <DESCEND> can be advertised to sqlite.
-     * this for some values of n, ixsql[n] might be NULL.  nsqlix is the count
-     * of indexes that are exposed to sqlite. */
+    /* ixsql[n] is the sqlite CREATE INDEX for comdb2 index n, NULL if the
+     * index has no columns.  nsqlix is the count of indexes exposed to sqlite. */
     struct schema *schema;
     struct schema **ixschema;
     char *sql;
@@ -795,8 +793,10 @@ typedef struct dbtable {
     unsigned has_datacopy_ix : 1; /* set to 1 if we have datacopy indexes */
     unsigned ix_partial : 1;      /* set to 1 if we have partial indexes */
     unsigned ix_expr : 1;         /* set to 1 if we have indexes on expressions */
-    unsigned ix_blob : 1;         /* set to 1 if blobs are involved in indexes */
     unsigned ix_func : 1;         /* set to 1 if sfuncs are involved in indexes */
+    /* Atomic, not bitfields: sql threads parsing the schema set them concurrently */
+    int32_t ix_blob;       /* set to 1 if blobs are involved in indexes */
+    int32_t ix_blob_known; /* ix_blob is exact, see dbtable_ix_needs_blobs() */
 
     char ** lua_sfuncs;           /* The lua scalar functions used by indexes in this table*/
     int num_lua_sfuncs;           /* The number of lua scalar functions used by indexes in this table*/
@@ -2796,6 +2796,8 @@ const char *get_sqlite_tblname(struct sql_thread *thd, int iTable);
 int schema_var_size(struct schema *sc);
 int handle_ireq(struct ireq *iq);
 int toblock(struct ireq *iq);
+void reparse_schema_on_master(void);
+int dbtable_ix_needs_blobs(const struct dbtable *db);
 int to_sorese_init(struct ireq *iq);
 int to_sorese(struct ireq *iq);
 void count_table_in_thread(const char *table);

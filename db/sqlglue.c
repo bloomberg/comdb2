@@ -2504,6 +2504,9 @@ int sql_syntax_check(struct ireq *iq, struct dbtable *db)
     got_curtran = 1;
 
     if ((rc = sqlite3_exec(hndl, clnt.sql, NULL, NULL, &err)) == 0) {
+        /* every index parsed: ix_blob is exact.  A skipped check leaves it unknown */
+        ATOMIC_STORE32_REL(db->ix_blob, db->schema->ix_blob);
+        ATOMIC_STORE32_REL(db->ix_blob_known, db->nsqlix == db->nix);
         if ((resolve_rc = resolve_sfuncs_for_table(hndl, db) != 0)) {
             logmsg(LOGMSG_ERROR, "%s: resolve_sfuncs_for_table failed with rc=%d\n", __func__, resolve_rc);
         }
@@ -12633,7 +12636,7 @@ int is_comdb2_index_expression(const char *dbname)
     return 0;
 }
 
-int is_comdb2_index_blob(const char *dbname, int icol)
+int is_comdb2_index_blob(const char *dbname, int icol, int datacopy)
 {
     struct sql_thread *thd = pthread_getspecific(query_info_key);
     struct sqlclntstate *clnt = thd->clnt;
@@ -12657,14 +12660,48 @@ int is_comdb2_index_blob(const char *dbname, int icol)
         case SERVER_BLOB2:
         case CLIENT_VUTF8:
         case SERVER_VUTF8:
-            /* mark ix_blob 1 in schema */
-            schema->ix_blob = 1;
+            /* A datacopy column needs its blob only to build a new table's
+             * datacopy, so it counts only in a syntax check of the new schema */
+            if (datacopy && !(sm && sm->sc))
+                return 0;
+            /* mark ix_blob 1 in schema; atomic, as sql threads may parse at once */
+            if (!ATOMIC_LOAD32(schema->ix_blob))
+                ATOMIC_STORE32_REL(schema->ix_blob, 1);
+            /* Resolving the live table, as every node's sql engines do after
+             * a start or a schema change: the master needs the flag too. */
+            if (db && schema == db->schema && !ATOMIC_LOAD32(db->ix_blob))
+                ATOMIC_STORE32_REL(db->ix_blob, 1);
             return 1;
         default:
             return 0;
         }
     }
     return 0;
+}
+
+/* sqlite parsed nIdx indexes of table zName from the live schema.  If that is all of them,
+ * the parse has set the table's ix_blob wherever an index reads a blob: it is exact now. */
+void comdb2_ix_blob_parsed(const char *zName, int nIdx)
+{
+    struct sql_thread *thd = pthread_getspecific(query_info_key);
+    /* schema_mems: a syntax check, which parses a new schema under the live table's name */
+    if (!have_schema_lock() || !thd || (thd->clnt && thd->clnt->schema_mems))
+        return;
+    struct dbtable *db = get_dbtable_by_name(zName);
+    if (db && nIdx == db->nix && !ATOMIC_LOAD32(db->ix_blob_known))
+        ATOMIC_STORE32_REL(db->ix_blob_known, 1);
+}
+
+/* Load old blobs before forming this table's index keys?  Until this node has parsed the
+ * table's indexes, ix_blob may still be 0 when an index needs a blob, so assume any expression,
+ * partial or datacopy index could need one: an unneeded blob costs a read, a missing one a wrong
+ * key.  A 1 already found by a parse is kept either way. */
+int dbtable_ix_needs_blobs(const struct dbtable *db)
+{
+    if (ATOMIC_LOAD32_ACQ(db->ix_blob_known))
+        return ATOMIC_LOAD32(db->ix_blob);
+    return ATOMIC_LOAD32(db->ix_blob) ||
+           ((db->ix_expr || db->ix_partial || db->has_datacopy_ix) && db->schema->numblobs > 0);
 }
 
 void comdb2SetWriteFlag(int wrflag)
@@ -14138,7 +14175,7 @@ unsigned long long verify_indexes(struct dbtable *db, uint8_t *rec,
         return -1ULL;
     }
 
-    if (db->ix_blob && !blobs) {
+    if (ATOMIC_LOAD32(db->ix_blob) && !blobs) {
         logmsg(LOGMSG_ERROR, "%s: invalid input, no blobs\n", __func__);
         return -1ULL;
     }

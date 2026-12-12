@@ -2831,7 +2831,7 @@ static int live_sc_redo_delete(struct convert_record_data *data, DB_LOGC *logc,
 
     brecs.genid = rec->genid;
     pbrecs = hash_find(data->blob_hash, &brecs);
-    if (pbrecs && data->to->ix_blob) {
+    if (pbrecs && dbtable_ix_needs_blobs(data->to)) {
         rc = reconstruct_blob_records(data, logc, pbrecs, logdta);
         if (rc) {
             logmsg(LOGMSG_ERROR,

@@ -106,11 +106,26 @@ int do_fastinit(struct ireq *iq, struct schema_change_type *s, tran_type *tran)
         local_lock = 1;
         wrlock_schema_lk();
     }
+
+    /* sets newdb->schema->ix_blob, see do_alter_table_newdb(); needs the
+     * schema lock, it reads the views and lua functions */
+    if (sql_syntax_check(iq, newdb)) {
+        if (local_lock)
+            unlock_schema_lk();
+        cleanup_newdb(newdb);
+        s->newdb = NULL;
+        sc_errf(s, "Sqlite syntax check failed\n");
+        change_schemas_recover(s->tablename);
+        return SC_INTERNAL_ERROR;
+    }
+    newdb->ix_blob = newdb->schema->ix_blob;
+
     rc = open_temp_newdb_resume(newdb, 0, NULL);
     if (local_lock)
         unlock_schema_lk();
     if (rc) {
         cleanup_newdb(newdb);
+        s->newdb = NULL;
         sc_errf(s, "failed opening new db\n");
         change_schemas_recover(s->tablename);
         return -1;
