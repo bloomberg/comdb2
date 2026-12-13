@@ -14092,8 +14092,7 @@ int verify_indexes_column_value(struct sqlclntstate *clnt, sqlite3_stmt *stmt, v
     return 0;
 }
 
-static int run_verify_indexes_query(char *sql, struct schema *sc, Mem *min,
-                                     Mem *mout, int *exist)
+static int run_verify_indexes_query(char *sql, struct schema *sc, Mem *min, Mem *mout, int *exist, const char *tzname)
 {
     struct schema_mem sm;
     sm.sc = sc;
@@ -14107,6 +14106,9 @@ static int run_verify_indexes_query(char *sql, struct schema *sc, Mem *min,
     clnt.verify_indexes = 1;
     clnt.admin = gbl_force_writesql;
     clnt.schema_mems = &sm;
+    /* CAST(@d AS datetime) in the row CTE gives d the query's timezone */
+    if (tzname)
+        strncpy0(clnt.tzname, tzname, sizeof(clnt.tzname));
 
     int rc = dispatch_sql_query(&clnt);
 
@@ -14116,6 +14118,51 @@ static int run_verify_indexes_query(char *sql, struct schema *sc, Mem *min,
     end_internal_sql_clnt(&clnt);
 
     return rc;
+}
+
+/* SQL type for a row column (as declared to sqlite by sqltype()), or NULL to leave it
+ * without one. Values here are already in the column's storage class, so the CAST changes
+ * no value; it only makes comparisons convert like they do on the table itself (e.g. text
+ * column '3' < 5 compares as text). Decimals stay uncast: decimal-to-decimal CAST fails. */
+static const char *row_cte_column_type(struct field *f, char *buf, int len)
+{
+    switch (f->type) {
+    case SERVER_BINT:
+    case SERVER_UINT:
+    case SERVER_BREAL:
+    case SERVER_BCSTR:
+    case SERVER_VUTF8:
+    case SERVER_DATETIME:
+    case SERVER_DATETIMEUS:
+    case SERVER_INTVYM:
+    case SERVER_INTVDS:
+    case SERVER_INTVDSUS:
+        return sqltype(f, buf, len);
+    default:
+        return NULL;
+    }
+}
+
+/* Clear sql and start it with the row as a one-row CTE named tblname */
+static void build_row_cte(strbuf *sql, const struct schema *sc, const char *tblname)
+{
+    int i;
+    strbuf_clear(sql);
+    strbuf_appendf(sql, "WITH \"%s\"(", tblname);
+    for (i = 0; i < sc->nmembers; i++) {
+        strbuf_appendf(sql, "%s\"%s\"", i ? ", " : "", sc->member[i].name);
+    }
+    strbuf_append(sql, ") AS (SELECT ");
+    for (i = 0; i < sc->nmembers; i++) {
+        struct field *f = &sc->member[i];
+        char typebuf[32];
+        const char *type = row_cte_column_type(f, typebuf, sizeof(typebuf));
+        if (type)
+            strbuf_appendf(sql, "%sCAST(@%s AS %s)", i ? ", " : "", f->name, type);
+        else
+            strbuf_appendf(sql, "%s@%s", i ? ", " : "", f->name);
+    }
+    strbuf_append(sql, ")");
 }
 
 unsigned long long verify_indexes(struct dbtable *db, uint8_t *rec,
@@ -14177,22 +14224,10 @@ unsigned long long verify_indexes(struct dbtable *db, uint8_t *rec,
             dirty_keys |= (1ULL << ixnum);
         else {
             int exist = 0;
-            strbuf_clear(sql);
-            strbuf_appendf(sql, "WITH \"%s\"(\"%s\"",
-                           is_alter ? temp_newdb_name : db->tablename,
-                           sc->member[0].name);
-            for (i = 1; i < sc->nmembers; i++) {
-                strbuf_appendf(sql, ", \"%s\"", sc->member[i].name);
-            }
-            strbuf_appendf(sql, ") AS (SELECT @%s", sc->member[0].name);
-            for (i = 1; i < sc->nmembers; i++) {
-                strbuf_appendf(sql, ", @%s", sc->member[i].name);
-            }
-            strbuf_appendf(sql, ") SELECT 1 FROM \"%s\" %s",
-                           is_alter ? temp_newdb_name : db->tablename,
+            build_row_cte(sql, sc, is_alter ? temp_newdb_name : db->tablename);
+            strbuf_appendf(sql, " SELECT 1 FROM \"%s\" %s", is_alter ? temp_newdb_name : db->tablename,
                            db->ixschema[ixnum]->where);
-            rc = run_verify_indexes_query((char *)strbuf_buf(sql), sc, m, NULL,
-                                          &exist);
+            rc = run_verify_indexes_query((char *)strbuf_buf(sql), sc, m, NULL, &exist, NULL);
             if (rc) {
                 fprintf(stderr, "%s: failed to run internal query, rc %d\n",
                         __func__, rc);
@@ -14215,17 +14250,8 @@ done:
 static inline void build_indexes_expressions_query(strbuf *sql, const struct schema *sc, const char *tblname,
                                                    const char *expr)
 {
-    int i;
-    strbuf_clear(sql);
-    strbuf_appendf(sql, "WITH \"%s\"(\"%s\"", tblname, sc->member[0].name);
-    for (i = 1; i < sc->nmembers; i++) {
-        strbuf_appendf(sql, ", \"%s\"", sc->member[i].name);
-    }
-    strbuf_appendf(sql, ") AS (SELECT @%s", sc->member[0].name);
-    for (i = 1; i < sc->nmembers; i++) {
-        strbuf_appendf(sql, ", @%s", sc->member[i].name);
-    }
-    strbuf_appendf(sql, ") SELECT (%s) FROM \"%s\"", expr, tblname);
+    build_row_cte(sql, sc, tblname);
+    strbuf_appendf(sql, " SELECT (%s) FROM \"%s\"", expr, tblname);
 }
 
 char *indexes_expressions_unescape(char *expr)
@@ -14292,8 +14318,7 @@ int indexes_expressions_data(const struct dbtable *tbl, struct schema *sc, const
 
     build_indexes_expressions_query(sql, sc, "expridx_temp", f->name);
 
-    rc =
-        run_verify_indexes_query((char *)strbuf_buf(sql), sc, m, &mout, &exist);
+    rc = run_verify_indexes_query((char *)strbuf_buf(sql), sc, m, &mout, &exist, tzname);
     if (rc || !exist) {
         logmsg(LOGMSG_ERROR, "%s: failed to run internal query, rc %d\n",
                __func__, rc);

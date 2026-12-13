@@ -215,3 +215,122 @@ assert_eq "$out" "(id=31, id1=75, id2=15, is_active1=1, is_active2=1, day=6)" "T
 $r "INSERT OR REPLACE INTO t4(id, id1, is_active1, id2, is_active2, day) VALUES(31, 75, 1, 15, 1, 7)"
 out=$($r "SELECT * FROM t4" 2>&1)
 assert_eq "$out" "(id=31, id1=75, id2=15, is_active1=1, is_active2=1, day=7)" "Test 4.4: replace on primary and non-unique partial key"
+
+# =====================================================
+# Case 5: The master decides index membership with the same column types as a
+# normal insert (REBUILD and auto-increment tables use the master's evaluation)
+# =====================================================
+
+# --------- Test 5.1: text column compared to a number ---------
+
+$r "CREATE TABLE t5(c CSTRING(8), n INT)"
+$r "CREATE INDEX t5_c ON t5(n) WHERE c < 5"
+$r "INSERT INTO t5 VALUES('3', 1)"
+$r "REBUILD t5"
+$r "INSERT INTO t5 VALUES('3', 2)"
+out=$($r "SELECT n FROM t5 WHERE c < 5 AND n > 0 ORDER BY n" 2>&1)
+assert_eq "$out" "$(printf '(n=1)\n(n=2)')" "Test 5.1: rebuilt row stays in the partial index"
+out=$($r "DELETE FROM t5 WHERE n = 1" 2>&1)
+assert_eq "$out" "(rows deleted=1)" "Test 5.1: delete a rebuilt row"
+
+# --------- Test 5.2: int column compared to text ---------
+
+$r "CREATE TABLE t6(i INT, n INT)"
+$r "CREATE INDEX t6_i ON t6(n) WHERE i <> '5'"
+$r "INSERT INTO t6 VALUES(5, 1)"
+$r "REBUILD t6"
+out=$($r "SELECT n FROM t6 WHERE i <> '5' AND n > 0" 2>&1)
+assert_eq "$out" "" "Test 5.2: rebuilt row stays out of the partial index"
+
+# --------- Test 5.3: table with an auto-increment column ---------
+
+$r 'CREATE TABLE t7 {
+schema
+{
+    cstring  c[8]
+    longlong id   dbstore=nextsequence null=yes
+    int      n
+}
+keys
+{
+    dup "K" = n {where c < 5}
+}
+}'
+$r "INSERT INTO t7(c, n) VALUES('3', 1)"
+out=$($r "SELECT n FROM t7 WHERE c < 5 AND n > 0" 2>&1)
+assert_eq "$out" "(n=1)" "Test 5.3: row in the partial index of an auto-increment table"
+
+# --------- Test 5.4: index expression ---------
+
+$r "CREATE TABLE t8(c CSTRING(8), n INT)"
+$r "CREATE UNIQUE INDEX t8_e ON t8(CAST(c < n AS INT))"
+$r "INSERT INTO t8 VALUES('3', 5)"
+$r "REBUILD t8"
+out=$($r "INSERT INTO t8 VALUES('3', 6)" 2>&1) || true
+assert_eq "$out" "[INSERT INTO t8 VALUES('3', 6)] failed with rc 299 add key constraint duplicate key 'T8_E' on table 't8' index 0" "Test 5.4: rebuilt expression key matches a new one"
+
+# --------- Test 5.5: text column compared to an interval or datetime column ---------
+# Rows go in before the index, so the master decides their membership.
+
+$r "CREATE TABLE t9(c CSTRING(16), d INTERVALDS, n INT)"
+$r "INSERT INTO t9 VALUES('0 00:00:05', CAST(5 AS SEC), 1)"
+$r "CREATE INDEX t9_cd ON t9(n) WHERE c = d"
+out=$($r "SELECT n FROM t9 WHERE c = d AND n > 0" 2>&1)
+assert_eq "$out" "(n=1)" "Test 5.5: text = interval row in the partial index"
+out=$($r "DELETE FROM t9 WHERE n = 1" 2>&1)
+assert_eq "$out" "(rows deleted=1)" "Test 5.5: delete a text = interval row"
+
+$r "CREATE TABLE t10(c CSTRING(32), d DATETIME, n INT)"
+$r "INSERT INTO t10 VALUES('2024-01-01T000000 UTC', '2024-01-01T000000 UTC', 1)"
+$r "CREATE INDEX t10_cd ON t10(n) WHERE c = d"
+out=$($r "SELECT n FROM t10 WHERE c = d AND n > 0" 2>&1)
+assert_eq "$out" "(n=1)" "Test 5.5: text = datetime row in the partial index"
+out=$($r "DELETE FROM t10 WHERE n = 1" 2>&1)
+assert_eq "$out" "(rows deleted=1)" "Test 5.5: delete a text = datetime row"
+
+# --------- Test 5.6: 4-byte float column ---------
+
+$r "CREATE TABLE t11(f FLOAT, n INT)"
+$r "CREATE INDEX t11_f ON t11(n) WHERE f = 0.1"
+$r "INSERT INTO t11 VALUES(0.1, 1)"
+$r "REBUILD t11"
+out=$($r "SELECT n FROM t11 WHERE f = 0.1 AND n > 0" 2>&1)
+assert_eq "$out" "(n=1)" "Test 5.6: rebuilt float row stays in the partial index"
+out=$($r "DELETE FROM t11 WHERE n = 1" 2>&1)
+assert_eq "$out" "(rows deleted=1)" "Test 5.6: delete a rebuilt float row"
+
+# --------- Test 5.7: u_longlong column compared to text ---------
+
+$r 'CREATE TABLE t12 {
+schema
+{
+    u_longlong u
+    int        n
+}
+keys
+{
+    dup "K" = n {where u <> '"'"'5'"'"'}
+}
+}'
+$r "INSERT INTO t12 VALUES(5, 1)"
+$r "REBUILD t12"
+out=$($r "SELECT n FROM t12 WHERE u <> '5' AND n > 0" 2>&1)
+assert_eq "$out" "" "Test 5.7: rebuilt u_longlong row stays out of the partial index"
+
+# --------- Test 5.8: datetime expression key in a non-default timezone ---------
+# The auto-increment column makes the master compute the key in the session's timezone.
+
+$r 'CREATE TABLE t13 {
+schema
+{
+    longlong id dbstore=nextsequence null=yes
+    datetime d
+    int      n
+}
+keys
+{
+    dup "E" = (cstring[64])"CAST(d AS TEXT)"
+}
+}'
+out=$(printf "SET TIMEZONE UTC\nINSERT INTO t13(d, n) VALUES('2024-01-01T000000 UTC', 1)\nDELETE FROM t13 WHERE n = 1\n" | $r - 2>&1 | grep "DELETE\|^(rows deleted") || true
+assert_eq "$out" "$(printf '(rows deleted=1)\n[DELETE FROM t13 WHERE n = 1] rc 0')" "Test 5.8: delete a row keyed by a datetime expression in UTC"
