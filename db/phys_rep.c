@@ -59,6 +59,8 @@ typedef struct DB_Connection {
     } while (0)
 
 int gbl_physrep_debug = 0;
+/* The leader waits for its cluster to ack each applied commit; costs a round trip per commit */
+int gbl_physrep_wait_cluster_acks = 0;
 int gbl_physrep_reconnect_interval = 3600; // force re-registration every hour
 int gbl_physrep_reconnect_penalty = 0;
 int gbl_blocking_physrep = 1;
@@ -819,7 +821,7 @@ static LOG_INFO handle_record(cdb2_hndl_tp *repl_db, LOG_INFO prev_info)
         /* The systable returns the tagged on-disk rectype; is_commit() wants it bare */
         u_int32_t bare_rectype = (u_int32_t)*rectype;
         normalize_rectype(&bare_rectype);
-        if (is_commit(bare_rectype)) {
+        if (gbl_physrep_wait_cluster_acks && is_commit(bare_rectype)) {
             if (gbl_physrep_debug) {
                 physrep_logmsg(LOGMSG_USER, "%s:%d: Got commit record (lsn %d:%d), going to wait for other nodes to ack\n",
                                __func__, __LINE__, file, offset);
