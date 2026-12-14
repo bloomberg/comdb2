@@ -3322,6 +3322,7 @@ struct Parse {
   int preserve_update;    /* statement replacement, preserve flags */
   u8 readsView;           /* statement reads a view (or time partition) */
   u8 noStmtCache;         /* could run in parallel, but not this time: do not cache */
+  char *zShowSql;         /* SQLITE_PREPARE_SHOWSQL_ONLY: the SELECT, canonical, sqlite3_malloc()ed */
 #endif /* defined(SQLITE_BUILDING_FOR_COMDB2) */
 
   /**************************************************************************
@@ -4118,6 +4119,9 @@ char *sqlite3MAppendf(sqlite3*,char*,const char*,...);
 # define SELECT2SQL_NO_QUAL    0x04 /* columns without a table qualifier */
 # define SELECT2SQL_VIEW_NAMES 0x08 /* a view in a FROM clause by its name, not its expansion */
 # define SELECT2SQL_SPAN_ALIAS 0x10 /* an unaliased expression column AS its original text */
+# define SELECT2SQL_NO_ALIAS   0x20 /* no AS names for result columns */
+# define SELECT2SQL_ORDER_ORDINAL 0x40 /* an ORDER BY term naming a result column by its position */
+# define SELECT2SQL_CANONICAL  0x80 /* operators, inner joins and repeated WHERE terms in one form */
   char *sqlite3SelectToSql(const Select*, int flags, Select2SqlVar xVar, void *pVarArg);
   char *sqlite3ExprToSql(const Select *pScope, const Expr*, int flags, Select2SqlVar xVar,
                          void *pVarArg);

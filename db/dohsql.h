@@ -119,6 +119,10 @@ void dohsql_signal_done(struct sqlclntstate *clnt);
 /* the legacy dohsql converter keeps DISTINCT and inner natural joins */
 extern int gbl_dohsql_legacy_fixes;
 
+/* dohsql_select_to_sql_check: differences between the two converters, by kind */
+enum { DOHSQL_CHECK_PARALLEL, DOHSQL_CHECK_PARAMS, DOHSQL_CHECK_ORDER, DOHSQL_CHECK_SQL, DOHSQL_CHECK_NKINDS };
+extern int64_t gbl_dohsql_check_diffs[DOHSQL_CHECK_NKINDS];
+
 struct params_info *dohsql_params_append(struct params_info **pparams,
                                          const char *name, int index);
 

@@ -22,6 +22,7 @@
 #include "sql.h"
 #include "fdb_fend.h"
 #include "fdb_access.h"
+#include "comdb2_atomic.h"
 
 int gbl_dohast_disable = 0;
 int gbl_dohast_verbose = 0;
@@ -584,6 +585,134 @@ done:
     return select;
 }
 
+/*
+ * dohsql_select_to_sql_check: run the converter dohsql does not use too, and
+ * report how its sub-query differs.  1: whether it runs in parallel, its bound
+ * parameters and ORDER BY directions; 2: also the SQL, both texts parsed again
+ * and shown in a canonical form.
+ */
+int gbl_dohsql_select_to_sql_check = 0;
+int64_t gbl_dohsql_check_diffs[DOHSQL_CHECK_NKINDS]; /* by kind: parallel, params, order, sql */
+
+static const char *const check_kind_str[DOHSQL_CHECK_NKINDS] = {"parallel", "params", "order", "sql"};
+
+/* the SELECT of zSql, resolved and shown canonically (sqlite3_malloc()ed), or NULL */
+static char *canonical_sql(sqlite3 *db, const char *zSql)
+{
+    int wasPrepareOnly = (db->flags & SQLITE_PrepareOnly) != 0;
+    char *zErr = NULL, *zCanon = NULL;
+    Parse sParse;
+
+    db->flags |= SQLITE_PrepareOnly;
+    memset(&sParse, 0, sizeof(Parse));
+    sParse.db = db;
+    sParse.prepFlags = SQLITE_PREPARE_ONLY | SQLITE_PREPARE_SHOWSQL_ONLY;
+    if (sqlite3RunParser(&sParse, zSql, &zErr) == SQLITE_OK && sParse.nErr == 0) {
+        zCanon = sParse.zShowSql;
+        sParse.zShowSql = NULL;
+    }
+    sqlite3DbFree(db, zErr);
+    if (!wasPrepareOnly)
+        db->flags &= ~SQLITE_PrepareOnly;
+    if (sParse.pVdbe) {
+        sqlite3VdbeFinalize(sParse.pVdbe);
+        sParse.pVdbe = NULL;
+    }
+    sqlite3ParserReset(&sParse);
+    return zCanon;
+}
+
+/* same bound parameters, in any order */
+static int same_params(const struct params_info *a, const struct params_info *b)
+{
+    int na = a ? a->nparams : 0, nb = b ? b->nparams : 0;
+    if (na != nb)
+        return 0;
+    if (na == 0)
+        return 1;
+    char *used = calloc(nb, 1);
+    if (!used)
+        return 1; /* no memory to tell: not a difference */
+    int same = 1;
+    for (int i = 0; i < na && same; i++) {
+        int j;
+        for (j = 0; j < nb; j++) {
+            if (!used[j] && a->params[i].pos == b->params[j].pos &&
+                strcmp(a->params[i].name ? a->params[i].name : "", b->params[j].name ? b->params[j].name : "") == 0)
+                break;
+        }
+        if (j == nb)
+            same = 0;
+        else
+            used[j] = 1;
+    }
+    free(used);
+    return same;
+}
+
+static void check_report(int kind, const char *what, const char *mname, const char *msql, const char *sname,
+                         const char *ssql)
+{
+    static int64_t last_sec;
+    static int nlogged;
+    int64_t now = comdb2_time_epoch();
+
+    ATOMIC_ADD64(gbl_dohsql_check_diffs[kind], 1);
+    /* at most 10 a second */
+    if (now != last_sec) {
+        last_sec = now;
+        nlogged = 0;
+    }
+    if (nlogged++ >= 10)
+        return;
+    struct sql_thread *thd = pthread_getspecific(query_info_key);
+    logmsg(LOGMSG_WARN, "dohsql converter check: %s differs (%s): query \"%s\" %s \"%s\" %s \"%s\"\n",
+           check_kind_str[kind], what, (thd && thd->clnt && thd->clnt->sql) ? thd->clnt->sql : "", mname,
+           msql ? msql : "(not parallel)", sname, ssql ? ssql : "(not parallel)");
+}
+
+/* the sub-query node->sql of p was built by the converter dohsql uses; compare the other one's */
+static void check_converters(Vdbe *v, Select *p, Expr *extraRows, dohsql_node_t *node, int order_size,
+                             const int *order_dir, int is_union)
+{
+    const char *mname = gbl_dohsql_select_to_sql ? "select_to_sql" : "legacy";
+    const char *sname = gbl_dohsql_select_to_sql ? "legacy" : "select_to_sql";
+    struct params_info *sparams = NULL;
+    int s_order_size = 0;
+    int *s_order_dir = NULL;
+    char *ssql;
+
+    ssql = gbl_dohsql_select_to_sql
+               ? sqlite_struct_to_string(v, p, extraRows, &s_order_size, &s_order_dir, &sparams, is_union)
+               : select_to_sql(v, p, extraRows, &s_order_size, &s_order_dir, &sparams, is_union);
+
+    if (!node->sql != !ssql) {
+        check_report(DOHSQL_CHECK_PARALLEL, "in parallel with one converter only", mname, node->sql, sname, ssql);
+    } else if (node->sql) {
+        if (!same_params(node->params, sparams))
+            check_report(DOHSQL_CHECK_PARAMS, "bound parameters", mname, node->sql, sname, ssql);
+        if (p->pOrderBy && (order_size != s_order_size || !order_dir || !s_order_dir ||
+                            memcmp(order_dir, s_order_dir, order_size * sizeof(int)) != 0))
+            check_report(DOHSQL_CHECK_ORDER, "ORDER BY directions", mname, node->sql, sname, ssql);
+        if (gbl_dohsql_select_to_sql_check >= 2) {
+            char *mcanon = canonical_sql(v->db, node->sql);
+            char *scanon = canonical_sql(v->db, ssql);
+            if (!mcanon || !scanon || strcmp(mcanon, scanon) != 0)
+                check_report(DOHSQL_CHECK_SQL, !mcanon || !scanon ? "a sub-query does not parse" : "canonical SQL",
+                             mname, mcanon ? mcanon : node->sql, sname, scanon ? scanon : ssql);
+            sqlite3_free(mcanon);
+            sqlite3_free(scanon);
+        }
+    }
+
+    sqlite3_free(ssql);
+    if (sparams) {
+        free(sparams->params);
+        free(sparams);
+    }
+    free(s_order_dir);
+}
+
 struct ast_node {
     enum ast_type op;
     void *obj;
@@ -673,6 +802,8 @@ static dohsql_node_t *gen_oneselect(Vdbe *v, Select *p, Expr *extraRows,
     node->sql = gbl_dohsql_select_to_sql
                     ? select_to_sql(v, p, extraRows, order_size, order_dir, &node->params, is_union)
                     : sqlite_struct_to_string(v, p, extraRows, order_size, order_dir, &node->params, is_union);
+    if (gbl_dohsql_select_to_sql_check)
+        check_converters(v, p, extraRows, node, *order_size, *order_dir, is_union);
     p->pPrior = prior;
     p->pNext = next;
 
