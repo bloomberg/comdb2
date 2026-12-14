@@ -2979,6 +2979,10 @@ REGISTER_TUNABLE(
     "dohsql_select_to_sql",
     "Build parallel (dohsql) sub-queries with sqlite3SelectToSql() instead of the legacy converter (default: off)",
     TUNABLE_BOOLEAN, &gbl_dohsql_select_to_sql, 0, NULL, NULL, NULL, NULL);
+REGISTER_TUNABLE("dohsql_select_to_sql_check",
+                 "Run the dohsql sub-query converter not in use too, and log how its output differs: 1 parallel, "
+                 "parameters and ORDER BY; 2 also the SQL (default: 0)",
+                 TUNABLE_INTEGER, &gbl_dohsql_select_to_sql_check, 0, NULL, NULL, NULL, NULL);
 REGISTER_TUNABLE("dohsql_legacy_fixes",
                  "Fix the legacy dohsql sub-query converter: keep DISTINCT and count(DISTINCT x), and inner natural "
                  "joins (default: on)",

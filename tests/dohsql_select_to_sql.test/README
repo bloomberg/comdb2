@@ -12,3 +12,7 @@ names, and must not fail where the reference does not.  The legacy converter
 with its fixes must return the reference's rows; its column names differ.
 Differences of the unfixed legacy converter, and cases that only some
 converters run in parallel, are reported but do not fail the test.
+
+Then every case runs with dohsql_select_to_sql_check 2, each converter in turn
+checked against the other: the results must not change, and the converters
+must build the same bound parameters, ORDER BY directions and canonical SQL.
