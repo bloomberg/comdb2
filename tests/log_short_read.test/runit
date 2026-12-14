@@ -1,0 +1,75 @@
+#!/usr/bin/env bash
+bash -n "$0" || exit 1
+source ${TESTSROOTDIR}/tools/cluster_utils.sh
+a_dbn=$1
+
+# A log record body read that reads nothing must fail the get.  Taken as eof,
+# DB_NEXT would silently skip the rest of the file and carry on in the next.
+
+function failexit
+{
+    echo "FAILED: $1"
+    exit 1
+}
+
+master=$(get_master)
+
+function sql
+{
+    cdb2sql ${CDB2_OPTIONS} --tabs --host $master $a_dbn "$1"
+}
+
+function per_file
+{
+    sql "select lsnfile, count(*) from comdb2_transaction_logs group by lsnfile order by lsnfile"
+}
+
+function send
+{
+    sql "exec procedure sys.cmd.send('$1')" >/dev/null || failexit "send $1"
+}
+
+sql "create table t(i int, c char(300))" >/dev/null || failexit "create table"
+sql "insert into t select value, 'x' from generate_series(1, 1000)" >/dev/null || failexit "insert"
+
+send "pushlogs 4"
+deadline=$((SECONDS + 120))
+while [[ $(sql "select max(lsnfile) from comdb2_transaction_logs") -lt 4 ]]; do
+    [[ $SECONDS -lt $deadline ]] || failexit "log did not reach file 4"
+    sleep 2
+done
+
+before=$(per_file) || failexit "baseline scan"
+echo "baseline:"
+echo "$before"
+file2=$(echo "$before" | awk -F'\t' '$1 == 2 { print $2 }')
+[[ ${file2:-0} -gt 1 ]] || failexit "too few records in log file 2"
+
+# The cursor buffer is far smaller than a log file, so a scan does fresh
+# body reads mid-file; fault those from the middle of file 2 on.
+mid=$(sql "select lsnoffset from comdb2_transaction_logs where lsnfile = 2 limit 1 offset $((file2 / 2))")
+[[ -n "$mid" ]] || failexit "no mid-file lsn in log file 2"
+echo "faulting body reads in file 2 from offset $mid"
+send "debug_log_body_read_eof_offset $mid"
+send "debug_log_body_read_eof_file 2"
+
+faulted=$(per_file)
+rc=$?
+echo "faulted scan (rc=$rc):"
+echo "$faulted"
+[[ $rc -eq 0 ]] || failexit "faulted scan errored"
+[[ $(echo "$faulted" | awk -F'\t' '$1 >= 3' | wc -l) -eq 0 ]] ||
+    failexit "faulted scan skipped the rest of log file 2"
+got2=$(echo "$faulted" | awk -F'\t' '$1 == 2 { print $2 }')
+[[ ${got2:-0} -gt 0 && ${got2:-0} -lt $file2 ]] ||
+    failexit "faulted scan returned ${got2:-0} of $file2 file 2 records"
+
+send "debug_log_body_read_eof_file 0"
+send "debug_log_body_read_eof_offset 0"
+
+# The current file keeps growing; compare the files that are done.
+after=$(per_file) || failexit "scan after clearing the fault"
+[[ $(echo "$after" | awk -F'\t' '$1 < 4') == $(echo "$before" | awk -F'\t' '$1 < 4') ]] ||
+    failexit "scan after clearing the fault differs from baseline: $after"
+
+echo "Success"

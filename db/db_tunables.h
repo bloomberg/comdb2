@@ -326,6 +326,12 @@ REGISTER_TUNABLE("debug_fail_push_write_on_replay_rc", "Error code for debug_fai
                  NULL, NULL);
 REGISTER_TUNABLE("debug_fail_push_write_start", "Fail starting the local txn for a 2pc push write.  (Default: off)",
                  TUNABLE_BOOLEAN, &gbl_debug_fail_push_write_start, EXPERIMENTAL | INTERNAL, NULL, NULL, NULL, NULL);
+REGISTER_TUNABLE("debug_log_body_read_eof_file",
+                 "Report eof without reading on log record body reads from this log file.  (Default: 0)",
+                 TUNABLE_INTEGER, &gbl_debug_log_body_read_eof_file, EXPERIMENTAL | INTERNAL, NULL, NULL, NULL, NULL);
+REGISTER_TUNABLE("debug_log_body_read_eof_offset",
+                 "Restrict debug_log_body_read_eof_file to records at or past this offset.  (Default: 0)",
+                 TUNABLE_INTEGER, &gbl_debug_log_body_read_eof_offset, EXPERIMENTAL | INTERNAL, NULL, NULL, NULL, NULL);
 REGISTER_TUNABLE("all_waitdie", "Enable waitdie for all transactions.  (Default: off)", TUNABLE_BOOLEAN,
                  &gbl_all_waitdie, READONLY | EXPERIMENTAL | INTERNAL, NULL, NULL, NULL, NULL);
 REGISTER_TUNABLE("debug_disable_waitdie_deadlock_detection", "Disable waitdie deadlock detection.  (Default: off)",

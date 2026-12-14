@@ -109,6 +109,8 @@ extern int gbl_debug_locked_internal_sql_delay_ms;
 extern int gbl_debug_fail_push_write_on_replay;
 extern int gbl_debug_fail_push_write_on_replay_rc;
 extern int gbl_debug_fail_push_write_start;
+extern int gbl_debug_log_body_read_eof_file;
+extern int gbl_debug_log_body_read_eof_offset;
 extern int gbl_sparse_lockerid_map;
 extern int gbl_early;
 extern int gbl_exit_alarm_sec;
