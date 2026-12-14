@@ -3895,10 +3895,8 @@ static int cdb2_discard_unread_data(cdb2_hndl_tp *hndl)
         ;
     ;
     // Reset it in here only instead of relying on other functions
-#ifdef CDB2API_TEST
-    printf("Discarded socket %d Discarded %d Max %d type %d\n", (type != RESPONSE_TYPE__LAST_ROW), count,
-           cdb2_max_discard_records, type);
-#endif
+    debugprint("Discarded socket %d Discarded %d Max %d type %d\n", (type != RESPONSE_TYPE__LAST_ROW), count,
+               cdb2_max_discard_records, type);
     cdb2buf_setnowait(hndl->sb, 0);
 
     if (cdb2_alarm_unread_socket_data && publish_event_cb && publish_event_cb->publish_event &&
@@ -3984,9 +3982,6 @@ static int cdb2portmux_get(cdb2_hndl_tp *hndl, const char *type,
     int connect_timeout = hndl->connect_timeout;
 
     if (CDB2_ENFORCE_API_CALL_TIMEOUT) {
-#ifdef CDB2API_TEST
-        printf("RETRY with timeout %lld\n", get_call_timeout(hndl, connect_timeout));
-#endif
         if (is_api_call_timedout(hndl)) {
             snprintf(hndl->errstr, sizeof(hndl->errstr), "%s:%d Timed out connecting to db\n", __func__, __LINE__);
             port = -1;
@@ -4022,9 +4017,6 @@ static int cdb2portmux_get(cdb2_hndl_tp *hndl, const char *type,
         goto after_callback;
     }
     if (CDB2_ENFORCE_API_CALL_TIMEOUT) {
-#ifdef CDB2API_TEST
-        printf("RETRY with timeout %lld\n", get_call_timeout(hndl, connect_timeout));
-#endif
         if (is_api_call_timedout(hndl)) {
             snprintf(hndl->errstr, sizeof(hndl->errstr), "%s:%d Timed out connecting to db\n", __func__, __LINE__);
             port = -1;
@@ -4227,9 +4219,6 @@ static int cdb2_read_record(cdb2_hndl_tp *hndl, uint8_t **buf, int *len, int *ty
 retry:
     if (CDB2_ENFORCE_API_CALL_TIMEOUT) {
         int socket_timeout = get_call_timeout(hndl, hndl->socket_timeout);
-#ifdef CDB2API_TEST
-        printf("GOT HEARTBEAT || Set timeout to %d\n", socket_timeout);
-#endif
         if (is_api_call_timedout(hndl)) {
             snprintf(hndl->errstr, sizeof(hndl->errstr), "%s:%d Timed out reading response from the db\n", __func__,
                      __LINE__);
