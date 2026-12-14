@@ -1432,6 +1432,9 @@ __log_c_inregion(logc, lsn, rlockp, last_lsn, hdr, pp)
 
 
 
+int gbl_debug_log_body_read_eof_file = 0;
+int gbl_debug_log_body_read_eof_offset = 0;
+
 /*
  * __log_c_ondisk --
  *	Read a record off disk.
@@ -1540,9 +1543,21 @@ __log_c_ondisk_int(logc, lsn, last_lsn, flags, hdr, pp, eofp)
 	if (lsn->file == last_lsn->file && offset + nr >= last_lsn->offset)
 		nr = last_lsn->offset - offset;
 
-	if ((ret =
+	if (gbl_debug_log_body_read_eof_file != 0 &&
+	    lsn->file == (u_int32_t)gbl_debug_log_body_read_eof_file &&
+	    lsn->offset >= (u_int32_t)gbl_debug_log_body_read_eof_offset)
+		*eofp = 1;
+	else if ((ret =
 	    __log_c_io(logc, lsn->file, offset, logc->bp, &nr, eofp)) != 0)
 		return (ret);
+
+	/*
+	 * Nothing was read, but nr is unchanged: labeling the buffer would hand
+	 * out its old contents under new LSNs.  Not eof either, or DB_NEXT would
+	 * silently skip the rest of this file.
+	 */
+	if (*eofp)
+		return (__log_c_shortread(logc, lsn, 1));
 
 	/*
 	 * We should have at least gotten the bytes up-to-and-including the
