@@ -490,6 +490,7 @@ SQLITE_API int sqlite3_exec(
 #define SQLITE_NO_TABLESCANS             215 /* table scans disallowed */
 #define SQLITE_ANALYZE_ALREADY_RUNNING   216 /* analyze is already running on some table */
 #define SQLITE_MISSING_SEMI              217 /* statement not terminated with semicolon */
+#define SQLITE_TEMPTABLE_TOO_BIG         218 /* temp table insert size limit exceeded */
 #endif /* defined(SQLITE_BUILDING_FOR_COMDB2) */
 /* end-of-error-codes */
 

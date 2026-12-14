@@ -1547,6 +1547,9 @@ const char *sqlite3ErrStr(int rc){
     /* SQLITE_COST_TOO_HIGH     */ "query cost too high",
     /* SQLITE_NO_TEMPTABLES     */ "temporary tables disallowed",
     /* SQLITE_NO_TABLESCANS     */ "table scans disallowed",
+    /* SQLITE_ANALYZE_ALREADY_RUNNING */ 0,
+    /* SQLITE_MISSING_SEMI      */ 0,
+    /* SQLITE_TEMPTABLE_TOO_BIG */ "temp table insert size limit exceeded",
   };
   static const int comdb2MinErr = SQLITE_DEADLOCK;
 #endif /* defined(SQLITE_BUILDING_FOR_COMDB2) */

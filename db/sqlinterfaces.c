@@ -4075,6 +4075,7 @@ void run_stmt_setup(struct sqlclntstate *clnt, sqlite3_stmt *stmt)
         clnt->has_recording = v->recording;
     }
     clnt->nsteps = 0;
+    clnt->temptable_insert_bytes = 0;
     gettimeofday(&clnt->last_sql_recover_time, NULL);
     comdb2_set_sqlite_vdbe_tzname_int(v, clnt);
     comdb2_set_sqlite_vdbe_dtprec_int(v, clnt);
@@ -6625,6 +6626,7 @@ int sql_check_errors(struct sqlclntstate *clnt, sqlite3 *sqldb,
     case SQLITE_COST_TOO_HIGH:
     case SQLITE_NO_TEMPTABLES:
     case SQLITE_NO_TABLESCANS:
+    case SQLITE_TEMPTABLE_TOO_BIG:
     case SQLITE_ANALYZE_ALREADY_RUNNING:
     case SQLITE_PREPARE_REQUIRE_SEMI:
         *errstr = sqlite3_errmsg(sqldb);
@@ -6776,6 +6778,7 @@ int sqlserver2sqlclient_error(int rc)
     case SQLITE_COST_TOO_HIGH:
     case SQLITE_NO_TEMPTABLES:
     case SQLITE_NO_TABLESCANS:
+    case SQLITE_TEMPTABLE_TOO_BIG:
         return CDB2ERR_QUERYLIMIT;
     case SQLITE_TRANTOOCOMPLEX:
         return SQLHERR_ROLLBACKTOOLARGE;

@@ -1,0 +1,89 @@
+#!/usr/bin/env bash
+# Test for the max_query_temptable_insert_bytes tunable.
+#
+# The tunable caps the payload (key + data) a single SQL statement may insert
+# into temporary tables.  An INSERT ... SELECT that reads its own target table
+# stages the entire SELECT result in a temp table before inserting; with a
+# large enough result this used to fill the database filesystem.
+#
+# Test plan:
+#   1. Under a small limit, an INSERT ... SELECT from the target table fails
+#      with the limit error and inserts nothing.
+#   2. Small statements under the limit still succeed, and the counter is
+#      reset per statement (several statements in one session, each under the
+#      limit but over it in aggregate, all succeed).
+#   3. With the limit disabled (0) the same INSERT ... SELECT succeeds.
+
+bash -n "$0" || exit 1
+
+source ${TESTSROOTDIR}/tools/runit_common.sh
+set -x
+
+if [[ -z "$DBNAME" ]]; then
+    echo "DBNAME not set"
+    exit 1
+fi
+
+LIMIT=1048576
+
+function set_limit
+{
+    typeset val=$1
+    typeset node
+    for node in ${CLUSTER:-$(hostname)}; do
+        $CDB2SQL_EXE $CDB2_OPTIONS $DBNAME --host $node "put tunable max_query_temptable_insert_bytes $val" ||
+            failexit "failed to set max_query_temptable_insert_bytes on $node"
+    done
+}
+
+function count_rows
+{
+    $CDB2SQL_EXE -tabs $CDB2_OPTIONS $DBNAME default "select count(*) from t"
+}
+
+# 200 rows x 16KB blobs = ~3.2MB of row data
+$CDB2SQL_EXE $CDB2_OPTIONS $DBNAME default "create table t(a int, b blob)" || failexit "create table failed"
+$CDB2SQL_EXE $CDB2_OPTIONS $DBNAME default \
+    "insert into t select value, randomblob(16384) from generate_series(1, 200)" || failexit "initial insert failed"
+
+[[ $(count_rows) -eq 200 ]] || failexit "expected 200 rows after setup"
+
+set_limit $LIMIT
+
+# --- 1. INSERT ... SELECT from the target table stages ~3.2MB; must fail ---
+out=$($CDB2SQL_EXE $CDB2_OPTIONS $DBNAME default "insert into t select a + 1000, b from t" 2>&1)
+rc=$?
+echo "$out"
+if [[ $rc -eq 0 ]]; then
+    failexit "INSERT ... SELECT should have failed under the temp table insert limit"
+fi
+# the limit is reported as a query limit (CDB2ERR_QUERYLIMIT = -107)
+echo "$out" | grep -q "failed with rc -107 temp table insert size limit exceeded" ||
+    failexit "unexpected error for INSERT ... SELECT: $out"
+
+[[ $(count_rows) -eq 200 ]] || failexit "failed INSERT ... SELECT must not insert any rows"
+
+# --- 2. small statements succeed; counter is reset per statement ---
+# each DISTINCT puts ~100 x 4000 bytes = ~400KB in an ephemeral table; five of
+# them in one session total ~2MB, which would trip the limit if the counter
+# were not reset per statement
+stmt="select count(*) from (select distinct substr(b, 1, 4000) from t where a <= 100)"
+out=$(printf '%s\n%s\n%s\n%s\n%s\n' "$stmt" "$stmt" "$stmt" "$stmt" "$stmt" |
+      $CDB2SQL_EXE -tabs $CDB2_OPTIONS $DBNAME default - 2>&1)
+rc=$?
+echo "$out"
+if [[ $rc -ne 0 ]] || echo "$out" | grep -q "limit exceeded"; then
+    failexit "statements under the limit failed: $out"
+fi
+[[ $(echo "$out" | grep -c '^100$') -eq 5 ]] || failexit "expected five results of 100: $out"
+
+# --- 3. limit disabled: the same INSERT ... SELECT succeeds ---
+set_limit 0
+
+$CDB2SQL_EXE $CDB2_OPTIONS $DBNAME default "insert into t select a + 1000, b from t" ||
+    failexit "INSERT ... SELECT failed with the limit disabled"
+
+[[ $(count_rows) -eq 400 ]] || failexit "expected 400 rows after INSERT ... SELECT with the limit disabled"
+
+echo "Success"
+exit 0

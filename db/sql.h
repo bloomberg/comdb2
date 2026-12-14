@@ -947,6 +947,7 @@ struct sqlclntstate {
     struct query_effects chunk_effects;
     struct query_effects remote_effects;
     int64_t nsteps;
+    int64_t temptable_insert_bytes; /* payload inserted into temp tables by the current statement */
 
     struct user current_user;
     int authgen;
