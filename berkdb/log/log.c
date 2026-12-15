@@ -37,6 +37,17 @@ static size_t	__log_region_size __P((DB_ENV *));
 static int	__log_stat __P((DB_ENV *, DB_LOG_STAT **, u_int32_t));
 static int	__log_zero __P((DB_ENV *, DB_LSN *, DB_LSN *));
 
+int
+__log_rec_chained(const DBT *dbt)
+{
+	u_int32_t rectype;
+
+	if (dbt == NULL || dbt->data == NULL || dbt->size < sizeof(u_int32_t))
+		return (0);
+	LOGCOPY_32(&rectype, dbt->data);
+	return (DB_RECTYPE_HAS_CKSUM_PREV(rectype) ? 1 : 0);
+}
+
 /*
  * __log_open --
  *	Internal version of log_open: only called from DB_ENV->open.
@@ -415,13 +426,16 @@ __log_recover(dblp)
 	/* Re-establish the checksum chain.  DB_NEXT never returns a LOGP
 	 * header, so this ends at the last real record in this file. */
 	lp->last_cksum = 0;
+	lp->last_chained = 0;
 	saw_rec = 0;
 	while (__log_c_get(logc, &lsn, &dbt, DB_NEXT) == 0) {
 		lp->last_cksum = logc->c_chksum;
+		lp->last_chained = 0;
 		saw_rec = 1;
 		if (dbt.size < sizeof(u_int32_t))
 			continue;
 		LOGCOPY_32(&rectype, dbt.data);
+		lp->last_chained = DB_RECTYPE_HAS_CKSUM_PREV(rectype) ? 1 : 0;
 		normalize_rectype(&rectype);
 		if (rectype == DB___txn_ckp || rectype == DB___txn_ckp_recovery)
 			/*
@@ -455,8 +469,10 @@ __log_recover(dblp)
 	if (!saw_rec) {
 		DB_LSN plsn = lsn;
 
-		if (__log_c_get(logc, &plsn, &dbt, DB_PREV) == 0)
+		if (__log_c_get(logc, &plsn, &dbt, DB_PREV) == 0) {
 			lp->last_cksum = logc->c_chksum;
+			lp->last_chained = __log_rec_chained(&dbt);
+		}
 	}
 
 skipsearch:
@@ -1169,7 +1185,7 @@ __log_vtruncate(dbenv, lsn, ckplsn, trunclsn)
 	DB_MUTEX *flush_mutexp;
 	LOG *lp;
 	u_int32_t bytes, c_len, c_chksum;
-	int ret, t_ret;
+	int ret, t_ret, c_chained;
 
 	/* Need to find out the length of this soon-to-be-last record. */
 	if ((ret = __log_cursor(dbenv, &logc)) != 0)
@@ -1181,11 +1197,17 @@ __log_vtruncate(dbenv, lsn, ckplsn, trunclsn)
 	 * point; truncating to a LOGP header means stepping back, possibly
 	 * into the previous file. */
 	c_chksum = logc->c_chksum;
+	c_chained = (ret == 0) ? __log_rec_chained(&log_dbt) : 0;
 	if (ret == 0 && lsn->offset == 0) {
 		DB_LSN plsn = *lsn;
 
-		c_chksum = (__log_c_get(logc, &plsn, &log_dbt, DB_PREV) == 0) ?
-		    logc->c_chksum : 0;
+		if (__log_c_get(logc, &plsn, &log_dbt, DB_PREV) == 0) {
+			c_chksum = logc->c_chksum;
+			c_chained = __log_rec_chained(&log_dbt);
+		} else {
+			c_chksum = 0;
+			c_chained = 0;
+		}
 	}
 	if ((t_ret = __log_c_close(logc)) != 0 && ret == 0)
 		ret = t_ret;
@@ -1210,6 +1232,7 @@ __log_vtruncate(dbenv, lsn, ckplsn, trunclsn)
 	lp->lsn = *lsn;
 	lp->len = c_len;
 	lp->last_cksum = c_chksum;
+	lp->last_chained = c_chained;
 	lp->lsn.offset += lp->len;
 
 	/* Reset the cache's synced LSN in the same critical section that moves the log end, so

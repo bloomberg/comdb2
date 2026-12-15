@@ -769,6 +769,12 @@ int is_valid_lsn(unsigned int file, unsigned int offset)
 }
 
 extern __thread int physrep_out_of_order;
+/* Consecutive refusals of the record at refused_at; at PHYSREP_MAX_REFUSALS drop the source and back off */
+#define PHYSREP_MAX_REFUSALS 3
+static int physrep_chain_refusals = 0;
+static int physrep_chain_refused = 0; /* this out-of-order was a chain refusal */
+static LOG_INFO refused_at = {0};
+extern int gbl_physrep_exit_on_invalid_logstream;
 extern __thread char *rep_apply_caller;
 
 /* Periodically log the lag measured at the last applied commit or checkpoint, and how old that measurement is */
@@ -851,6 +857,28 @@ static LOG_INFO handle_record(cdb2_hndl_tp *repl_db, LOG_INFO prev_info)
         rep_apply_caller = "physrep-log";
         rc = apply_log(thedb->bdb_env, file, offset, REP_LOG, blob, blob_len);
         rep_apply_caller = NULL;
+        if (rc != DB_LOG_CHAIN_MISMATCH) {
+            physrep_chain_refusals = 0;
+        } else {
+            /* Count repeated refusals of one record: the source keeps sending something we can't take */
+            if (file != refused_at.file || offset != refused_at.offset) {
+                refused_at.file = file;
+                refused_at.offset = offset;
+                physrep_chain_refusals = 0;
+            }
+            physrep_chain_refusals++;
+            physrep_chain_refused = 1;
+            /* Our log didn't take the record: reconnect, and the truncate path finds where we match the source */
+            if (gbl_physrep_exit_on_invalid_logstream) {
+                physrep_logmsg(LOGMSG_FATAL, "%s:%d: record %u:%u does not chain to my log, exiting\n", __func__,
+                               __LINE__, file, offset);
+                exit(1);
+            }
+            physrep_logmsg(LOGMSG_ERROR, "%s:%d: record %u:%u does not chain to my log, reconnecting\n", __func__,
+                           __LINE__, file, offset);
+            physrep_out_of_order = 1;
+            return prev_info;
+        }
 
         /* Commits and checkpoints carry the source's timestamp: measure the lag as we apply them */
         if (rc == 0 && timestamp && *timestamp > 0) {
@@ -1923,6 +1951,15 @@ repl_loop:
             if (physrep_out_of_order) {
                 physrep_out_of_order = 0;
                 do_truncate = 1;
+                if (physrep_chain_refused && physrep_chain_refusals >= PHYSREP_MAX_REFUSALS) {
+                    int backoff = physrep_chain_refusals > 30 ? 30 : physrep_chain_refusals;
+                    physrep_logmsg(LOGMSG_ERROR, "%s:%d: %d refusals of %u:%u, re-registering after %ds\n", __func__,
+                                   __LINE__, physrep_chain_refusals, refused_at.file, refused_at.offset, backoff);
+                    close_repl_connection(repl_db_cnct, repl_db, __func__, __LINE__);
+                    for (int i = 0; i < backoff && stop_physrep_worker == 0; i++)
+                        sleep(1);
+                }
+                physrep_chain_refused = 0;
                 goto repl_loop;
             }
 
