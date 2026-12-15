@@ -19,6 +19,9 @@
 #include <limits.h>
 #include <string.h>
 #include <pthread.h>
+#include <poll.h>
+#include <stdint.h>
+#include <time.h>
 #include <memory_sync.h>
 
 #include "comdb2.h"
@@ -1994,6 +1997,76 @@ void views_cron_clear_queues(int nowait)
     cron_clear_queue_type(CRON_LOGICAL, nowait);
 }
 
+int gbl_views_cron_restart_wait_secs = 300;
+int gbl_test_views_lk_hold_ms = 0;
+
+/* views_cron_restart retries across watchdog loops; only the watchdog thread
+ * touches these */
+static int restart_wait_start;
+static int restart_last_try;
+static int restart_next_abort;
+
+static int views_wrlock_timed(int secs)
+{
+    struct timespec ts;
+    int rc;
+#ifdef __APPLE__
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+#else
+    clock_gettime(CLOCK_REALTIME, &ts);
+#endif
+    ts.tv_sec += secs;
+#ifdef __APPLE__
+    /* no pthread_rwlock_timedwrlock */
+    while ((rc = pthread_rwlock_trywrlock(&views_lk)) == EBUSY) {
+        struct timespec now;
+        clock_gettime(CLOCK_MONOTONIC, &now);
+        if (now.tv_sec > ts.tv_sec || (now.tv_sec == ts.tv_sec && now.tv_nsec >= ts.tv_nsec))
+            return ETIMEDOUT;
+        poll(NULL, 0, 1);
+    }
+#else
+    rc = pthread_rwlock_timedwrlock(&views_lk, &ts);
+#endif
+    return rc;
+}
+
+static int views_test_held;
+
+static void *views_test_hold_thd(void *arg)
+{
+    int ms = (int)(intptr_t)arg;
+    views_lock();
+    XCHANGE32(views_test_held, 1);
+    logmsg(LOGMSG_USER, "%s: holding views_lk for %d ms\n", __func__, ms);
+    poll(NULL, 0, ms);
+    views_unlock();
+    logmsg(LOGMSG_USER, "%s: released views_lk\n", __func__);
+    return NULL;
+}
+
+/* Testing only: a reader holding views_lk while a new master restarts the
+ * time partition crons */
+void views_test_hold_lk(void)
+{
+    int ms = gbl_test_views_lk_hold_ms;
+    pthread_t tid;
+    pthread_attr_t attr;
+
+    if (ms <= 0)
+        return;
+    Pthread_attr_init(&attr);
+    Pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
+    XCHANGE32(views_test_held, 0);
+    Pthread_create(&tid, &attr, views_test_hold_thd, (void *)(intptr_t)ms);
+    Pthread_attr_destroy(&attr);
+    /* return only once the lock is held, so the cron restart must contend */
+    for (int i = 0; i < 5000 && !ATOMIC_LOAD32(views_test_held); i++)
+        poll(NULL, 0, 1);
+    if (!ATOMIC_LOAD32(views_test_held))
+        logmsg(LOGMSG_ERROR, "%s: holder did not get views_lk\n", __func__);
+}
+
 /**
  * Queue up the necessary events to rollout time partitions 
  * Done during restart and master swing 
@@ -2008,9 +2081,18 @@ int views_cron_restart(timepart_views_t *views)
     int first_rc = VIEW_NOERR;
     struct errstat xerr = {0};
 
-    /* in case of regular master swing, clear pre-existing views event,
-       we will requeue them */
-    views_cron_clear_queues(0);
+    int now = comdb2_time_epoch();
+    int wait_secs = gbl_views_cron_restart_wait_secs > 0 ? gbl_views_cron_restart_wait_secs : 1;
+
+    /* a gap since the last try means a new master swing, not a retry */
+    if (!restart_wait_start || now - restart_last_try > 5) {
+        restart_wait_start = now;
+        restart_next_abort = now + wait_secs;
+        /* in case of regular master swing, clear pre-existing views event,
+           we will requeue them */
+        views_cron_clear_queues(0);
+    }
+    restart_last_try = now;
 
     /* Acquire BDB replock before views_lk to match the ordering used in
        _view_cron_phase1/3 (BDB_READLOCK -> views_lk).  Consistent ordering
@@ -2019,21 +2101,28 @@ int views_cron_restart(timepart_views_t *views)
     bdb_thread_event(thedb->bdb_env, BDBTHR_EVENT_START);
     BDB_READLOCK(__func__);
 
-    /* corner case: master started and schema change for time partition
-       submitted before watchdog thread has time to restart it; abort the
-       schema change so views_cron_restart does not wait indefinitely */
-    rc = pthread_rwlock_trywrlock(&views_lk);
-    if (rc == EBUSY) {
-        if (get_schema_change_in_progress(__func__, __LINE__)) {
-            logmsg(LOGMSG_ERROR, "Schema change started too early for time "
-                                 "partition: aborting\n");
-            gbl_sc_abort = 1;
-            MEMORY_SYNC;
+    /* No schema change holds views_lk for its whole run, so a busy lock is a
+       short reader: wait it out.  This runs on the watchdog thread, so wait at
+       most a second and let the caller retry; blocking here would stop the
+       watchdog heartbeat and get the master killed.  If the lock stays busy,
+       abort only the time partition schema changes; aborting the others would
+       delete the seeds of resumed ones. */
+    rc = views_wrlock_timed(1);
+    if (rc == ETIMEDOUT) {
+        BDB_RELLOCK();
+        bdb_thread_event(thedb->bdb_env, BDBTHR_EVENT_DONE);
+        now = comdb2_time_epoch();
+        if (now >= restart_next_abort) {
+            restart_next_abort = now + wait_secs;
+            int n = sc_abort_timepart();
+            logmsg(LOGMSG_ERROR, "%s: views_lk busy for %d secs, aborting %d time partition schema change(s)\n",
+                   __func__, now - restart_wait_start, n);
         }
-        Pthread_rwlock_wrlock(&views_lk);
+        return VIEW_ERR_BUSY;
     } else if (rc) {
         abort();
     }
+    restart_wait_start = 0;
 
     if (thedb->master == gbl_myhostname && !gbl_is_physical_replicant) {
         /* queue all the events required for this */

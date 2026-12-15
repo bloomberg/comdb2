@@ -328,7 +328,10 @@ static void *watchdog_thread(void *arg)
         if (CAS32(gbl_trigger_timepart, one, 0)) {
             if (thedb->master == gbl_myhostname) {
                 rc = views_cron_restart(thedb->timepart_views);
-                if (rc) {
+                if (rc == VIEW_ERR_BUSY) {
+                    /* views_lk is busy: retry on the next loop */
+                    XCHANGE32(gbl_trigger_timepart, 1);
+                } else if (rc) {
                     logmsg(LOGMSG_WARN, "Failed to restart timepartitions rc=%d!\n",
                             rc);
                 }
