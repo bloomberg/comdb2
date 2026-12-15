@@ -2551,6 +2551,14 @@ REGISTER_TUNABLE("log_cksum_prev",
                  "record rather than only on a commit.  Off under legacy-defaults; disable during rolling "
                  "upgrades from older binaries. (Default: on)",
                  TUNABLE_BOOLEAN, &gbl_log_cksum_prev, NOARG | READEARLY, NULL, NULL, NULL, NULL);
+REGISTER_TUNABLE("log_cksum_prev_verify",
+                 "Replicants and physical replicants refuse a received log record whose previous-record checksum does "
+                 "not match the last record in their log, when that record was chained. (Default: on)",
+                 TUNABLE_BOOLEAN, &gbl_log_cksum_prev_verify, 0, NULL, NULL, NULL, NULL);
+REGISTER_TUNABLE("debug_corrupt_cksum_prev",
+                 "Treat the next N received chained log records as not chaining to the log (testing only). "
+                 "(Default: 0)",
+                 TUNABLE_INTEGER, &gbl_debug_corrupt_cksum_prev, INTERNAL, NULL, NULL, NULL, NULL);
 
 REGISTER_TUNABLE("ufid_add_on_collect", "Add to ufid-hash on collect.  (Default: off)", TUNABLE_BOOLEAN, 
                  &gbl_ufid_add_on_collect, EXPERIMENTAL | INTERNAL | READONLY, NULL, NULL, NULL, NULL);

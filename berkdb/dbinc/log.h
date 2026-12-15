@@ -275,6 +275,7 @@ struct __log {
 	/* Checksum of the last record written; the next record chains to it
 	 * (gbl_log_cksum_prev).  In-memory only; LOGP does not update it. */
 	u_int32_t last_cksum;
+	int last_chained;	/* The last record carried prev_cksum, so the next one can be verified */
 };
 
 /*
@@ -333,4 +334,7 @@ typedef enum {
 #include "dbinc_auto/dbreg_auto.h"
 #include "dbinc_auto/dbreg_ext.h"
 #include "dbinc_auto/log_ext.h"
+/* Does this log record carry the previous record's checksum? */
+int __log_rec_chained __P((const DBT *));
+
 #endif /* !_LOG_H_ */

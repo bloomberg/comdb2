@@ -1,0 +1,158 @@
+#!/usr/bin/env bash
+bash -n "$0" || exit 1
+
+# Replicants and physreps refuse a record whose prev checksum doesn't match their log (faked by
+# debug_corrupt_cksum_prev), write nothing, and recover by re-requesting or reconnecting.
+
+source ${TESTSROOTDIR}/tools/runit_common.sh
+
+export COPYCOMDB2_EXE=${BUILDDIR}/db/copycomdb2
+export DESTDB=${TESTCASE}dest${TESTID}
+export DEST_DBDIR=${DBDIR}/$DESTDB
+export replog=$DEST_DBDIR/$DESTDB.log
+REFUSED="refusing log record"
+function failexit
+{
+    echo "Failed: $1"
+    [[ -f $DEST_DBDIR/${DESTDB}.pid ]] && kill -9 $(cat $DEST_DBDIR/${DESTDB}.pid) 2>/dev/null
+    exit 1
+}
+
+# source calls go to the master, which writes the flagged commit records
+if [[ -n "$CLUSTER" ]]; then
+    src_host=""
+    for _ in $(seq 1 60); do
+        for node in $CLUSTER; do
+            m=$($CDB2SQL_EXE -s --tabs $CDB2_OPTIONS $DBNAME --host $node "select host from comdb2_cluster where is_master='Y'" 2>/dev/null)
+            [[ -n "$m" && " $CLUSTER " == *" $m "* ]] && { src_host=$m; break 2; }
+        done
+        sleep 1
+    done
+    [[ -n "$src_host" ]] || { echo "Failed: no master"; exit 1; }
+    src_target="--host $src_host"
+else
+    src_target="default"
+fi
+function src_sql { $CDB2SQL_EXE -s --tabs $CDB2_OPTIONS $DBNAME $src_target "$1" 2>&1; }
+function src_all
+{
+    local node
+    if [[ -z "$CLUSTER" ]]; then src_sql "$1"; return; fi
+    for node in $CLUSTER; do $CDB2SQL_EXE -s --tabs $CDB2_OPTIONS $DBNAME --host $node "$1" 2>&1; done
+}
+function dest_sql { $CDB2SQL_EXE -s --tabs $CDB2_OPTIONS $DESTDB @localhost "$1" 2>&1; }
+function dest_send { $CDB2SQL_EXE --tabs --admin $CDB2_OPTIONS --host localhost $DESTDB "exec procedure sys.cmd.send('$1')"; }
+function start_physrep
+{
+    ( timeout $TEST_TIMEOUT $COMDB2_EXE $DESTDB -lrl $DEST_DBDIR/${DESTDB}.lrl -pidfile $DEST_DBDIR/${DESTDB}.pid >>$replog 2>&1) &
+    local j=0
+    while [[ $j -lt 60 ]]; do
+        dest_sql "select 1" >/dev/null 2>&1 && return 0
+        sleep 1
+        let j=j+1
+    done
+    failexit "physrep did not come up"
+}
+
+function create_physrep
+{
+    local cl rmt myhost=$(hostname)
+    mkdir -p $DEST_DBDIR
+    if [[ -z "$CLUSTER" ]]; then
+        cl="-y @localhost"
+        rmt=""
+    else
+        cl="-y @$(echo $CLUSTER | tr ' ' ',')"
+        if [[ " $CLUSTER " == *" $myhost "* ]]; then
+            rmt=""
+        else
+            local clarray=($CLUSTER)
+            rmt="${clarray[0]}:"
+        fi
+    fi
+    ${COPYCOMDB2_EXE} -x ${COMDB2_EXE} -H $DESTDB $cl $rmt${DBDIR}/${DBNAME}.lrl $DEST_DBDIR $DEST_DBDIR
+    [[ $? -ne 0 ]] && failexit "copycomdb2 failed"
+    df $DBDIR | awk '{print $1 }' | grep "tmpfs\|nfs" && echo "setattr directio 0" >> $DEST_DBDIR/${DESTDB}.lrl
+    if [ -n "$PMUXPORT" ] ; then
+        echo "portmux_port $PMUXPORT" >> $DEST_DBDIR/${DESTDB}.lrl
+        echo "portmux_bind_path $pmux_socket" >> $DEST_DBDIR/${DESTDB}.lrl
+    fi
+    echo "physrep_debug 1" >> $DEST_DBDIR/${DESTDB}.lrl
+    echo "physrep_reconnect_penalty 0" >> $DEST_DBDIR/${DESTDB}.lrl
+    start_physrep
+}
+
+function override_physrep_sp
+{
+    ${CDB2SQL_EXE} $CDB2_OPTIONS $DBNAME $src_target "create procedure 'sys.physrep.register_replicant' version '1' { `cat ./register_replicant.lua`  }" >/dev/null
+    for sp in reset_nodes update_registry keepalive keepalive_v2; do
+        ${CDB2SQL_EXE} $CDB2_OPTIONS $DBNAME $src_target "create procedure 'sys.physrep.$sp' version '1' { local function main() end }" >/dev/null
+    done
+}
+
+function wait_for_marker
+{
+    local j=0 k=$1
+    src_sql "insert into marker values($k)" >/dev/null || failexit "marker $k"
+    while [[ $j -lt 120 ]]; do
+        [[ "$(dest_sql "select count(*) from marker where k = $k")" == "1" ]] && { sleep 1; return 0; }
+        sleep 1
+        let j=j+1
+    done
+    failexit "physrep never applied marker $k"
+}
+
+function node_log { if [[ -n "$CLUSTER" ]]; then echo "$TESTDIR/logs/$DBNAME.$1.db"; else echo "$TESTDIR/logs/$DBNAME.db"; fi; }
+
+src_all "exec procedure sys.cmd.send('sync log-delete off 3600')" >/dev/null
+src_sql "create table t(i int)" >/dev/null || failexit "create t"
+src_sql "create table marker(k int)" >/dev/null || failexit "create marker"
+src_sql "insert into t select value from generate_series(1, 1000)" >/dev/null || failexit "fill t"
+override_physrep_sp
+create_physrep
+dest_send "sync log-delete off 3600" >/dev/null
+wait_for_marker 1
+
+echo "=== a physrep refuses a bad record, reconnects, and catches up"
+before=$(grep -c "$REFUSED" $replog)
+dest_sql "put tunable 'debug_corrupt_cksum_prev' 1" >/dev/null
+src_sql "insert into t select value from generate_series(1001, 2000)" >/dev/null || failexit "insert 2"
+wait_for_marker 2
+after=$(grep -c "$REFUSED" $replog)
+(( after > before )) || failexit "physrep did not refuse the corrupted record"
+grep -q "does not chain to my log, reconnecting" $replog || failexit "physrep did not reconnect after refusing"
+[[ "$(dest_sql "select count(*), sum(i) from t")" == "$(src_sql "select count(*), sum(i) from t")" ]] ||
+    failexit "physrep table differs from the source"
+kill -0 $(cat $DEST_DBDIR/${DESTDB}.pid) 2>/dev/null || failexit "physrep exited"
+
+if [[ -n "$CLUSTER" ]]; then
+    echo "=== a replicant refuses a bad record and recovers it from the master"
+    for node in $CLUSTER; do [[ "$node" != "$src_host" ]] && { rep=$node; break; }; done
+    rlog=$(node_log $rep)
+    before=$(grep -c "$REFUSED" $rlog)
+    $CDB2SQL_EXE --tabs $CDB2_OPTIONS $DBNAME --host $rep "put tunable 'debug_corrupt_cksum_prev' 1" >/dev/null
+    src_sql "insert into t select value from generate_series(2001, 3000)" >/dev/null || failexit "insert 3"
+    exp=$(src_sql "select count(*), sum(i) from t")
+    j=0
+    while [[ "$($CDB2SQL_EXE --tabs $CDB2_OPTIONS $DBNAME --host $rep "select count(*), sum(i) from t" 2>/dev/null)" != "$exp" ]]; do
+        [[ $j -gt 120 ]] && failexit "replicant $rep never caught up after refusing a record"
+        sleep 1
+        let j=j+1
+    done
+    after=$(grep -c "$REFUSED" $rlog)
+    (( after > before )) || failexit "replicant $rep did not refuse the corrupted record"
+fi
+
+echo "=== with log_cksum_prev_verify off nothing is refused"
+dest_sql "put tunable 'log_cksum_prev_verify' 0" >/dev/null
+before=$(grep -c "$REFUSED" $replog)
+dest_sql "put tunable 'debug_corrupt_cksum_prev' 1" >/dev/null
+src_sql "insert into t values(0)" >/dev/null || failexit "insert 4"
+wait_for_marker 3
+(( $(grep -c "$REFUSED" $replog) == before )) || failexit "physrep refused with verification off"
+dest_sql "put tunable 'debug_corrupt_cksum_prev' 0" >/dev/null
+
+kill -9 $(cat $DEST_DBDIR/${DESTDB}.pid)
+src_all "exec procedure sys.cmd.send('sync log-delete on')" >/dev/null
+echo "Success"
+exit 0
