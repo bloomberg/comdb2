@@ -790,7 +790,8 @@ static void *apply_thread(void *arg)
 			}
 			BDB_RELLOCK();
 
-			if (ret != 0 && ret != DB_REP_ISPERM && ret != DB_REP_NOTPERM)
+			/* A refused record (chain mismatch) is re-requested like a gap */
+			if (ret != 0 && ret != DB_REP_ISPERM && ret != DB_REP_NOTPERM && ret != DB_LOG_CHAIN_MISMATCH)
 				abort();
 			/* If this is null, we've stuck both in gbl_inmem_repdb */
 			if (rec.data) {
@@ -1736,7 +1737,8 @@ more:
 			goto errlock;
 		}
 
-		if ((ret == 0 || ret == DB_REP_ISPERM) && rp->rectype == REP_LOG_MORE && !gbl_decoupled_logputs) {
+		if ((ret == 0 || ret == DB_REP_ISPERM || ret == DB_LOG_CHAIN_MISMATCH) && rp->rectype == REP_LOG_MORE &&
+		    !gbl_decoupled_logputs) {
 			MUTEX_LOCK(dbenv, db_rep->rep_mutexp);
 			master = rep->master_id;
 			MUTEX_UNLOCK(dbenv, db_rep->rep_mutexp);
@@ -3614,6 +3616,9 @@ __rep_apply_int(dbenv, rp, rec, ret_lsnp, commit_gen, rep_gen, decoupled)
 			 */
 
 			ret = __log_rep_put(dbenv, &rp->lsn, rec);
+			/* Refused: nothing was written, so apply nothing */
+			if (ret == DB_LOG_CHAIN_MISMATCH)
+				goto err;
 			if (ret == 0) {
 				/*
 				 * We may miscount if we race, since we
@@ -3695,7 +3700,8 @@ gap_check:		use_range = 0;
 				 * the checkpoint record to this replicant's logfile.
 				 */
 
-				ret = __log_rep_put(dbenv, &rp->lsn, rec);
+				/* Already dequeued: refusing it here would desync the gap queue */
+				ret = __log_rep_put_noverify(dbenv, &rp->lsn, rec);
 				/*
 				 * We may miscount if we race, since we
 				 * don't currently hold the rep mutex.

@@ -4379,6 +4379,10 @@ static int process_berkdb(bdb_state_type *bdb_state, char *host, DBT *control, D
         master_confused = 1;
     }
 
+    /* A log that diverged from the master's refuses every resend: count refusals while our log doesn't move */
+    static int chain_refusals = 0;
+    static DB_LSN chain_refusal_lsn = {0};
+
     /* now do what berkeley db tells us */
     switch (r) {
     case 0:
@@ -4545,6 +4549,26 @@ static int process_berkdb(bdb_state_type *bdb_state, char *host, DBT *control, D
                         "control->size=%d rec->size=%d\n",
                 host, r, control->size, rec->size);
         outrc = 0;
+        break;
+
+    case DB_LOG_CHAIN_MISMATCH:
+        /* Refused (already logged): the resend usually fixes it; if it keeps failing, re-verify our log */
+        bdb_state->repinfo->repstats.rep_other++;
+        outrc = 0;
+        {
+            DB_LSN end = {0};
+            bdb_state->dbenv->log_get_last_lsn(bdb_state->dbenv, &end);
+            if (log_compare(&end, &chain_refusal_lsn) != 0) {
+                chain_refusal_lsn = end;
+                chain_refusals = 0;
+            }
+        }
+        if (++chain_refusals >= 100 && bdb_state->repinfo->master_host != bdb_state->repinfo->myhost) {
+            logmsg(LOGMSG_ERROR, "%s: %d consecutive log records refused, calling for election to resync\n", __func__,
+                   chain_refusals);
+            chain_refusals = 0;
+            call_for_election(bdb_state, __func__, __LINE__);
+        }
         break;
 
     default:

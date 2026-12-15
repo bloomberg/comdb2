@@ -752,6 +752,7 @@ int is_valid_lsn(unsigned int file, unsigned int offset)
 }
 
 extern __thread int physrep_out_of_order;
+extern int gbl_physrep_exit_on_invalid_logstream;
 extern __thread char *rep_apply_caller;
 
 static LOG_INFO handle_record(cdb2_hndl_tp *repl_db, LOG_INFO prev_info)
@@ -817,6 +818,18 @@ static LOG_INFO handle_record(cdb2_hndl_tp *repl_db, LOG_INFO prev_info)
         rep_apply_caller = "physrep-log";
         rc = apply_log(thedb->bdb_env, file, offset, REP_LOG, blob, blob_len);
         rep_apply_caller = NULL;
+        if (rc == DB_LOG_CHAIN_MISMATCH) {
+            /* Our log didn't take the record: reconnect, and the truncate path finds where we match the source */
+            if (gbl_physrep_exit_on_invalid_logstream) {
+                physrep_logmsg(LOGMSG_FATAL, "%s:%d: record %u:%u does not chain to my log, exiting\n", __func__,
+                               __LINE__, file, offset);
+                exit(1);
+            }
+            physrep_logmsg(LOGMSG_ERROR, "%s:%d: record %u:%u does not chain to my log, reconnecting\n", __func__,
+                           __LINE__, file, offset);
+            physrep_out_of_order = 1;
+            return prev_info;
+        }
 
         /* The systable returns the tagged on-disk rectype; is_commit() wants it bare */
         u_int32_t bare_rectype = (u_int32_t)*rectype;
