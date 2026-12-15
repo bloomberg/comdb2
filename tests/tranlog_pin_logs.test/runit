@@ -1,0 +1,94 @@
+#!/usr/bin/env bash
+bash -n "$0" || exit 1
+
+# An open comdb2_transaction_logs query keeps the log file it is reading from
+# log deletion; once it closes (or with tranlog_pin_logs off) the file goes.
+
+dbnm=$1
+
+master=$(cdb2sql --tabs ${CDB2_OPTIONS} $dbnm default 'exec procedure sys.cmd.send("bdb cluster")' | grep MASTER | cut -f1 -d":" | xargs echo)
+[[ -n "$master" ]] || { echo "Failed: no master"; exit 1; }
+if [ -n "$CLUSTER" ] ; then
+    logfile="$TESTDIR/logs/$dbnm.$master.db"
+else
+    logfile="$TESTDIR/logs/$dbnm.db"
+fi
+
+function failexit { echo "Failed: $1"; [[ -n "$reader" ]] && kill -9 $reader 2>/dev/null; exit 1; }
+function sql { cdb2sql --tabs ${CDB2_OPTIONS} $dbnm --host $master "$1"; }
+function first_file { sql "select lsnfile from comdb2_transaction_logs limit 1"; }
+function first_file_on { cdb2sql --tabs ${CDB2_OPTIONS} $dbnm --host $1 "select lsnfile from comdb2_transaction_logs limit 1"; }
+# the nodes without the reader have deleted file $1, so log deletion has passed it
+function others_passed
+{
+    local node j=0
+    for node in $CLUSTER; do
+        [[ "$node" == "$master" ]] && continue
+        j=0
+        while [[ $(first_file_on $node) -le $1 ]]; do
+            [[ $j -gt 120 ]] && failexit "$node never deleted log file $1"
+            sleep 1
+            let j=j+1
+        done
+    done
+}
+function last_file { sql "select lsnfile from comdb2_transaction_logs('{0:0}', NULL, 4) limit 1"; }
+
+# hold a cursor on file $1 for up to 300 seconds
+function start_reader
+{
+    cdb2sql --tabs ${CDB2_OPTIONS} $dbnm --host $master \
+        "select lsn from comdb2_transaction_logs('{$1:0}') where sleep(300) >= 0 limit 1" >/dev/null 2>&1 &
+    reader=$!
+    sleep 2
+}
+
+# push the log past file $1 and give log deletion $2 seconds to reach it
+function push_and_wait
+{
+    local target=$1 secs=$2 j=0
+    sql "exec procedure sys.cmd.send('pushlogs $((target + 8))')" >/dev/null
+    while [[ $j -lt $secs ]]; do
+        [[ $(first_file) -gt $target ]] && return 0
+        sleep 1
+        let j=j+1
+    done
+    return 1
+}
+
+sql "create table t(i int)" >/dev/null
+sql "insert into t select value from generate_series(1, 1000)" >/dev/null
+
+echo "=== log deletion works before any reader"
+f=$(first_file)
+push_and_wait $f 150 || failexit "log deletion never removed log file $f"
+echo "first file now $(first_file)"
+
+echo "=== an open reader keeps its log file"
+f=$(first_file)
+lines=$(wc -l < $logfile)
+start_reader $f
+sql "exec procedure sys.cmd.send('pushlogs $((f + 8))')" >/dev/null
+others_passed $f
+sleep 65 # two log deletion passes on the master
+[[ $(first_file) -eq $f ]] || failexit "log file $f was deleted under an open reader (first file now $(first_file))"
+echo "first file still $f with the log at $(last_file)"
+tail -n +$((lines + 1)) $logfile | grep -q "keeping log\.0*$f for a comdb2_transaction_logs reader at log file $f" ||
+    failexit "no warning in $logfile"
+
+echo "=== closing the reader releases it"
+kill -9 $reader; wait $reader 2>/dev/null; reader=""
+push_and_wait $f 60 || failexit "log file $f was not deleted after the reader closed"
+echo "first file now $(first_file)"
+
+echo "=== with tranlog_pin_logs off a reader does not hold logs"
+sql "put tunable 'tranlog_pin_logs' 0" >/dev/null
+f=$(first_file)
+start_reader $f
+push_and_wait $f 60 || failexit "log file $f was kept with tranlog_pin_logs off"
+echo "first file now $(first_file)"
+kill -9 $reader; wait $reader 2>/dev/null; reader=""
+sql "put tunable 'tranlog_pin_logs' 1" >/dev/null
+
+echo "Success"
+exit 0

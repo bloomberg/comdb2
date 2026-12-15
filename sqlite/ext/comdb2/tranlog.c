@@ -28,6 +28,7 @@
 #include "parse_lsn.h"
 #include "epochlib.h"
 #include "logrecord.h"
+#include "bdb_api.h"
 
 /* Column numbers */
 #define TRANLOG_COLUMN_START        0
@@ -77,6 +78,7 @@ struct tranlog_cursor {
   int invalidRecord;
   DB_LOGC *logc;             /* Log Cursor */
   DBT data;
+  struct bdb_log_pin *pin;   /* Keeps the log file we read from deletion */
 };
 
 static int tranlogConnect(
@@ -119,6 +121,7 @@ static int tranlogOpen(sqlite3_vtab *p, sqlite3_vtab_cursor **ppCursor){
 
 static int tranlogClose(sqlite3_vtab_cursor *cur){
   tranlog_cursor *pCur = (tranlog_cursor*)cur;
+  bdb_log_pin_release(&pCur->pin);
   if (pCur->openCursor) {
       assert(pCur->logc);
       pCur->logc->close(pCur->logc, 0);
@@ -152,7 +155,7 @@ extern int bdb_am_i_coherent(bdb_state_type *bdb_state);
 /*
 ** Advance a tranlog cursor to the next log entry
 */
-static int tranlogNext(sqlite3_vtab_cursor *cur)
+static int tranlogNextInt(sqlite3_vtab_cursor *cur)
 {
   struct sql_thread *thd = NULL;
   tranlog_cursor *pCur = (tranlog_cursor*)cur;
@@ -183,6 +186,8 @@ static int tranlogNext(sqlite3_vtab_cursor *cur)
       pCur->logc->setflags(pCur->logc, DB_LOG_SILENT_ERR);
       pCur->openCursor = 1;
       pCur->data.flags = DB_DBT_REALLOC;
+      /* pin before the first read; tranlogNext() moves it to the file we're on */
+      bdb_log_pin_set(&pCur->pin, pCur->minLsn.file ? pCur->minLsn.file : 1);
 
       if (pCur->minLsn.file == 0) {
           getflags = DB_FIRST;
@@ -202,8 +207,8 @@ static int tranlogNext(sqlite3_vtab_cursor *cur)
 
   /* Special case for durable first requests: we need to know the lsn */
   if ((pCur->flags & TRANLOG_FLAGS_DURABLE) && getflags == DB_FIRST) {
-      if (pCur->logc->get(
-          pCur->logc, &pCur->curLsn, &pCur->data, getflags) != 0) {
+      if ((rc = pCur->logc->get(
+          pCur->logc, &pCur->curLsn, &pCur->data, getflags)) != 0) {
           logmsg(LOGMSG_ERROR, "%s line %d error getting a log record rc=%d\n",
                   __func__, __LINE__, rc);
           return SQLITE_INTERNAL;
@@ -378,6 +383,16 @@ static inline int parse_lsn(const unsigned char *lsnstr, DB_LSN *lsn)
     lsn->file = file;
     lsn->offset = offset;
     return 0;
+}
+
+/* Advance, then move this reader's pin to the file it is on */
+static int tranlogNext(sqlite3_vtab_cursor *cur)
+{
+  tranlog_cursor *pCur = (tranlog_cursor*)cur;
+  int rc = tranlogNextInt(cur);
+  if (pCur->openCursor && !pCur->invalidRecord)
+      bdb_log_pin_set(&pCur->pin, (int)pCur->curLsn.file);
+  return rc;
 }
 
 /*
