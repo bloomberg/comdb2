@@ -8,6 +8,7 @@
 #include <dbinc/db_int.h>
 #include <dbinc/txn.h>
 #include <dbinc_auto/txn_auto.h>
+#include <dbinc_auto/txn_ext.h>
 #include "phys_rep_lsn.h"
 #include "tranlog.h"
 #include "logrecord.h"
@@ -818,6 +819,47 @@ static int udp_acked_commit(DB_ENV *dbenv, u_int32_t rectype, void *data)
         acked = 0;
     }
     return acked;
+}
+
+/* Commits the source flagged TXN_COMMIT_F_SC_SKIP_MAP (schema-change rebuild writes) don't need cluster acks */
+int physrep_commit_skips_map(bdb_state_type *bdb_state, void *data)
+{
+    DB_ENV *dbenv = bdb_state->dbenv;
+    u_int32_t rectype, opcode;
+
+    LOGCOPY_32(&rectype, data);
+    normalize_rectype(&rectype);
+    switch (rectype) {
+    case DB___txn_regop: {
+        __txn_regop_args *argp;
+        if (__txn_regop_read(dbenv, data, &argp) != 0)
+            return 0;
+        opcode = argp->opcode;
+        free(argp);
+        break;
+    }
+    case DB___txn_regop_gen:
+    case DB___txn_regop_gen_endianize: {
+        __txn_regop_gen_args *argp;
+        if (__txn_regop_gen_read(dbenv, data, &argp) != 0)
+            return 0;
+        opcode = argp->opcode;
+        free(argp);
+        break;
+    }
+    case DB___txn_regop_rowlocks:
+    case DB___txn_regop_rowlocks_endianize: {
+        __txn_regop_rowlocks_args *argp;
+        if (__txn_regop_rowlocks_read(dbenv, data, &argp) != 0)
+            return 0;
+        opcode = argp->opcode;
+        free(argp);
+        break;
+    }
+    default:
+        return 0;
+    }
+    return TXN_COMMIT_SKIPS_MAP(opcode);
 }
 
 int physrep_bdb_wait_for_seqnum(bdb_state_type *bdb_state, DB_LSN *lsn, void *data) {
