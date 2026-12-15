@@ -2005,6 +2005,14 @@ void bdb_upgrade_all_prepared(bdb_state_type *bdb_state);
 
 const char *bdb_get_tmpdir(bdb_state_type *bdb_state);
 
+/* A log reader's pin: log deletion keeps file and everything after it.  Zero-initialize. */
+struct bdb_log_pin {
+    struct bdb_log_pin *prev, *next;
+    int file;
+};
+void bdb_log_pin_set(struct bdb_log_pin *pin, int file);
+void bdb_log_pin_release(struct bdb_log_pin *pin);
+
 int bdb_form_file_name(bdb_state_type *bdb_state, int is_data_file, int filenum,
                        int stripenum, unsigned long long version_num,
                        char *outbuf, size_t buflen);

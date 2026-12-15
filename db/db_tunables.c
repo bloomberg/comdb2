@@ -611,6 +611,7 @@ extern int gbl_debug_fail_verify_requeue;
 extern int gbl_tranlog_incoherent_timeout;
 extern int gbl_tranlog_default_timeout;
 extern int gbl_tranlog_maxpoll;
+extern int gbl_tranlog_pin_logs;
 
 /* Physical replication */
 extern int gbl_blocking_physrep;
