@@ -3135,6 +3135,7 @@ static void new_master_callback_int(void *bdb_handle, int assert_sc_clear)
                 logmsg(LOGMSG_ERROR, "failed trying to resume schema change, if one was in progress it will have to be restarted\n");
             }
             load_auto_analyze_counters();
+            views_test_hold_lk();
             XCHANGE32(gbl_trigger_timepart, 1);
         }
         ctrace("I AM NEW MASTER NODE %s\n", host);

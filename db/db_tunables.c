@@ -202,6 +202,8 @@ extern int gbl_debug_sc_allow_oversized_index;
 extern int gbl_warn_on_check_violation;
 extern int gbl_err_on_check_violation;
 extern int gbl_test_sc_delay_after_unset_running;
+extern int gbl_views_cron_restart_wait_secs;
+extern int gbl_test_views_lk_hold_ms;
 extern int gbl_test_emit_race_delay;
 extern int gbl_track_weighted_queue_metrics_separately;
 extern int gbl_typessql;

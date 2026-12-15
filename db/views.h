@@ -61,6 +61,8 @@ enum view_partition_errors {
     VIEW_ERR_CREATE = -11 /* error with pthread create */
     ,
     VIEW_ERR_ALL_SHARDS = -12 /* last shard was processed */
+    ,
+    VIEW_ERR_BUSY = -13 /* lock busy, retry later */
 };
 
 typedef struct timepart_view timepart_view_t;
@@ -374,6 +376,7 @@ int timepart_replace_inmem_view(struct timepart_view *newview);
  */
 void views_lock(void);
 void views_unlock(void);
+void views_test_hold_lk(void);
 
 /**
  * Dump the timepartition json configuration
