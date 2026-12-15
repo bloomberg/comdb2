@@ -91,6 +91,7 @@ int gbl_sc_last_writer_time = 0;
 pthread_mutex_t gbl_sc_lock = PTHREAD_MUTEX_INITIALIZER;
 int gbl_sc_report_freq = 15; /* seconds between reports */
 int gbl_sc_abort = 0;
+int gbl_timepart_sc_abort_gen = 0;
 /* number of schema changes that have yet to resume */
 volatile uint32_t gbl_sc_resume_start = 0;
 /* see sc_del_unused_files() and sc_del_unused_files_check_progress() */
@@ -279,6 +280,7 @@ typedef struct {
     uint32_t host; /* crc32 of machine name */
     time_t time;
     uint32_t logical_lwm;
+    int timepart;
     char mem[1];
 } sc_table_t;
 
@@ -295,6 +297,28 @@ static int freesc(void *obj, void *arg)
  * while the llmeta is updated somewhere else
  *
  */
+/* time partition schema changes are the only ones views_cron_restart may abort;
+ * a merge is one only when its table is a shard, plain table merges are not */
+static int sc_is_timepart(struct schema_change_type *s, const char *table)
+{
+    if (s->timepartition_name || s->views_locked)
+        return 1;
+    switch (s->partition.type) {
+    case PARTITION_REMOVE:
+    case PARTITION_RETENTION:
+    case PARTITION_ADD_TIMED:
+    case PARTITION_ADD_MANUAL:
+    case PARTITION_ADD_TIMED_RETRO:
+        return 1;
+    case PARTITION_MERGE: {
+        struct dbtable *db = s->db ? s->db : get_dbtable_by_name(table);
+        return db && db->timepartition_name;
+    }
+    default:
+        return 0;
+    }
+}
+
 int sc_set_running(struct ireq *iq, struct schema_change_type *s, char *table,
                    int running, const char *host, time_t time,
                    const char *func, int line)
@@ -305,6 +329,9 @@ int sc_set_running(struct ireq *iq, struct schema_change_type *s, char *table,
 
     assert(running >= 0);
     assert(table);
+
+    /* before the mutex: the shard lookup takes thedb_lock */
+    int timepart = running && s && sc_is_timepart(s, table);
 
     Pthread_mutex_lock(&schema_change_in_progress_mutex);
     if (sc_tables == NULL) {
@@ -338,6 +365,11 @@ int sc_set_running(struct ireq *iq, struct schema_change_type *s, char *table,
 
         sctbl->host = host ? crc32c((uint8_t *)host, strlen(host)) : 0;
         sctbl->time = time;
+        sctbl->timepart = timepart;
+        if (s) {
+            s->is_timepart = sctbl->timepart;
+            s->timepart_abort_gen = ATOMIC_LOAD32(gbl_timepart_sc_abort_gen);
+        }
         hash_add(sc_tables, sctbl);
         if (iq)
             iq->sc_running++;
@@ -386,6 +418,25 @@ done:
     }
 
     return rc;
+}
+
+/* Abort the running time partition schema changes, leaving the others alone.
+ * Returns how many were running. */
+int sc_abort_timepart(void)
+{
+    unsigned int bkt;
+    void *ent;
+    sc_table_t *sctbl;
+    int n = 0;
+
+    Pthread_mutex_lock(&schema_change_in_progress_mutex);
+    for (sctbl = sc_tables ? hash_first(sc_tables, &ent, &bkt) : NULL; sctbl; sctbl = hash_next(sc_tables, &ent, &bkt))
+        n += sctbl->timepart;
+    if (n)
+        ATOMIC_ADD32(gbl_timepart_sc_abort_gen, 1);
+    Pthread_mutex_unlock(&schema_change_in_progress_mutex);
+
+    return n;
 }
 
 void sc_assert_clear(const char *func, int line)
