@@ -1,0 +1,400 @@
+#!/usr/bin/env bash
+# Leaf range cache for index B-trees: index searches may go straight to a
+# leaf cached by the first 8 bytes of its keys (16 for keys longer than 9
+# bytes, leaf_range_cache_index_wide), and must return the same rows as a
+# root descent. Longer keys can share those bytes across many leaves; such
+# lookups may pick the wrong leaf, which must fall back, never give a wrong
+# answer.
+#
+# Every result is compared with one computed here or with the same query
+# forced to scan the table (no index). Indexes:
+#   t_a     int                          (key fits in 8 bytes)
+#   t_ab    int, int                     (compound)
+#   t_s     cstring(48)                  (first 30 bytes shared by every key)
+#   t_sd    cstring(48) desc, int        (descending, shared prefix)
+#   t_u     unique int, with nulls       (uniqnulls; 5-byte keys: 8-byte
+#                                         cache keys)
+#   t_dc    int, datacopy                (covering)
+#   t_g     unique largeint              (9-byte keys, header byte + 8: the
+#                                         longest with 8-byte cache keys)
+#   t_n     int, null in 9 of 10 rows    (most keys have the null header)
+#   t_lc    unique int (3 values), int   (10-byte keys, the shortest with
+#                                         16-byte cache keys: alike in their
+#                                         first 8 bytes, distinct in 16)
+# Searches: equality on whole keys and on key prefixes, ranges, IN lists,
+# joins, and covering lookups; while a writer updates indexed columns,
+# deletes and re-inserts rows (splitting and freeing index leaves); then
+# schema changes while index leaves are cached (an index added, one dropped
+# so later ones are renumbered, the table rebuilt with the other key width:
+# the width of an index is fixed when it opens), and a non-unique index
+# with one value in many leaves (keys sharing their 8 bytes) emptied oldest
+# first. Variants:
+# leaf_range_cache_indexes.test (on), _deep (small pages and a small cache
+# that evicts), _narrow (leaf_range_cache_index_wide 0: 8-byte keys for every
+# index) and _off (leaf_range_cache_indexes 0: index searches must not use
+# the cache).
+set -euo pipefail
+dbname=${1:?database name required}
+sql=${CDB2SQL_EXE:-cdb2sql}
+read -r -a sql_options <<< "${CDB2_OPTIONS:-}"
+rows=${LRC_ROWS:-20000}
+readers=${LRC_READERS:-4}
+iterations=${LRC_READER_ITERATIONS:-6}
+
+query()
+{
+    "$sql" "${sql_options[@]}" --tabs -s "$dbname" default "$1"
+}
+
+batch()
+{
+    "$sql" "${sql_options[@]}" --tabs -s "$dbname" default - > /dev/null
+}
+
+fail()
+{
+    echo "FAIL: $*" >&2
+    exit 1
+}
+
+expect()
+{
+    local actual
+    actual=$(query "$1")
+    if [[ "$actual" != "$2" ]]; then
+        printf 'query: %s\nexpected: %s\nactual: %s\n' "$1" "$2" "$actual" >&2
+        return 1
+    fi
+}
+
+# The query with indexes against the same query that must scan the table.
+same()
+{
+    local a b
+    a=$(query "$1")
+    b=$(query "$2")
+    if [[ "$a" != "$b" ]]; then
+        printf 'indexed: %s\n  -> %s\nscan: %s\n  -> %s\n' "$1" "$a" "$2" "$b" >&2
+        return 1
+    fi
+}
+
+nodes=("")
+[[ -n ${CLUSTER:-} ]] && read -r -a nodes <<< "$CLUSTER"
+
+# A statement on one node (any node if empty): node_sql <node> <sql>.
+node_sql()
+{
+    local host=()
+    [[ -n ${1:-} ]] && host=(--host "$1")
+    "$sql" "${sql_options[@]}" --tabs "$dbname" "${host[@]:-default}" "$2"
+}
+
+node_stat()
+{
+    node_sql "$1" "exec procedure sys.cmd.send('stat lrcache')"
+}
+
+count()
+{
+    local node total=0 v
+    for node in "${nodes[@]}"; do
+        v=$(node_stat "$node" | awk -v k="$1" '$1 == k {print $2; exit}')
+        [[ $v =~ ^[0-9]+$ ]] || fail "node '$node': no numeric '$1' in 'stat lrcache' (got '$v')"
+        total=$((total + v))
+    done
+    echo "$total"
+}
+
+# A value of one file of table t (an index, or data) in 'stat lrcache' on
+# one node (leaf_range_cache_file_stats; a file is shown once it was looked
+# up there): fval <node> <file> <lookups|direct|fallbacks|keybytes>.
+fval()
+{
+    node_stat "$1" | awk -v ix="$2" -v k="$3" '
+        $1 == "file" && $2 == "t" && tolower($3) == tolower(ix) {
+            for (i = 4; i < NF; i += 2) if ($i == k) print $(i + 1); exit }'
+}
+
+# A per-file counter of table t, summed over the nodes: fcount <file> <counter>.
+fcount()
+{
+    local node total=0 v
+    for node in "${nodes[@]}"; do
+        v=$(fval "$node" "$1" "$2")
+        total=$((total + ${v:-0}))
+    done
+    echo "$total"
+}
+
+# The cache key bytes of a file of table t, from the first node that shows
+# it (the same on every node): fkeybytes <file>.
+fkeybytes()
+{
+    local node v
+    for node in "${nodes[@]}"; do
+        v=$(fval "$node" "$1" keybytes)
+        [[ -n $v ]] && { echo "$v"; return 0; }
+    done
+    return 0	# not shown on any node: empty
+}
+
+verify_table()
+{
+    local out
+    out=$(query "exec procedure sys.cmd.verify('t')" 2>&1)
+    [[ $out == *"Verify succeeded"* ]] || fail "verify after $1: $out"
+}
+
+enabled=$(query "select value from comdb2_tunables where name = 'leaf_range_cache'")
+indexes=$(query "select value from comdb2_tunables where name = 'leaf_range_cache_indexes'")
+wide=$(query "select value from comdb2_tunables where name = 'leaf_range_cache_index_wide'")
+slots=$(query "select value from comdb2_tunables where name = 'leaf_range_cache_slots'")
+echo "leaf_range_cache=$enabled leaf_range_cache_indexes=$indexes leaf_range_cache_index_wide=$wide"
+il0=$(count ilookups)
+id0=$(count idirect)
+if0=$(count ifallbacks)
+
+# s: 30 shared characters, then the id (so the first 8 bytes of every key
+# in t_s and t_sd are the same). u: null for every 5th row. lc: 3 values,
+# m: the id, so the first 8 bytes of t_lc keys after the header byte (lc, m's
+# header byte, m's top 3 bytes) are the same in runs of about 85 keys (same
+# lc and m / 256), but their first 16 bytes (with m's last byte) all differ.
+pfx="lrc-shared-prefix-0123456789ab"
+gk=4294967311	# g = id * gk: the 8 bytes after the header differ in every key
+query "create table t(id int primary key, a int, b int, s cstring(48), u int null, c int, pad cstring(100), g largeint, n int null, lc int, m int)" > /dev/null
+query "create index t_a on t(a)" > /dev/null
+query "create index t_ab on t(a, b)" > /dev/null
+query "create index t_s on t(s)" > /dev/null
+query "create index t_sd on t(s desc, b)" > /dev/null
+query "create unique index t_u on t(u)" > /dev/null
+query "create index t_dc on t(c) include all" > /dev/null
+query "create unique index t_g on t(g)" > /dev/null
+query "create index t_n on t(n)" > /dev/null
+query "create unique index t_lc on t(lc, m)" > /dev/null
+query "insert into t select value, value % 1000, value % 7, '$pfx' || printf('%010d', value), case when value % 5 = 0 then null else value end, value, hex(randomblob(20)), value * $gk, case when value % 10 = 0 then value else null end, value % 3, value from generate_series(1, $rows)" > /dev/null
+
+a_sum=0 a37=0 a37_id=0 b3=0
+for ((i = 1; i <= rows; ++i)); do
+    if (( i % 1000 == 37 )); then ((++a37)); ((a37_id += i)); (( i % 7 == 3 )) && ((++b3)); fi
+done
+
+# Readers: each check runs an indexed query and compares with a computed
+# result, or with the same query forced to scan (+col defeats the index).
+# With skip_ag set, the checks on a and g (changed by the index-update
+# phase) are left out.
+checks()
+{
+    local id k
+    id=$(( (RANDOM * 32768 + RANDOM) % rows + 1 ))
+    k=$(printf '%010d' $id)
+    if [[ -z ${skip_ag:-} ]]; then
+        expect "select count(*), sum(id) from t where a = 37" "$a37"$'\t'"$a37_id" || return 1
+        expect "select count(*) from t where a = 37 and b = 3" "$b3" || return 1
+    fi
+    expect "select id from t where s = '$pfx$k'" "$id" || return 1
+    expect "select id from t where s = '${pfx}x'" "" || return 1
+    expect "select count(*) from t where s >= '$pfx$k' and s < '$pfx$(printf '%010d' $((id + 50)))' and id <= $rows" \
+        "$(( id + 50 > rows ? rows - id + 1 : 50 ))" || return 1
+    same "select count(*), sum(id) from t where s like '${pfx}000000$((id % 10))%' and id <= $rows" \
+         "select count(*), sum(id) from t where +s like '${pfx}000000$((id % 10))%' and id <= $rows" || return 1
+    same "select id, b from t where s = '$pfx$k' order by s desc, b" \
+         "select id, b from t where +s = '$pfx$k'" || return 1
+    expect "select id from t where u = $id" "$( (( id % 5 == 0 )) || echo $id)" || return 1
+    expect "select count(*) from t where u is null" "$(( rows / 5 ))" || return 1
+    expect "select c, id from t where c = $id" "$id"$'\t'"$id" || return 1
+    same "select count(*), sum(t.id) from generate_series(1, 400) g cross join t on t.s = '$pfx' || printf('%010d', g.value * 37 % $rows + 1)" \
+         "select count(*), sum(id) from t where +id in (select value * 37 % $rows + 1 from generate_series(1, 400))" || return 1
+    if [[ -z ${skip_ag:-} ]]; then
+        same "select count(*), sum(id) from t where a in (1, 5, 999, 37, 400)" \
+             "select count(*), sum(id) from t where +a in (1, 5, 999, 37, 400)" || return 1
+    fi
+    same "select count(*), sum(c) from t where c between $id and $((id + 300))" \
+         "select count(*), sum(c) from t where +c between $id and $((id + 300))" || return 1
+    if [[ -z ${skip_ag:-} ]]; then
+        expect "select id from t where g = $((id * gk))" "$id" || return 1
+        expect "select id from t where g = $((id * gk + 1))" "" || return 1
+        expect "select count(*) from t where g between $((id * gk)) and $(((id + 99) * gk)) and id <= $rows" \
+            "$(( id + 99 > rows ? rows - id + 1 : 100 ))" || return 1
+        same "select count(*), sum(t.id) from generate_series(1, 400) g cross join t on t.g = (g.value * 37 % $rows + 1) * $gk" \
+             "select count(*), sum(id) from t where +id in (select value * 37 % $rows + 1 from generate_series(1, 400))" || return 1
+    fi
+    expect "select id from t where lc = $((id % 3)) and m = $id" "$id" || return 1
+    expect "select id from t where lc = $(((id + 1) % 3)) and m = $id" "" || return 1
+    same "select count(*), sum(t.id) from generate_series(1, 400) g cross join t on t.lc = (g.value * 37 % $rows + 1) % 3 and t.m = g.value * 37 % $rows + 1" \
+         "select count(*), sum(id) from t where +id in (select value * 37 % $rows + 1 from generate_series(1, 400))" || return 1
+    expect "select id from t where n = $id" "$( (( id % 10 )) || echo $id)" || return 1
+    expect "select count(*) from t where n is null" "$(( rows - rows / 10 ))" || return 1
+    same "select count(*), sum(n) from t where n between $id and $((id + 500)) and id <= $rows" \
+         "select count(*), sum(n) from t where +n between $id and $((id + 500)) and id <= $rows" || return 1
+}
+
+for ((i = 0; i < 3; ++i)); do checks || fail "checks before writes"; done
+verify_table "loading"
+
+reader()
+{
+    local i
+    RANDOM=$1
+    for ((i = 0; i < iterations; ++i)); do
+        checks || return 1
+    done
+}
+
+# The writer keeps every reader's expected result: it changes only columns
+# and rows readers don't count (id > rows, and pad/c of rows the checks
+# don't sum), but moves index entries around: it inserts rows with keys
+# between the existing ones (splitting index leaves), deletes them again
+# (emptying leaves), and rewrites pad (moving rows in the data file).
+stopfile=${TMPDIR:-/tmp}/lrci_stop.$$
+writer()
+{
+    local r=0 lo
+    while [[ ! -f $stopfile ]]; do
+        lo=$(( (r * 997) % rows + 1 ))
+        query "insert into t select $rows + 1 + value, 1000 + value % 50, value % 7, '$pfx' || printf('%010d', $lo + value) || 'x', $rows * 2 + value, $rows * 3 + value, 'w', -1 - value, $rows * 5 + value, value % 3, $rows * 6 + value from generate_series(0, 299)" > /dev/null
+        query "update t set pad = hex(randomblob(40)) where id between $lo and $((lo + 299))" > /dev/null
+        query "delete from t where id > $rows" > /dev/null
+        ((++r))
+    done
+    echo $r > $stopfile.rounds
+}
+rm -f $stopfile $stopfile.rounds
+writer &
+wpid=$!
+pids=()
+for ((r = 1; r <= readers; ++r)); do
+    reader $r &
+    pids+=($!)
+done
+rc=0
+for p in "${pids[@]}"; do wait "$p" || rc=1; done
+touch $stopfile
+wait $wpid || rc=1
+(( rc == 0 )) || fail "concurrent phase"
+rounds=$(cat $stopfile.rounds)
+rm -f $stopfile $stopfile.rounds
+(( rounds > 0 )) || fail "writer made no progress"
+for ((i = 0; i < 3; ++i)); do checks || fail "checks after writes"; done
+verify_table "concurrent phase"
+
+# Index writes: update an indexed column of every row one by one (each
+# deletes the old key and adds the new one), then put it back, and check.
+for ((id = 1; id <= rows; id += 3)); do
+    echo "update t set a = a + 5000 where id = $id"
+done | batch
+expect "select count(*) from t where a >= 5000" "$(( (rows + 2) / 3 ))"
+for ((id = 1; id <= rows; id += 3)); do
+    echo "update t set a = a - 5000 where id = $id"
+done | batch
+expect "select count(*) from t where a >= 5000" 0
+for ((i = 0; i < 3; ++i)); do checks || fail "checks after index updates"; done
+verify_table "index updates"
+
+# Concurrent index writes: 4 sessions update the indexed columns a and g of
+# their own rows (each update finds and deletes the old index keys with
+# write searches, then adds the new ones), while readers run the checks that
+# don't depend on a or g; then the same back.
+updater()
+{
+    local id
+    for ((id = 1 + $1; id <= rows; id += 4)); do
+        echo "update t set a = a $2 5000, g = g $2 1 where id = $id"
+    done | batch
+}
+for sign in + -; do
+    pids=()
+    for ((w = 0; w < 4; ++w)); do updater $w $sign & pids+=($!); done
+    skip_ag=1 reader 7 &
+    rpid=$!
+    rc=0
+    for p in "${pids[@]}"; do wait "$p" || rc=1; done
+    wait $rpid || rc=1
+    (( rc == 0 )) || fail "concurrent index updates ($sign)"
+    expect "select count(*) from t where a >= 5000" "$( [[ $sign == + ]] && echo $rows || echo 0)" ||
+        fail "concurrent index updates ($sign): rows not all updated"
+done
+for ((i = 0; i < 3; ++i)); do checks || fail "checks after concurrent index updates"; done
+verify_table "concurrent index updates"
+
+il=$(( $(count ilookups) - il0 ))
+idr=$(( $(count idirect) - id0 ))
+ifb=$(( $(count ifallbacks) - if0 ))
+# Per index: lookups/direct/fallbacks and cache key bytes. Indexes whose
+# keys differ within their cache key must be answered from the cache; t_s
+# and t_sd (30 shared bytes) may not be. Cache keys are 16 bytes for keys
+# longer than 9 bytes (with the 8-byte genid of an index with duplicates)
+# with leaf_range_cache_index_wide on: all but the unique t_u and t_g.
+per_ix=""
+for ix in t_a t_ab t_g t_dc t_u t_n t_s t_sd t_lc; do
+    per_ix+=" $ix=$(fcount $ix lookups)/$(fcount $ix direct)/$(fcount $ix fallbacks)/$(fkeybytes $ix)"
+done
+echo "per index (lookups/direct/fallbacks/keybytes):$per_ix"
+if [[ $enabled == ON && $indexes == ON ]]; then
+    (( il > 0 )) || fail "index searches never looked in the cache"
+    (( idr > 0 )) || fail "no index search was answered from the cache"
+    for ix in t_a t_ab t_g t_dc t_u t_n; do
+        (( $(fcount $ix direct) > 0 )) || fail "no search of index $ix was answered from the cache"
+    done
+    for ix in t_a t_ab t_g t_dc t_u t_n t_s t_sd t_lc; do
+        (( $(fcount $ix lookups) > 0 )) || continue	# not shown
+        want=8
+        [[ $wide == ON && $ix != t_u && $ix != t_g ]] && want=16
+        [[ $(fkeybytes $ix) == "$want" ]] || fail "index $ix: $(fkeybytes $ix) key bytes, expected $want"
+    done
+    [[ $(fkeybytes data) == 8 ]] || fail "data file: $(fkeybytes data) key bytes, expected 8"
+    (( $(fcount t_lc lookups) > 0 )) || fail "index t_lc was never looked up in the cache"
+    # t_lc: with 16-byte keys, most lookups are answered, if the cache can
+    # hold its leaves (not with a slot limit, as in _deep).
+    if [[ $wide == ON && $slots == 0 ]]; then
+        (( $(fcount t_lc direct) * 2 > $(fcount t_lc lookups) )) ||
+            fail "index t_lc: $(fcount t_lc direct) of $(fcount t_lc lookups) lookups answered with 16-byte keys"
+    fi
+elif [[ $indexes == OFF || $enabled == OFF ]]; then
+    (( il == 0 )) || fail "leaf_range_cache_indexes off but $il index lookups"
+    for ix in t_a t_ab t_g t_dc t_u t_n t_s t_sd t_lc; do
+        (( $(fcount $ix lookups) == 0 )) || fail "leaf_range_cache_indexes off but index $ix was looked up"
+    done
+fi
+# Schema changes with index leaves cached: every handle is replaced, and an
+# index dropped renumbers the later ones. The checks must still pass.
+query "create index t_c on t(c)" > /dev/null
+checks || fail "checks after adding an index"
+query "drop index t_ab on t" > /dev/null
+checks || fail "checks after dropping an index"
+# The rebuild reopens the indexes with the other key width (for every node).
+other=$([[ $wide == ON ]] && echo 0 || echo 1)
+for node in "${nodes[@]}"; do
+    node_sql "$node" "put tunable leaf_range_cache_index_wide $other" > /dev/null
+done
+query "rebuild t" > /dev/null
+checks || fail "checks after rebuilding the table"
+if [[ $enabled == ON && $indexes == ON ]]; then
+    want=$([[ $other == 1 ]] && echo 16 || echo 8)
+    [[ $(fkeybytes t_lc) == "$want" ]] || fail "after the rebuild, index t_lc: $(fkeybytes t_lc) key bytes, expected $want"
+    [[ $(fkeybytes t_u) == 8 ]] || fail "after the rebuild, index t_u: $(fkeybytes t_u) key bytes, expected 8"
+fi
+verify_table "schema changes"
+
+# One value in many leaves of a non-unique index (keys: header, k, genid):
+# leaves split off within one genid second start with the same 8 bytes.
+# Delete those rows oldest first, 100 at a time (each delete finds its index
+# key with a write search), checking the count after every batch.
+query "create table q(id int primary key, k int, pad cstring(64))" > /dev/null
+query "create index q_k on q(k)" > /dev/null
+for ((o = 0; o < 6000; o += 1000)); do
+    query "insert into q select $o + value, case when value % 4 = 0 then value else 5 end, hex(randomblob(24)) from generate_series(1, 1000)" > /dev/null
+done
+left=4500
+expect "select count(*) from q where k = 5" "$left"
+while (( left > 0 )); do
+    query "delete from q where k = 5 and id in (select id from q where k = 5 order by id limit 100)" > /dev/null
+    left=$((left - 100))
+    expect "select count(*), coalesce(min(id), 0) > 0 from q where k = 5" "$left"$'\t'"$(( left > 0 ))"
+    expect "select count(*) from q where k = 5" "$(query "select count(*) from q where +k = 5")"
+done
+expect "select count(*) from q" "1500"
+query "drop table q" > /dev/null
+
+query "drop table t" > /dev/null
+echo "PASS: cache=$enabled indexes=$indexes writer_rounds=$rounds ilookups=$il idirect=$idr ifallbacks=$ifb"

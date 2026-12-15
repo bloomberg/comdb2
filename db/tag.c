@@ -5677,6 +5677,24 @@ static void update_fld_hints(dbtable *tbl)
     }
 }
 
+/* Tell the leaf range cache the first byte of each index's non-null keys:
+ * the header byte of the first column's value, inverted with the value in a
+ * descending column when sort_nulls_correctly inverts headers too. */
+static void set_lrc_ixhdr(dbtable *tbl)
+{
+    struct schema *ondisk = tbl->schema;
+    if (ondisk == NULL)
+        return;
+    for (int i = 0; i < ondisk->nix; ++i) {
+        struct schema *ix = ondisk->ix[i];
+        uint8_t hdr = 0;
+        bset(&hdr, data_bit);
+        if (ix->nmembers > 0 && (ix->member[0].flags & INDEX_DESCEND) && gbl_sort_nulls_correctly)
+            hdr = ~hdr;
+        bdb_set_lrc_ixhdr(tbl->handle, i, hdr);
+    }
+}
+
 void set_bdb_option_flags(dbtable *tbl, int odh, int ipu, int isc, int ver,
                           int compr, int blob_compr, int datacopy_odh)
 {
@@ -5688,6 +5706,7 @@ void set_bdb_option_flags(dbtable *tbl, int odh, int ipu, int isc, int ver,
     bdb_set_csc2_version(handle, ver);
     bdb_set_datacopy_odh(handle, datacopy_odh);
     bdb_set_key_compression(handle);
+    set_lrc_ixhdr(tbl);
 }
 
 void set_bdb_queue_option_flags(dbtable *tbl, int odh, int compr, int persist)

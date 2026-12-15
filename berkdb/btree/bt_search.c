@@ -72,6 +72,7 @@ static const char revid[] = "$Id: bt_search.c,v 11.47 2003/06/30 17:19:35 bostic
 #include <unistd.h>
 #include <util.h>
 
+#include <comdb2_atomic.h>
 #include <logmsg.h>
 #include <sys_wrap.h>
 #include <timer_util.h>
@@ -314,10 +315,24 @@ genidsetzero(void *g)
  * Searches that may use the leaf range cache (bt_lrcache.h): plain reads of
  * one 8-byte key in a data file, from its root, by DB_SET, DB_GET_BOTH,
  * DB_GET_BOTH_RANGE or DB_SET_RANGE, on cursors that read current pages
- * and take page locks. Files using the genid page hash are left to it, and
- * page latches are left out because they can wait despite DB_LOCK_NOWAIT.
+ * and take page locks. With leaf_range_cache_indexes, the same searches of
+ * any key (whole or a prefix) in an index file that compares keys with
+ * memcmp and has no duplicates. Files using the genid page hash are left to
+ * it, and page latches are left out because they can wait despite
+ * DB_LOCK_NOWAIT.
  */
 extern int use_page_latches(DB_ENV *);
+extern __thread int waitdie_deadlock;
+
+static inline int
+__bam_lrc_file_ok(DB *dbp, const DBT *key)
+{
+	if (dbp->is_datafile)
+		return (key->size == GENID_SIZE);
+	return (dbp->is_ixfile && gbl_leaf_range_cache_indexes &&
+	    key->size > 0 && !F_ISSET(dbp, DB_AM_DUP | DB_AM_DUPSORT) &&
+	    ((BTREE *)dbp->bt_internal)->bt_compare == __bam_defcmp);
+}
 
 static inline int
 __bam_lrc_ok(DBC *dbc, db_pgno_t root_pgno, const DBT *key,
@@ -325,7 +340,7 @@ __bam_lrc_ok(DBC *dbc, db_pgno_t root_pgno, const DBT *key,
 {
 	DB *dbp = dbc->dbp;
 
-	return (dbp->is_datafile && key->size == GENID_SIZE &&
+	return (__bam_lrc_file_ok(dbp, key) &&
 	    (flags == (S_READ | S_DUPFIRST) || flags == S_FIND ||
 	    flags == (S_FIND | S_EXACT)) &&
 	    recnop == NULL && root_pgno == PGNO_INVALID &&
@@ -344,17 +359,28 @@ __bam_lrc_ok(DBC *dbc, db_pgno_t root_pgno, const DBT *key,
  * should descend from the root instead.
  */
 static int
-__bam_lrc_get(DBC *dbc, const DBT *key, DB_LOCK *lockp, PAGE **hp)
+__bam_lrc_get(DBC *dbc, const DBT *key, int kind, DB_LOCK *lockp, PAGE **hp)
 {
 	DB *dbp = dbc->dbp;
 	db_pgno_t pg;
+	int wd;
 
-	if (!lrc_find(dbp, key->data, &pg))
+	if (kind & LRC_K_INDEX)
+		lrc_count(LRC_ILOOKUP);
+	lrc_fcount(dbp, LRC_F_LOOKUP);
+	if (!lrc_find(dbp, key->data, key->size, &pg))
 		return (DB_NOTFOUND);
 	if (gbl_leaf_range_cache_test_delay_us)
 		usleep(gbl_leaf_range_cache_test_delay_us);
+	/*
+	 * Wait-die (distributed transactions) can refuse even a request that
+	 * doesn't wait, and then marks the request as a distributed deadlock.
+	 * The cached page may not be one the search needs: don't leave that.
+	 */
+	wd = waitdie_deadlock;
 	if (__db_lget(dbc, 0, pg, DB_LOCK_READ, DB_LOCK_NOWAIT, lockp) != 0) {
-		lrc_count(LRC_FALLBACK);
+		waitdie_deadlock = wd;
+		lrc_count_fallback(dbp, kind);
 		return (DB_NOTFOUND);
 	}
 	if (PAGEGET(dbc, dbp->mpf, &pg, 0, hp) == 0) {
@@ -363,41 +389,45 @@ __bam_lrc_get(DBC *dbc, const DBT *key, DB_LOCK *lockp, PAGE **hp)
 		PAGEPUT(dbc, dbp->mpf, *hp, 0);
 	}
 	/* Not a leaf any more, or past the end of the file. */
-	lrc_count(LRC_FALLBACK);
+	lrc_count_fallback(dbp, kind);
 	(void)__LPUT(dbc, *lockp);
-	lrc_drop(dbp, key->data, pg);
+	lrc_drop(dbp, key->data, key->size, pg);
 	return (DB_NOTFOUND);
 }
 
 /*
- * Narrow [*lo, *hi] to the keys that internal page h routes to child indx.
- * Clears *save if the bounds can't be expressed (overflow or long keys).
- * A separator shorter than 8 bytes compares like itself padded with zeros.
+ * Narrow [*lo, *hi] to the keys that internal page h routes to child indx,
+ * as cache keys (lrc_key: 8 or 16 bytes). Clears *save if the bounds can't
+ * be expressed (a separator on an overflow page). A separator shorter than a
+ * cache key compares like itself padded with zeros; a longer one is cut,
+ * which keeps lo a lower bound, and makes hi leave out the keys of child
+ * indx that share their cache key with the next separator: those go to the
+ * next parent's entries, where lrc_find refuses them or they miss.
  */
 static inline void
-__bam_lrc_bounds(DB *dbp, PAGE *h, db_indx_t indx, uint64_t *lo,
-    uint64_t *hi, int *save)
+__bam_lrc_bounds(DB *dbp, PAGE *h, db_indx_t indx, lrc_k_t *lo,
+    lrc_k_t *hi, int *save)
 {
 	BINTERNAL *bi;
-	uint64_t v;
+	lrc_k_t v;
 
 	if (indx > 0) {
 		bi = GET_BINTERNAL(dbp, h, indx);
-		if (B_TYPE(bi) != B_KEYDATA || bi->len > GENID_SIZE) {
+		if (B_TYPE(bi) != B_KEYDATA) {
 			*save = 0;
 			return;
 		}
-		v = lrc_key(bi->data, bi->len);
+		v = lrc_key(dbp, bi->data, bi->len);
 		if (v > *lo)
 			*lo = v;
 	}
 	if (indx + 1 < NUM_ENT(h)) {
 		bi = GET_BINTERNAL(dbp, h, indx + 1);
-		if (B_TYPE(bi) != B_KEYDATA || bi->len > GENID_SIZE) {
+		if (B_TYPE(bi) != B_KEYDATA) {
 			*save = 0;
 			return;
 		}
-		v = lrc_key(bi->data, bi->len);
+		v = lrc_key(dbp, bi->data, bi->len);
 		if (v == 0) {
 			*save = 0;
 			return;
@@ -447,8 +477,8 @@ __bam_search(dbc, root_pgno, key, flags, stop, recnop, exactp)
 	int add_to_hash = 0;
 	db_pgno_t hash_pg = 0;
 	db_pgno_t pg_copy = 0;
-	int lrc_ok = 0, lrc_try = 0, lrc_save = 0, lrc_fast = 0;
-	uint64_t lrc_lo, lrc_hi;
+	int lrc_ok = 0, lrc_try = 0, lrc_save = 0, lrc_fast = 0, lrc_kind = 0;
+	lrc_k_t lrc_lo, lrc_hi;
 
 	struct timeval before, after, diff;
 
@@ -459,8 +489,12 @@ __bam_search(dbc, root_pgno, key, flags, stop, recnop, exactp)
 	recno = 0;
 
 	if (gbl_leaf_range_cache &&
-	    __bam_lrc_ok(dbc, root_pgno, key, flags, recnop))
-		lrc_ok = lrc_try = 1;
+	    __bam_lrc_ok(dbc, root_pgno, key, flags, recnop)) {
+		lrc_ok = 1;
+		/* An index file's keys can't be read until lrc_learn. */
+		lrc_try = !dbp->is_ixfile || ATOMIC_LOAD32(dbp->lrc_ixhdr) != 0;
+		lrc_kind = dbp->is_ixfile ? LRC_K_INDEX : 0;
+	}
 
 	BT_STK_CLR(cp);
 
@@ -495,12 +529,12 @@ try_again:
 
 	lrc_save = lrc_ok;	/* copy the leaves' parent into the cache */
 	lrc_lo = 0;
-	lrc_hi = UINT64_MAX;
+	lrc_hi = lrc_kmax(dbp);
 
 	/* Leaf range cache: at most one attempt per search. */
 	if (lrc_try) {
 		lrc_try = 0;
-		if (__bam_lrc_get(dbc, key, &lock, &h) == 0) {
+		if (__bam_lrc_get(dbc, key, lrc_kind, &lock, &h) == 0) {
 			lrc_fast = 1;
 			pg = PGNO(h);
 			goto got_pg;
@@ -741,11 +775,11 @@ got_pg:func = t->bt_compare;
 			if (lrc_fast && (NUM_ENT(h) == 0 ||
 			    (base == 0 && PREV_PGNO(h) != PGNO_INVALID) ||
 			    (base >= NUM_ENT(h) && NEXT_PGNO(h) != PGNO_INVALID))) {
-				lrc_count(LRC_FALLBACK);
+				lrc_count_fallback(dbp, lrc_kind);
 				goto lrc_fallback;
 			}
 			if (lrc_fast) {
-				lrc_count(LRC_DIRECT);
+				lrc_count_direct(dbp, lrc_kind);
 #if USE_BTPF
 				/* No descent: forget the last parent pages. */
 				for (i = 1; i < RMBR_LVL; i++)
@@ -795,6 +829,8 @@ next:		if (recnop != NULL)
 			for (i = 0; i < indx; ++i)
 				recno += GET_BINTERNAL(dbp, h, i)->nrecs;
 
+		if (lrc_save && dbp->is_ixfile && !lrc_learn(dbp, h))
+			lrc_save = 0;	/* at the root: nothing read yet */
 		if (lrc_save) {
 			if (h->level == LEAFLEVEL + 1) {
 				/* h routes [lrc_lo, lrc_hi] to its leaves. */
@@ -1052,7 +1088,7 @@ found:	*exactp = 1;
 	INTERNAL_PTR_CHECK(cp == dbc->internal);
 
 	if (lrc_fast)
-		lrc_count(LRC_DIRECT);
+		lrc_count_direct(dbp, lrc_kind);
 
 #if USE_BTPF
 	// ################### PAGE FAULT

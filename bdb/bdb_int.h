@@ -712,6 +712,8 @@ struct bdb_state_tag {
     signed char ixdups[MAXINDEX];     /* 1 if ix allows dupes, else 0 */
     signed char
         ixrecnum[MAXINDEX]; /* 1 if we turned on recnum mode for btrees */
+    uint32_t lrc_ixhdr[MAXINDEX]; /* leaf range cache: 0x100 | the first byte
+                                     of non-null keys, from the schema */
 
     short keymaxsz; /* size of the keymax buffer */
 

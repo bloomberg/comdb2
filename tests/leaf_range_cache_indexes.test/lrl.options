@@ -1,0 +1,7 @@
+# Small buffer pool so leaf pages are evicted and reused while cached.
+cachekbmin 4096
+cache 4 mb
+leaf_range_cache 1
+leaf_range_cache_indexes 1
+# Per-index counters, checked at the end.
+leaf_range_cache_file_stats 1

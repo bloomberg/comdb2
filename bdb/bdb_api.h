@@ -2171,6 +2171,13 @@ void bdb_show_reptimes_compact(bdb_state_type *bdb_state);
 
 void bdb_disable_replication_time_tracking(bdb_state_type *bdb_state);
 void bdb_set_key_compression(bdb_state_type *);
+/* Leaf range cache: the first byte of the index's non-null keys. */
+void bdb_set_lrc_ixhdr(bdb_state_type *, int ix, uint8_t hdr);
+/* Leaf range cache counters of the data files (ix -1) or an index, if
+   leaf_range_cache_file_stats: lookups, direct, fallbacks. Returns the
+   bytes of its cache keys (8, or 16 for wide index keys), 0 if no file. */
+#define BDB_LRC_FILE_STATS 3
+int bdb_lrc_file_stats(bdb_state_type *, int ix, uint64_t out[BDB_LRC_FILE_STATS]);
 void bdb_print_compression_flags(bdb_state_type *);
 
 int bdb_recovery_start_lsn(bdb_state_type *bdb_state, char *lsnout, int lsnlen);

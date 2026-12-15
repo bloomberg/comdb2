@@ -88,6 +88,7 @@
 #include "endian_core.h"
 #include "bdb_osqltrn.h"
 #include "comdb2_atomic.h"
+#include <btree/bt_lrcache.h>
 
 #include "printformats.h"
 #include "util.h"
@@ -4875,6 +4876,20 @@ deadlock_again:
                 logmsg(LOGMSG_FATAL, "unable to get pagesize for ix %d\n", i);
                 exit(1);
             }
+            /* Leaf range cache key width, fixed for the handle (its entries
+               are made with it) and set before the handle can use the cache:
+               keys longer than a header byte and 8 bytes, with the genid every
+               key of an index with duplicates ends with, get 16 bytes. Keys of
+               a unique index with nulls end with 8 more bytes too (zeros, or
+               the genid if the key has a null), not counted: they only tell
+               apart keys equal in their columns. */
+            bdb_state->dbp_ix[i]->lrc_w =
+                gbl_leaf_range_cache_index_wide && bdb_state->ixlen[i] + (bdb_state->ixdups[i] ? 8 : 0) > 9 ? 2 : 1;
+            /* Record-number trees keep a whole page stack: no leaf cache. */
+            if (!bdb_state->ixrecnum[i])
+                bdb_state->dbp_ix[i]->is_ixfile = 1;
+            /* The header byte from the schema, if comdb2 gave it already. */
+            bdb_state->dbp_ix[i]->lrc_ixhdr = bdb_state->lrc_ixhdr[i];
         }
     } /* end of non-open-lite block */
 
@@ -9158,4 +9173,36 @@ int bdb_debug_log_data(bdb_state_type *bdb_state, tran_type *trans, int inop, vo
     dta.size = len;
     dta.data = data;
     return bdb_state->dbenv->debug_log(bdb_state->dbenv, tid, &op, NULL, &dta);
+}
+
+void bdb_set_lrc_ixhdr(bdb_state_type *bdb_state, int ix, uint8_t hdr)
+{
+    uint32_t v = 0x100 | hdr, none = 0;
+
+    if (ix < 0 || ix >= MAXINDEX)
+        return;
+    bdb_state->lrc_ixhdr[ix] = v;
+    /* An open file takes it unless a search already chose one (entries
+       may exist for that one): it must never change. */
+    if (bdb_state->dbp_ix[ix] != NULL)
+        (void)CAS32(bdb_state->dbp_ix[ix]->lrc_ixhdr, none, v);
+}
+
+typedef char bdb_lrc_file_stats_size_check[BDB_LRC_FILE_STATS == LRC_F_N ? 1 : -1];
+
+int bdb_lrc_file_stats(bdb_state_type *bdb_state, int ix, uint64_t out[BDB_LRC_FILE_STATS])
+{
+    int s;
+
+    memset(out, 0, LRC_F_N * sizeof(out[0]));
+    if (ix >= 0) {
+        if (ix >= bdb_state->numix || bdb_state->dbp_ix[ix] == NULL)
+            return 0;
+        lrc_file_stats(bdb_state->dbp_ix[ix], out);
+        return lrc_key_bytes(bdb_state->dbp_ix[ix]);
+    }
+    for (s = 0; s < bdb_state->attr->dtastripe; s++)
+        if (bdb_state->dbp_data[0][s] != NULL)
+            lrc_file_stats(bdb_state->dbp_data[0][s], out);
+    return 8;
 }
