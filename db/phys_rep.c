@@ -67,6 +67,7 @@ static unsigned int lag_file, lag_offset;
 static time_t lag_measured, lag_last_trace;
 /* The leader waits for its cluster to ack each applied commit; costs a round trip per commit */
 int gbl_physrep_wait_cluster_acks = 0;
+static int commits_since_wait = 0;
 int gbl_physrep_reconnect_interval = 3600; // force re-registration every hour
 int gbl_physrep_reconnect_penalty = 0;
 int gbl_blocking_physrep = 1;
@@ -150,6 +151,7 @@ extern char gbl_dbname[];
 int sc_ready(void);
 int is_commit(u_int32_t rectype);
 int physrep_bdb_wait_for_seqnum(bdb_state_type *bdb_state, DB_LSN *lsn, void *data);
+int physrep_commit_skips_map(bdb_state_type *bdb_state, void *data);
 
 /* Physrep worker thread only: suppresses repeated seqnum-wait failures */
 static int last_waitrc = 0;
@@ -853,7 +855,20 @@ static LOG_INFO handle_record(cdb2_hndl_tp *repl_db, LOG_INFO prev_info)
         /* The systable returns the tagged on-disk rectype; is_commit() wants it bare */
         u_int32_t bare_rectype = (u_int32_t)*rectype;
         normalize_rectype(&bare_rectype);
-        if (gbl_physrep_wait_cluster_acks && is_commit(bare_rectype)) {
+        int wait_acks = gbl_physrep_wait_cluster_acks > 0 && is_commit(bare_rectype);
+        if (wait_acks && physrep_commit_skips_map(thedb->bdb_env, blob)) {
+            wait_acks = 0;
+            if (gbl_physrep_debug) {
+                physrep_logmsg(LOGMSG_USER,
+                               "%s:%d: Commit record (lsn %d:%d) is flagged sc-skip-map, not waiting for acks\n",
+                               __func__, __LINE__, file, offset);
+            }
+        }
+        /* Like a master during a schema change, only every Nth commit waits; its ack covers the earlier ones */
+        if (wait_acks && ++commits_since_wait < gbl_physrep_wait_cluster_acks)
+            wait_acks = 0;
+        if (wait_acks) {
+            commits_since_wait = 0;
             if (gbl_physrep_debug) {
                 physrep_logmsg(LOGMSG_USER, "%s:%d: Got commit record (lsn %d:%d), going to wait for other nodes to ack\n",
                                __func__, __LINE__, file, offset);
