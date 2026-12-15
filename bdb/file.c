@@ -70,6 +70,7 @@
 #include <str0.h>
 
 #include <dbinc/db.h>
+#include <dbinc/queue.h>
 #include <epochlib.h>
 
 #include <net.h>
@@ -301,6 +302,78 @@ static void bdb_checkpoint_list_delete_log(int filenum)
     bdb_gbl_recoverable_timestamp = ckp->timestamp;
 
     Pthread_mutex_unlock(&ckp_lst_mtx);
+}
+
+/* A log reader's pin: log deletion keeps file and everything after it */
+struct bdb_log_pin {
+    LIST_ENTRY(bdb_log_pin) lnk;
+    int file;
+    time_t moved; /* when the reader last reached a new file */
+};
+
+int gbl_tranlog_pin_logs = 1;
+int gbl_tranlog_pin_max_age_sec = 600;
+static pthread_mutex_t log_pin_lk = PTHREAD_MUTEX_INITIALIZER;
+static LIST_HEAD(, bdb_log_pin) log_pins = LIST_HEAD_INITIALIZER(log_pins);
+
+void bdb_log_pin_set(struct bdb_log_pin **pinp, int file)
+{
+    if (file <= 0 || (*pinp && (*pinp)->file == file))
+        return;
+    Pthread_mutex_lock(&log_pin_lk);
+    if (*pinp == NULL) {
+        *pinp = calloc(1, sizeof(struct bdb_log_pin));
+        if (*pinp == NULL) {
+            Pthread_mutex_unlock(&log_pin_lk);
+            logmsg(LOGMSG_ERROR, "%s: out of memory, log file %d not pinned\n", __func__, file);
+            return;
+        }
+        LIST_INSERT_HEAD(&log_pins, *pinp, lnk);
+    }
+    (*pinp)->file = file;
+    (*pinp)->moved = time(NULL);
+    Pthread_mutex_unlock(&log_pin_lk);
+}
+
+void bdb_log_pin_release(struct bdb_log_pin **pinp)
+{
+    if (*pinp == NULL)
+        return;
+    Pthread_mutex_lock(&log_pin_lk);
+    LIST_REMOVE(*pinp, lnk);
+    Pthread_mutex_unlock(&log_pin_lk);
+    free(*pinp);
+    *pinp = NULL;
+}
+
+/* Lowest log file a reader has pinned, or 0.
+ * A reader that hasn't reached a new file in tranlog_pin_max_age_sec is stalled and stops counting. */
+static int bdb_log_pin_lowest(void)
+{
+    static time_t lastwarn;
+    int low = 0, stale = 0;
+    time_t now = time(NULL);
+    if (!gbl_tranlog_pin_logs)
+        return 0;
+    Pthread_mutex_lock(&log_pin_lk);
+    struct bdb_log_pin *p;
+    LIST_FOREACH(p, &log_pins, lnk)
+    {
+        if (gbl_tranlog_pin_max_age_sec > 0 && now - p->moved > gbl_tranlog_pin_max_age_sec) {
+            if (stale == 0 || p->file < stale)
+                stale = p->file;
+            continue;
+        }
+        if (low == 0 || p->file < low)
+            low = p->file;
+    }
+    if (stale && (low == 0 || stale < low) && now - lastwarn >= 60) {
+        logmsg(LOGMSG_WARN, "%s: ignoring a comdb2_transaction_logs reader stalled at log file %d for over %ds\n",
+               __func__, stale, gbl_tranlog_pin_max_age_sec);
+        lastwarn = now;
+    }
+    Pthread_mutex_unlock(&log_pin_lk);
+    return low;
 }
 
 static void bdb_modsnap_delete_log(bdb_state_type *bdb_state, int filenum,
@@ -3919,6 +3992,15 @@ static void delete_log_files_int(bdb_state_type *bdb_state)
     /* Keep what a live downstream physrep still needs (bounded by physrep_minlog_max_files) */
     physrep_update_low_file_num(&lowfilenum, &local_lowfilenum);
 
+    /* Applied last so unpinned_lowfilenum is what would be deleted without readers; only this node is pinned */
+    int pinned = bdb_log_pin_lowest();
+    int unpinned_lowfilenum = lowfilenum;
+    if (pinned > 0 && pinned - 1 < lowfilenum) {
+        if (bdb_state->attr->debug_log_deletion)
+            logmsg(LOGMSG_USER, "%s: Setting lowfilenum to %d for a transaction log reader\n", __func__, pinned - 1);
+        lowfilenum = pinned - 1;
+    }
+
     delete_adjacent = 1;
     /* ask berk for a list of files that it thinks we can delete */
     rc = bdb_state->dbenv->log_archive(bdb_state->dbenv, &list, 0);
@@ -4183,6 +4265,15 @@ static void delete_log_files_int(bdb_state_type *bdb_state)
                 if (ctrace_info)
                     ctrace("not deleting %s, lowfilenum %d adj %d\n",
                            *file, lowfilenum, delete_adjacent);
+                /* Every other check passed: only a reader's pin keeps this file */
+                if (delete_adjacent && filenum <= unpinned_lowfilenum) {
+                    static time_t lastwarn;
+                    if (now - lastwarn >= 60) {
+                        logmsg(LOGMSG_WARN, "%s: keeping %s for a comdb2_transaction_logs reader at log file %d\n",
+                               __func__, *file, pinned);
+                        lastwarn = now;
+                    }
+                }
                 delete_adjacent = 0;
             }
         }

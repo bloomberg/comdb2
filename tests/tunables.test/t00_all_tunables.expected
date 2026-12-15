@@ -1149,6 +1149,8 @@
 (name='tranlog_default_timeout', description='Default timeout for tranlog queries.  (Default: 30)', type='INTEGER', value='30', read_only='N')
 (name='tranlog_incoherent_timeout', description='Timeout in seconds for incoherent tranlog. (Default: 10)', type='INTEGER', value='10', read_only='N')
 (name='tranlog_maxpoll', description='Tranlog timeout in seconds for blocking poll. (Default: 60)', type='INTEGER', value='60', read_only='N')
+(name='tranlog_pin_logs', description='Log deletion keeps the log files open comdb2_transaction_logs queries are reading. (Default: on)', type='BOOLEAN', value='ON', read_only='N')
+(name='tranlog_pin_max_age_sec', description='Log deletion ignores a comdb2_transaction_logs reader that hasn't reached a new log file in this many seconds; 0 = never. (Default: 600)', type='INTEGER', value='600', read_only='N')
 (name='transaction_grace_period', description='Time to wait for connections with pending transactions to go away on exit. (Default: 60)', type='INTEGER', value='60', read_only='N')
 (name='transactional_drop_plus_rename', description='Allow dropping a table and then renaming a table to have the same name as the dropped table in a transaction (default on)', type='BOOLEAN', value='ON', read_only='N')
 (name='transient_page_reallocation', description='Orphaned pages are maintained locally', type='BOOLEAN', value='OFF', read_only='N')
