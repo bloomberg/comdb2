@@ -625,6 +625,36 @@ int send_rep_log_req(DB_ENV *dbenv, char *master_eid, DB_LSN *startlsn, DB_LSN *
 	return rc;
 }
 
+/* Re-request a refused record: sent even when sql logfill would suppress the request, since
+ * logfill only fetches across a gap and a refused tail record leaves none */
+static int send_refused_log_req(DB_ENV *dbenv, char *master_eid, DB_LSN *lsn, const char *func, int line)
+{
+	static pthread_mutex_t lk = PTHREAD_MUTEX_INITIALIZER;
+	static DB_LSN last_lsn = {0};
+	static int64_t last_ms = 0;
+	int64_t now = comdb2_time_epochms();
+
+	/* A physrep leader has nobody to ask: its physrep worker reconnects instead */
+	REP *rep = ((DB_REP *)dbenv->rep_handle)->region;
+	if (F_ISSET(rep, REP_F_MASTER))
+		return 0;
+	/* At most one request per refused LSN per 100ms: resend loops would otherwise multiply */
+	Pthread_mutex_lock(&lk);
+	if (log_compare(lsn, &last_lsn) == 0 && now - last_ms < 100) {
+		Pthread_mutex_unlock(&lk);
+		return 0;
+	}
+	last_lsn = *lsn;
+	last_ms = now;
+	Pthread_mutex_unlock(&lk);
+
+	int rc = __rep_send_message(dbenv, master_eid, REP_LOG_REQ, lsn, NULL, 0, NULL);
+	if (gbl_verbose_fills)
+		logmsg(LOGMSG_USER, "%s refused-record rep_log_req from %s line %d %d:%d rc=%d\n",
+		       rc != 0 ? "FAILED SENDING" : "SENT", func, line, lsn->file, lsn->offset, rc);
+	return rc;
+}
+
 static void *apply_thread(void *arg) 
 {
 	struct bdb_state_tag *bdb_state = gbl_bdb_state;
@@ -790,7 +820,8 @@ static void *apply_thread(void *arg)
 			}
 			BDB_RELLOCK();
 
-			if (ret != 0 && ret != DB_REP_ISPERM && ret != DB_REP_NOTPERM)
+			/* A refused record (chain mismatch) is re-requested like a gap */
+			if (ret != 0 && ret != DB_REP_ISPERM && ret != DB_REP_NOTPERM && ret != DB_LOG_CHAIN_MISMATCH)
 				abort();
 			/* If this is null, we've stuck both in gbl_inmem_repdb */
 			if (rec.data) {
@@ -1736,7 +1767,8 @@ more:
 			goto errlock;
 		}
 
-		if ((ret == 0 || ret == DB_REP_ISPERM) && rp->rectype == REP_LOG_MORE && !gbl_decoupled_logputs) {
+		if ((ret == 0 || ret == DB_REP_ISPERM || ret == DB_LOG_CHAIN_MISMATCH) && rp->rectype == REP_LOG_MORE &&
+		    !gbl_decoupled_logputs) {
 			MUTEX_LOCK(dbenv, db_rep->rep_mutexp);
 			master = rep->master_id;
 			MUTEX_UNLOCK(dbenv, db_rep->rep_mutexp);
@@ -3614,6 +3646,15 @@ __rep_apply_int(dbenv, rp, rec, ret_lsnp, commit_gen, rep_gen, decoupled)
 			 */
 
 			ret = __log_rep_put(dbenv, &rp->lsn, rec);
+			/* Refused: nothing was written, so apply nothing and ask for the record again now */
+			if (ret == DB_LOG_CHAIN_MISMATCH) {
+				MUTEX_LOCK(dbenv, db_rep->rep_mutexp);
+				eid = db_rep->region->master_id;
+				MUTEX_UNLOCK(dbenv, db_rep->rep_mutexp);
+				if (eid != db_eid_invalid)
+					send_refused_log_req(dbenv, eid, &rp->lsn, __func__, __LINE__);
+				goto err;
+			}
 			if (ret == 0) {
 				/*
 				 * We may miscount if we race, since we
@@ -3695,7 +3736,8 @@ gap_check:		use_range = 0;
 				 * the checkpoint record to this replicant's logfile.
 				 */
 
-				ret = __log_rep_put(dbenv, &rp->lsn, rec);
+				/* Already dequeued: refusing it here would desync the gap queue */
+				ret = __log_rep_put_noverify(dbenv, &rp->lsn, rec);
 				/*
 				 * We may miscount if we race, since we
 				 * don't currently hold the rep mutex.

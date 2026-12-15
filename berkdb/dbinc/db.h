@@ -1529,6 +1529,7 @@ typedef enum {
 
 #define  DB_REP_STALEMASTER	(-31002) /* mismatch client/master identities */
 #define DB_LOG_TRUNCATED (-31003) /* the transaction log was truncated */
+#define DB_LOG_CHAIN_MISMATCH (-31004) /* received record does not chain to the log's last record */
 
 /* DB (private) error return codes. */
 #define DB_IGNORED			(-30900) /* Ignore logging to this btree */

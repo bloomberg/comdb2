@@ -154,6 +154,45 @@ static int logfill_request_failed(int rc)
     return rc == CDB2ERR_REJECTED || rc == CDB2ERR_CONNECT_ERROR || rc == CDB2ERR_TRAN_IO_ERROR;
 }
 
+/* Persistent refusals mean our log diverged: let normal replication take over, it re-verifies.
+ * Only log progress resets the count; a record that is merely queued doesn't. */
+static int sql_logfill_chain_refusal_cnt = 0;
+static int sql_logfill_chain_disabled = 0; /* auto-disabled by refusals: resumes once the log moves past */
+static DB_LSN sql_logfill_chain_disabled_lsn = {0};
+static void increment_logfill_chain_refusal_cnt(bdb_state_type *bdb_state)
+{
+    static DB_LSN refusal_lsn = {0};
+    DB_LSN end = {0};
+    bdb_state->dbenv->log_get_last_lsn(bdb_state->dbenv, &end);
+    if (log_compare(&end, &refusal_lsn) != 0) {
+        refusal_lsn = end;
+        sql_logfill_chain_refusal_cnt = 0;
+    }
+    if (++sql_logfill_chain_refusal_cnt >= gbl_sql_logfill_autodisable_threshold && !gbl_sql_logfill_auto_disabled) {
+        logmsg(LOGMSG_ERROR, "%s: auto-disabling sql logfill after %d consecutive refused log records\n", __func__,
+               sql_logfill_chain_refusal_cnt);
+        sql_logfill_chain_disabled_lsn = end;
+        sql_logfill_chain_disabled = 1;
+        gbl_sql_logfill_auto_disabled = 1;
+    }
+}
+
+/* Traditional replication resynced past the refusals: resume sql logfill */
+static void check_chain_reenable(bdb_state_type *bdb_state)
+{
+    DB_LSN end = {0};
+    if (!sql_logfill_chain_disabled)
+        return;
+    bdb_state->dbenv->log_get_last_lsn(bdb_state->dbenv, &end);
+    if (log_compare(&end, &sql_logfill_chain_disabled_lsn) > 0) {
+        logmsg(LOGMSG_USER, "%s: log moved past %u:%u, re-enabling sql logfill\n", __func__,
+               sql_logfill_chain_disabled_lsn.file, sql_logfill_chain_disabled_lsn.offset);
+        sql_logfill_chain_disabled = 0;
+        sql_logfill_chain_refusal_cnt = 0;
+        gbl_sql_logfill_auto_disabled = 0;
+    }
+}
+
 static void increment_logfill_request_fail_cnt(void)
 {
     sql_logfill_request_fail_cnt++;
@@ -444,6 +483,10 @@ static int apply_record(bdb_state_type *bdb_state, const char *lsn, void *blob, 
     if (last_lsn->file < mylsn.file) {
         rc = handle_log(bdb_state, last_lsn->file, get_next_offset(bdb_state->dbenv, *last_lsn), REP_NEWFILE, genp,
                         NULL, 0, gen);
+        if (rc == DB_LOG_CHAIN_MISMATCH) {
+            increment_logfill_chain_refusal_cnt(bdb_state);
+            return rc; /* refused: reconnect and refetch from our log end */
+        }
         if (rc != 0 && rc != DB_REP_ISPERM && rc != DB_REP_NOTPERM) {
             logmsg(LOGMSG_FATAL, "%s error applying newfile log record, rc=%d\n", __func__, rc);
             exit(1);
@@ -457,6 +500,10 @@ static int apply_record(bdb_state_type *bdb_state, const char *lsn, void *blob, 
     /* Skip applying the gap LSN itself, it will be applied from repdb */
     if (!gap_lsn || log_compare(&mylsn, gap_lsn) < 0) {
         rc = handle_log(bdb_state, mylsn.file, mylsn.offset, REP_LOG, genp, blob, blob_len, gen);
+        if (rc == DB_LOG_CHAIN_MISMATCH) {
+            increment_logfill_chain_refusal_cnt(bdb_state);
+            return rc; /* refused: reconnect and refetch from our log end */
+        }
         if (rc != 0 && rc != DB_REP_ISPERM && rc != DB_REP_NOTPERM) {
             logmsg(LOGMSG_FATAL, "%s error applying log record at [%u:%u], rc=%d\n", __func__, mylsn.file, mylsn.offset,
                    rc);
@@ -659,7 +706,8 @@ static int request_logs_from_master(bdb_state_type *bdb_state)
                 logmsg(LOGMSG_ERROR, "%s: apply_record failed rc=%d - exiting apply loop\n", __func__, rc);
                 BDB_RELLOCK();
                 disconnect_from_master();
-                return 0;
+                /* A refused record: pause before refetching so refusals don't arrive back to back */
+                return rc == DB_LOG_CHAIN_MISMATCH;
             }
 
             /* Gap-lsn can change if inmem_repdb_most_recent is enabled */
@@ -736,6 +784,7 @@ static void *sql_logfill_thread(void *arg)
             sql_logfill_request_fail_cnt = 0;
             was_parked = 1;
             sleep(1);
+            check_chain_reenable(bdb_state);
             continue;
         }
 
