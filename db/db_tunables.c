@@ -157,6 +157,7 @@ extern int gbl_leaf_range_cache;
 extern int gbl_leaf_range_cache_slots;
 extern int gbl_leaf_range_cache_test_delay_us;
 extern int gbl_leaf_range_cache_mb;
+extern int gbl_leaf_range_cache_writes;
 extern int gbl_leaf_range_cache_indexes;
 extern int gbl_leaf_range_cache_file_stats;
 extern int gbl_leaf_range_cache_index_wide;

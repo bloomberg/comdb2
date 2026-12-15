@@ -742,6 +742,11 @@ REGISTER_TUNABLE("leaf_range_cache_test_delay_us",
                  "only. (Default: 0)",
                  TUNABLE_INTEGER, &gbl_leaf_range_cache_test_delay_us, READONLY | EXPERIMENTAL | INTERNAL, NULL, NULL,
                  NULL, NULL);
+REGISTER_TUNABLE("leaf_range_cache_writes",
+                 "With leaf_range_cache on, let updates and deletes find the "
+                 "row they change, and inserts check their new genid, "
+                 "through the cache too. (Default: on)",
+                 TUNABLE_BOOLEAN, &gbl_leaf_range_cache_writes, EXPERIMENTAL, NULL, NULL, NULL, NULL);
 REGISTER_TUNABLE("init_with_compr", NULL, TUNABLE_ENUM, &gbl_init_with_compr,
                  READONLY, init_with_compr_value, NULL, init_with_compr_update,
                  NULL);

@@ -1,0 +1,263 @@
+#!/usr/bin/env bash
+# Leaf range cache for writes: updates and deletes find the row they change
+# with a DB_RMW search of the data B-tree, which may go straight to a cached
+# leaf (write-locked, without waiting). The cursor that search positions is
+# then used to change the row, so it must be positioned exactly as a root
+# descent would leave it.
+#
+# Each phase uses its own range of ids, so the expected results are exact:
+#   A  single-row updates by primary key and by rowid (cursor position for
+#      the change; by default an update deletes the row and adds it again
+#      under a new genid, with init_with_inplace_updates it is rewritten in
+#      place);
+#   B  updates that grow rows, splitting the leaf found through the cache;
+#   C  row-by-row deletes that empty whole leaves (freeing them), then the
+#      rows are added again;
+#   D  concurrent updaters of the same few rows (lock conflicts, so the
+#      write lock on a cached leaf can't always be taken without waiting);
+#   E  single-row inserts (their existence check is a DB_RMW search that
+#      finds nothing, at the right edge of the tree);
+#   F  explicit transactions: many updates of the same rows in one
+#      transaction (later searches find leaves the transaction already
+#      write-locked, and those it split), committed, then the same rolled
+#      back, which must leave the rows as they were.
+# Every phase ends with a full check of the table and 'verify'. Variants:
+# leaf_range_cache_writes.test (on), _ipu (in-place updates), _delay (a
+# pause between finding a cached leaf and locking it) and _off
+# (leaf_range_cache_writes 0: write searches must not use the cache).
+set -euo pipefail
+dbname=${1:?database name required}
+sql=${CDB2SQL_EXE:-cdb2sql}
+read -r -a sql_options <<< "${CDB2_OPTIONS:-}"
+
+query()
+{
+    "$sql" "${sql_options[@]}" --tabs -s "$dbname" default "$1"
+}
+
+# Run statements read from stdin, one per line, each on its own (autocommit).
+batch()
+{
+    "$sql" "${sql_options[@]}" --tabs -s "$dbname" default - > /dev/null
+}
+
+fail()
+{
+    echo "FAIL: $*" >&2
+    exit 1
+}
+
+expect()
+{
+    local actual
+    actual=$(query "$1")
+    if [[ "$actual" != "$2" ]]; then
+        printf 'query: %s\nexpected: %s\nactual: %s\n' "$1" "$2" "$actual" >&2
+        fail "unexpected result"
+    fi
+}
+
+node_stat()
+{
+    local host=()
+    [[ -n ${1:-} ]] && host=(--host "$1")
+    "$sql" "${sql_options[@]}" --tabs "$dbname" "${host[@]:-default}" \
+        "exec procedure sys.cmd.send('stat lrcache')"
+}
+
+# Sum a counter over every node. A node without the counter fails the test.
+count()
+{
+    local node total=0 v nodes=("")
+    [[ -n ${CLUSTER:-} ]] && read -r -a nodes <<< "$CLUSTER"
+    for node in "${nodes[@]}"; do
+        v=$(node_stat "$node" | awk -v k="$1" '$1 == k {print $2; exit}')
+        [[ $v =~ ^[0-9]+$ ]] || fail "node '$node': no numeric '$1' in 'stat lrcache' (got '$v')"
+        total=$((total + v))
+    done
+    echo "$total"
+}
+
+verify_table()
+{
+    local out
+    out=$(query "exec procedure sys.cmd.verify('t')" 2>&1)
+    [[ $out == *"Verify succeeded"* ]] || fail "verify after $1: $out"
+}
+
+writes=$(query "select value from comdb2_tunables where name = 'leaf_range_cache_writes'")
+enabled=$(query "select value from comdb2_tunables where name = 'leaf_range_cache'")
+echo "leaf_range_cache=$enabled leaf_range_cache_writes=$writes"
+w0=$(count wlookups)
+wd0=$(count wdirect)
+wf0=$(count wfallbacks)
+
+rows=${LRC_ROWS:-20000}
+a_hi=8000 b_lo=8001 b_hi=12000 c_lo=12001 c_hi=16000 d_lo=16001 d_hi=16020
+(( rows > d_hi )) || fail "LRC_ROWS must be above $d_hi"
+
+query "create table t(id int primary key, v int, n int, payload varchar(400))" > /dev/null
+query "create index t_v on t(v)" > /dev/null
+query "insert into t(id, v, n, payload) select value, value % 97, 0, printf('%08d', value) from generate_series(1, $rows)" > /dev/null
+
+# Expected aggregates of a range of ids, given the sum of n and of the
+# payload lengths there.
+range_check()
+{
+    local lo=$1 hi=$2 n=$3 len=$4 cnt v=0 i
+    cnt=$((hi - lo + 1))
+    for ((i = lo; i <= hi; ++i)); do ((v += i % 97)); done
+    expect "select count(*), sum(v), sum(n), sum(length(payload)), sum(cast(substr(payload, 1, 8) as int) = id) from t where id between $lo and $hi" \
+        "$cnt"$'\t'"$v"$'\t'"$n"$'\t'"$len"$'\t'"$cnt"
+}
+
+whole_check()
+{
+    range_check 1 "$a_hi" "$a_n" "$((a_hi * 8))"
+    range_check "$b_lo" "$b_hi" "$b_n" "$b_len"
+    range_check "$c_lo" "$c_hi" 0 "$(( (c_hi - c_lo + 1) * 8 ))"
+    range_check "$d_lo" "$d_hi" "$d_n" "$(( (d_hi - d_lo + 1) * 8 ))"
+    range_check $((d_hi + 1)) "$rows" 0 "$(( (rows - d_hi) * 8 ))"
+    expect "select count(*) from t" "$rows"
+    verify_table "$1"
+}
+a_n=0 b_n=0 d_n=0 b_len=$(( (b_hi - b_lo + 1) * 8 ))
+
+# Warm the cache with reads of every row by primary key and by rowid.
+expect "select count(*) from generate_series(1, $rows) g cross join t on t.id = g.value" "$rows"
+expect "select count(*) from t a cross join t b on b.rowid = a.rowid" "$rows"
+whole_check "loading"
+
+# A: updates by primary key (ids not multiples of 7, some several times),
+# then by rowid (multiples of 7, each once: an update may change the rowid).
+# The statements are made in this shell, not in the pipeline: bash reseeds
+# RANDOM in a subshell, so the count must come from the same shell.
+RANDOM=7
+pk_updates=0
+pk_stmts=()
+for ((i = 0; i < 4000; ++i)); do
+    id=$(( (RANDOM * 32768 + RANDOM) % a_hi + 1 ))
+    (( id % 7 == 0 )) && continue
+    pk_stmts+=("update t set n = n + 1 where id = $id")
+    ((++pk_updates))
+done
+printf '%s\n' "${pk_stmts[@]}" | batch
+query "select rowid from t where id <= $a_hi and id % 7 = 0" | awk '{print "update t set n = n + 1 where rowid = " $1}' | batch
+a_n=$(( pk_updates + a_hi / 7 ))
+whole_check "updates by primary key and rowid"
+
+# B: grow rows to 158 bytes one by one, splitting leaves found through the
+# cache, then shrink every other one back.
+for ((id = b_lo; id <= b_hi; ++id)); do
+    echo "update t set payload = substr(payload, 1, 8) || substr(hex(randomblob(75)), 1, 150) where id = $id"
+done | batch
+b_len=$(( (b_hi - b_lo + 1) * 158 ))
+range_check "$b_lo" "$b_hi" 0 "$b_len"
+for ((id = b_lo; id <= b_hi; id += 2)); do
+    echo "update t set payload = substr(payload, 1, 8) where id = $id"
+done | batch
+b_len=$(( b_len - ( (b_hi - b_lo) / 2 + 1 ) * 150 ))
+whole_check "growing rows"
+
+# C: delete every row in the range one at a time (half by rowid), emptying
+# and freeing whole leaves, check none can be found, then add them back.
+query "select rowid from t where id between $c_lo and $c_hi and id % 2 = 0" > "${TMPDIR:-/tmp}/lrcw_rids.$$"
+{
+    for ((id = c_lo; id <= c_hi; ++id)); do
+        (( id % 2 == 0 )) || echo "delete from t where id = $id"
+    done
+    awk '{print "delete from t where rowid = " $1}' "${TMPDIR:-/tmp}/lrcw_rids.$$"
+} | batch
+expect "select count(*) from t where id between $c_lo and $c_hi" 0
+query "create table r(rid largeint)" > /dev/null
+awk '{print "insert into r values(" $1 ")"}' "${TMPDIR:-/tmp}/lrcw_rids.$$" | batch
+rm -f "${TMPDIR:-/tmp}/lrcw_rids.$$"
+expect "select count(*) from r cross join t on t.rowid = r.rid" 0
+expect "select count(*) from generate_series($c_lo, $c_hi) g cross join t on t.id = g.value" 0
+verify_table "deleting whole leaves"
+query "insert into t(id, v, n, payload) select value, value % 97, 0, printf('%08d', value) from generate_series($c_lo, $c_hi)" > /dev/null
+query "drop table r" > /dev/null
+whole_check "deleting and adding back"
+
+# D: concurrent updaters of the same rows, each sending its statements in
+# one session so they overlap. Each statement that failed prints an error;
+# the rows must have been changed exactly as many times as the others.
+updaters=${LRC_UPDATERS:-8}
+per=${LRC_UPDATES:-400}
+dir=${TMPDIR:-/tmp}/lrcw_d.$$
+mkdir -p "$dir"
+updater()
+{
+    local i id failed
+    RANDOM=$1
+    for ((i = 0; i < per; ++i)); do
+        id=$(( d_lo + RANDOM % (d_hi - d_lo + 1) ))
+        echo "update t set n = n + 1 where id = $id"
+    done > "$dir/stmts.$1"
+    "$sql" "${sql_options[@]}" --tabs -s "$dbname" default - < "$dir/stmts.$1" > /dev/null 2> "$dir/err.$1" || true
+    failed=$(grep -c "failed with rc" "$dir/err.$1" || true)
+    echo $((per - failed)) > "$dir/ok.$1"
+}
+wf_d0=$(count wfallbacks)
+pids=()
+for ((u = 1; u <= updaters; ++u)); do
+    updater "$u" &
+    pids+=($!)
+done
+for p in "${pids[@]}"; do wait "$p"; done
+ok=0
+for ((u = 1; u <= updaters; ++u)); do ((ok += $(cat "$dir/ok.$u"))); done
+errors=$(cat "$dir"/err.* | wc -l)
+rm -rf "$dir"
+(( ok >= updaters * per * 9 / 10 )) || fail "only $ok of $((updaters * per)) concurrent updates succeeded"
+d_n=$ok
+echo "concurrent updates: $ok of $((updaters * per)) succeeded, $errors error lines, write fallbacks $(( $(count wfallbacks) - wf_d0 ))"
+whole_check "concurrent updates"
+
+# E: single-row inserts past the last row, then remove them.
+for ((id = rows + 1; id <= rows + 2000; ++id)); do
+    echo "insert into t(id, v, n, payload) values($id, $((id % 97)), 0, printf('%08d', $id))"
+done | batch
+expect "select count(*), sum(id) from t where id > $rows" "2000"$'\t'"$(( (rows + 1 + rows + 2000) * 1000 ))"
+query "delete from t where id > $rows" > /dev/null
+whole_check "inserts"
+
+# F: in one transaction, add 1 to n of 1000 rows of range B, growing them
+# to 158 bytes and back (splitting leaves the transaction then finds through
+# the cache again), then add 1 again to every third; commit. Then the same in
+# a transaction that is rolled back. Read committed, so that the
+# transaction sees its own updates (otherwise a second update of a row would
+# be of the genid the first replaced).
+txn_updates()
+{
+    local id
+    echo "set transaction read committed"
+    echo "begin"
+    for ((id = b_lo; id < b_lo + 1000; ++id)); do
+        echo "update t set n = n + 1, payload = payload || printf('%0150d', 0) where id = $id"
+    done
+    for ((id = b_lo; id < b_lo + 1000; ++id)); do
+        echo "update t set payload = substr(payload, 1, length(payload) - 150) where id = $id"
+    done
+    for ((id = b_lo; id < b_lo + 1000; id += 3)); do
+        echo "update t set n = n + 1 where id = $id"
+    done
+    echo "$1"
+}
+txn_updates commit | batch
+b_n=$((b_n + 1000 + 334))
+whole_check "a committed transaction"
+txn_updates rollback | batch
+whole_check "a rolled back transaction"
+
+wl=$(( $(count wlookups) - w0 ))
+wd=$(( $(count wdirect) - wd0 ))
+wf=$(( $(count wfallbacks) - wf0 ))
+if [[ $enabled == ON && $writes == ON ]]; then
+    (( wl > 0 )) || fail "write searches never looked in the cache"
+    (( wd > 0 )) || fail "no write search was answered from the cache"
+elif [[ $writes == OFF || $enabled == OFF ]]; then
+    (( wl == 0 )) || fail "leaf_range_cache_writes off but $wl write lookups"
+fi
+query "drop table t" > /dev/null
+echo "PASS: cache=$enabled writes=$writes wlookups=$wl wdirect=$wd wfallbacks=$wf"

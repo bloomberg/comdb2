@@ -1,0 +1,8 @@
+# Small buffer pool so leaf pages are evicted and reused while cached.
+cachekbmin 4096
+cache 4 mb
+leaf_range_cache 1
+leaf_range_cache_writes 1
+# 1 KB data pages in one stripe: data trees of three levels.
+pagesizedta 1024
+dtastripe 1

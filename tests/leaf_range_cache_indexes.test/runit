@@ -108,7 +108,7 @@ count()
 
 # A value of one file of table t (an index, or data) in 'stat lrcache' on
 # one node (leaf_range_cache_file_stats; a file is shown once it was looked
-# up there): fval <node> <file> <lookups|direct|fallbacks|keybytes>.
+# up there): fval <node> <file> <lookups|direct|fallbacks|wlookups|...|keybytes>.
 fval()
 {
     node_stat "$1" | awk -v ix="$2" -v k="$3" '
@@ -302,6 +302,7 @@ updater()
         echo "update t set a = a $2 5000, g = g $2 1 where id = $id"
     done | batch
 }
+wd0=$(fcount t_a wdirect)
 for sign in + -; do
     pids=()
     for ((w = 0; w < 4; ++w)); do updater $w $sign & pids+=($!); done
@@ -314,6 +315,7 @@ for sign in + -; do
     expect "select count(*) from t where a >= 5000" "$( [[ $sign == + ]] && echo $rows || echo 0)" ||
         fail "concurrent index updates ($sign): rows not all updated"
 done
+wd=$(( $(fcount t_a wdirect) - wd0 ))
 for ((i = 0; i < 3; ++i)); do checks || fail "checks after concurrent index updates"; done
 verify_table "concurrent index updates"
 
@@ -329,13 +331,14 @@ per_ix=""
 for ix in t_a t_ab t_g t_dc t_u t_n t_s t_sd t_lc; do
     per_ix+=" $ix=$(fcount $ix lookups)/$(fcount $ix direct)/$(fcount $ix fallbacks)/$(fkeybytes $ix)"
 done
-echo "per index (lookups/direct/fallbacks/keybytes):$per_ix"
+echo "per index (lookups/direct/fallbacks/keybytes):$per_ix; t_a write searches answered during concurrent updates: $wd"
 if [[ $enabled == ON && $indexes == ON ]]; then
     (( il > 0 )) || fail "index searches never looked in the cache"
     (( idr > 0 )) || fail "no index search was answered from the cache"
     for ix in t_a t_ab t_g t_dc t_u t_n; do
         (( $(fcount $ix direct) > 0 )) || fail "no search of index $ix was answered from the cache"
     done
+    (( wd > 0 )) || fail "no index write search was answered from the cache during concurrent updates"
     for ix in t_a t_ab t_g t_dc t_u t_n t_s t_sd t_lc; do
         (( $(fcount $ix lookups) > 0 )) || continue	# not shown
         want=8

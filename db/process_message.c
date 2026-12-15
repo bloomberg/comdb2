@@ -1956,7 +1956,7 @@ clipper_usage:
             extern int gbl_leaf_range_cache_file_stats;
             int fs = gbl_leaf_range_cache_file_stats;
             lrc_print_stats();
-            /* Per file: "file <table> <index or data> lookups .. fallbacks ..",
+            /* Per file: "file <table> <index or data> lookups .. wfallbacks ..",
                under the bdb lock (files are closed and reopened under its write
                lock, e.g. on a master swing) and the schema lock (no table is
                freed meanwhile), taken in that order. */
@@ -1975,8 +1975,10 @@ clipper_usage:
                     if (s[0] == 0)
                         continue;
                     logmsg(LOGMSG_USER,
-                           "  file %s %s lookups %" PRIu64 " direct %" PRIu64 " fallbacks %" PRIu64 " keybytes %d\n",
-                           d->tablename, ix < 0 ? "data" : d->ixschema[ix]->csctag, s[0], s[1], s[2], keybytes);
+                           "  file %s %s lookups %" PRIu64 " direct %" PRIu64 " fallbacks %" PRIu64 " wlookups %" PRIu64
+                           " wdirect %" PRIu64 " wfallbacks %" PRIu64 " keybytes %d\n",
+                           d->tablename, ix < 0 ? "data" : d->ixschema[ix]->csctag, s[0], s[1], s[2], s[3], s[4], s[5],
+                           keybytes);
                 }
             }
             if (fs) {

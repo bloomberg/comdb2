@@ -317,7 +317,10 @@ genidsetzero(void *g)
  * DB_GET_BOTH_RANGE or DB_SET_RANGE, on cursors that read current pages
  * and take page locks. With leaf_range_cache_indexes, the same searches of
  * any key (whole or a prefix) in an index file that compares keys with
- * memcmp and has no duplicates. Files using the genid page hash are left to
+ * memcmp and has no duplicates; with leaf_range_cache_writes, also the
+ * DB_RMW forms of DB_SET and DB_GET_BOTH(_RANGE), which updates and deletes
+ * use to find a row or index key: their descent ends the same way, with
+ * only the leaf, write-locked. Files using the genid page hash are left to
  * it, and page latches are left out because they can wait despite
  * DB_LOCK_NOWAIT.
  */
@@ -342,7 +345,9 @@ __bam_lrc_ok(DBC *dbc, db_pgno_t root_pgno, const DBT *key,
 
 	return (__bam_lrc_file_ok(dbp, key) &&
 	    (flags == (S_READ | S_DUPFIRST) || flags == S_FIND ||
-	    flags == (S_FIND | S_EXACT)) &&
+	    flags == (S_FIND | S_EXACT) ||
+	    (gbl_leaf_range_cache_writes &&
+	    (flags == S_FIND_WR || flags == (S_FIND_WR | S_EXACT)))) &&
 	    recnop == NULL && root_pgno == PGNO_INVALID &&
 	    !F_ISSET(dbc, DBC_SNAPSHOT | DBC_DIRTY_READ | DBC_OPD |
 		DBC_RECOVER | DBC_COMPENSATE) &&
@@ -352,22 +357,29 @@ __bam_lrc_ok(DBC *dbc, db_pgno_t root_pgno, const DBT *key,
 }
 
 /*
- * Lock and fetch the leaf cached for key, as the last step of a descent
- * would (there is no parent to couple with), but without waiting: a stale
- * entry must not add lock waits a descent would not. Returns 0 with the page
- * and its lock if it is a leaf to search, or DB_NOTFOUND if the search
- * should descend from the root instead.
+ * Lock and fetch the leaf cached for key, in mode, as the last step of a
+ * descent would (there is no parent to couple with), but without waiting: a
+ * stale entry must not add lock waits a descent would not. Returns 0 with
+ * the page and its lock if it is a leaf to search, or DB_NOTFOUND if the
+ * search should descend from the root instead. The lock released then was
+ * not used to change the page, so releasing even a write lock early is
+ * safe, and only drops this reference: a lock the transaction already held
+ * stays held.
  */
 static int
 __bam_lrc_get(DBC *dbc, const DBT *key, int kind, DB_LOCK *lockp, PAGE **hp)
 {
 	DB *dbp = dbc->dbp;
 	db_pgno_t pg;
+	db_lockmode_t mode = (kind & LRC_K_WRITE) ? DB_LOCK_WRITE :
+	    DB_LOCK_READ;
 	int wd;
 
+	if (kind & LRC_K_WRITE)
+		lrc_count(LRC_WLOOKUP);
 	if (kind & LRC_K_INDEX)
 		lrc_count(LRC_ILOOKUP);
-	lrc_fcount(dbp, LRC_F_LOOKUP);
+	lrc_fcount(dbp, LRC_F_LOOKUP, kind);
 	if (!lrc_find(dbp, key->data, key->size, &pg))
 		return (DB_NOTFOUND);
 	if (gbl_leaf_range_cache_test_delay_us)
@@ -378,7 +390,7 @@ __bam_lrc_get(DBC *dbc, const DBT *key, int kind, DB_LOCK *lockp, PAGE **hp)
 	 * The cached page may not be one the search needs: don't leave that.
 	 */
 	wd = waitdie_deadlock;
-	if (__db_lget(dbc, 0, pg, DB_LOCK_READ, DB_LOCK_NOWAIT, lockp) != 0) {
+	if (__db_lget(dbc, 0, pg, mode, DB_LOCK_NOWAIT, lockp) != 0) {
 		waitdie_deadlock = wd;
 		lrc_count_fallback(dbp, kind);
 		return (DB_NOTFOUND);
@@ -493,7 +505,8 @@ __bam_search(dbc, root_pgno, key, flags, stop, recnop, exactp)
 		lrc_ok = 1;
 		/* An index file's keys can't be read until lrc_learn. */
 		lrc_try = !dbp->is_ixfile || ATOMIC_LOAD32(dbp->lrc_ixhdr) != 0;
-		lrc_kind = dbp->is_ixfile ? LRC_K_INDEX : 0;
+		lrc_kind = (LF_ISSET(S_WRITE) ? LRC_K_WRITE : 0) |
+		    (dbp->is_ixfile ? LRC_K_INDEX : 0);
 	}
 
 	BT_STK_CLR(cp);
@@ -534,8 +547,11 @@ try_again:
 	/* Leaf range cache: at most one attempt per search. */
 	if (lrc_try) {
 		lrc_try = 0;
+		/* A write search's descent write-locks its leaf. */
 		if (__bam_lrc_get(dbc, key, lrc_kind, &lock, &h) == 0) {
 			lrc_fast = 1;
+			lock_mode = (lrc_kind & LRC_K_WRITE) ? DB_LOCK_WRITE :
+			    DB_LOCK_READ;
 			pg = PGNO(h);
 			goto got_pg;
 		}

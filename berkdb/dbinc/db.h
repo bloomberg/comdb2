@@ -2025,7 +2025,7 @@ struct __db {
 	uint64_t lrc_table;	/* leaf range cache table (bt_lrcache.c) */
 	uint32_t lrc_ixhdr;	/* index file: 0x100 | its keys' first byte */
 	uint32_t lrc_w;		/* index file: cache key words, 1 or 2 (8 or 16 bytes) */
-	uint64_t lrc_fstat[3];	/* leaf range cache per-file counters (LRC_F_*) */
+	uint64_t lrc_fstat[6];	/* leaf range cache per-file counters (LRC_F_*) */
 	struct __db_trigger_subscription *trigger_subscription;
 
     DB_WALKBACK *wb;

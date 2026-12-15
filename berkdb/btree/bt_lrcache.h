@@ -37,6 +37,7 @@ struct __db;
 struct _db_page;
 
 extern int gbl_leaf_range_cache;
+extern int gbl_leaf_range_cache_writes;
 extern int gbl_leaf_range_cache_indexes;
 extern int gbl_leaf_range_cache_slots;
 extern int gbl_leaf_range_cache_mb;
@@ -65,6 +66,9 @@ enum {
 	LRC_FALLBACK,	/* cached page couldn't answer: searched from the root */
 	LRC_MERGE,	/* parent pages copied in */
 	LRC_EVICT,	/* cached parents evicted to make room */
+	LRC_WLOOKUP,	/* of the lookups, write searches (DB_RMW) */
+	LRC_WDIRECT,	/* of the direct ones, write searches */
+	LRC_WFALLBACK,	/* of the fallbacks, write searches */
 	LRC_ILOOKUP,	/* of the lookups, in index files */
 	LRC_IDIRECT,	/* of the direct ones, in index files */
 	LRC_IFALLBACK,	/* of the fallbacks, in index files */
@@ -73,33 +77,39 @@ enum {
 };
 
 /* Kinds of search, for the counters. */
-#define LRC_K_INDEX 1
+#define LRC_K_WRITE 1
+#define LRC_K_INDEX 2
 
 /* Per-thread counters, added to the totals by lrc_find. */
 extern __thread uint64_t lrc_cnt[LRC_NCOUNTERS];
 #define lrc_count(c) (lrc_cnt[(c)]++)
-#define lrc_count_kind(c, ic, k)					\
+#define lrc_count_kind(c, wc, ic, k)					\
 	do {								\
 		lrc_count(c);						\
+		if ((k) & LRC_K_WRITE)					\
+			lrc_count(wc);					\
 		if ((k) & LRC_K_INDEX)					\
 			lrc_count(ic);					\
 	} while (0)
 /*
  * Per-file counters, exact, with leaf_range_cache_file_stats only (a shared
- * cache line per file): lookups, direct, fallbacks. Read with
- * lrc_file_stats.
+ * cache line per file): lookups, direct, fallbacks, and of those the write
+ * searches. Read with lrc_file_stats.
  */
 enum {
 	LRC_F_LOOKUP,
 	LRC_F_DIRECT,
 	LRC_F_FALLBACK,
+	LRC_F_WLOOKUP,
+	LRC_F_WDIRECT,
+	LRC_F_WFALLBACK,
 	LRC_F_N
 };
-void lrc_file_count(struct __db *dbp, int c);
-#define lrc_fcount(dbp, c)						\
+void lrc_file_count(struct __db *dbp, int c, int kind);
+#define lrc_fcount(dbp, c, k)						\
 	do {								\
 		if (gbl_leaf_range_cache_file_stats)			\
-			lrc_file_count((dbp), (c));			\
+			lrc_file_count((dbp), (c), (k));		\
 	} while (0)
 /* Adds the file's counters to out[LRC_F_N]. */
 void lrc_file_stats(struct __db *dbp, uint64_t *out);
@@ -108,13 +118,13 @@ uint32_t lrc_key_bytes(struct __db *dbp);
 
 #define lrc_count_direct(dbp, k)					\
 	do {								\
-		lrc_count_kind(LRC_DIRECT, LRC_IDIRECT, k);		\
-		lrc_fcount(dbp, LRC_F_DIRECT);				\
+		lrc_count_kind(LRC_DIRECT, LRC_WDIRECT, LRC_IDIRECT, k);	\
+		lrc_fcount(dbp, LRC_F_DIRECT, k);			\
 	} while (0)
 #define lrc_count_fallback(dbp, k)					\
 	do {								\
-		lrc_count_kind(LRC_FALLBACK, LRC_IFALLBACK, k);		\
-		lrc_fcount(dbp, LRC_F_FALLBACK);			\
+		lrc_count_kind(LRC_FALLBACK, LRC_WFALLBACK, LRC_IFALLBACK, k);	\
+		lrc_fcount(dbp, LRC_F_FALLBACK, k);			\
 	} while (0)
 
 /* Returns 1 and sets *pgno if an entry holds the key (len bytes). */

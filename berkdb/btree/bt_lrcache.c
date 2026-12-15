@@ -19,6 +19,7 @@
 #include <logmsg.h>
 
 int gbl_leaf_range_cache = 1;
+int gbl_leaf_range_cache_writes = 1;
 int gbl_leaf_range_cache_indexes = 1;
 int gbl_leaf_range_cache_slots = 0;
 int gbl_leaf_range_cache_mb = 0;
@@ -941,6 +942,7 @@ lrc_print_stats(void)
 {
 	static const char *names[LRC_NCOUNTERS] = {
 		"lookups", "misses", "direct", "fallbacks", "merges", "evictions",
+		"wlookups", "wdirect", "wfallbacks",
 		"ilookups", "idirect", "ifallbacks"
 	};
 	uint64_t used = ATOMIC_LOAD64(lrc_used);
@@ -969,9 +971,11 @@ typedef char lrc_fstat_size_check[sizeof(((DB *)0)->lrc_fstat) ==
     LRC_F_N * sizeof(uint64_t) ? 1 : -1];
 
 void
-lrc_file_count(DB *dbp, int c)
+lrc_file_count(DB *dbp, int c, int kind)
 {
 	ATOMIC_ADD64(dbp->lrc_fstat[c], 1);
+	if (kind & LRC_K_WRITE)
+		ATOMIC_ADD64(dbp->lrc_fstat[c + LRC_F_WLOOKUP], 1);
 }
 
 void
