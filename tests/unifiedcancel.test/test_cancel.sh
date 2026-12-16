@@ -320,6 +320,52 @@ if [[ $? != 0 ]] ; then
     exit 1
 fi
 
+header 7 "a cancel by uuid stops only the stored procedure statement it lands in"
+cdb2sql -s ${S_CDB2_OPTIONS} --host $mach $a_dbname - <<'EOF'
+create procedure sleeploop version 'v1' {
+local function main()
+    for i = 1, 6 do
+        local stmt = db:exec("select sleep(1) as s")
+        local ok = 0
+        -- a cancelled statement raises an error; carry on with the next one
+        local good, row = pcall(function() return stmt:fetch() end)
+        if good and row then ok = 1 end
+        db:emit(i .. ":" .. ok)
+    end
+end
+}$$
+EOF
+$S_TSQL "exec procedure sleeploop()" > sleeploop.out 2>&1 &
+sppid=$!
+# places the cancel in the 3rd of the procedure's six 1s statements (no event marks a statement start)
+sleep 2.5
+uuid=`$S_TSQL "select uuid from comdb2_connections where sql like '%sleeploop%' and sql not like '%connections%'"`
+if [[ -z ${uuid} ]] ; then
+    echo "Failed to find the stored procedure"
+    exit 1
+fi
+$S_SQL "exec procedure sys.cmd.send('sql ucancel uuid ${uuid}')"
+echo "waiting up to 30s for the stored procedure to finish"
+for ((n = 0; n < 300; n++)); do
+    kill -0 $sppid 2>/dev/null || break
+    sleep 0.1
+done
+if kill -0 $sppid 2>/dev/null ; then
+    kill $sppid
+    echo "Failed: the stored procedure did not finish in 30s"
+    exit 1
+fi
+wait $sppid
+cat sleeploop.out
+if ! grep -q ":0$" sleeploop.out ; then
+    echo "Failed: the cancel stopped no statement"
+    exit 1
+fi
+if ! grep -q "^6:1$" sleeploop.out ; then
+    echo "Failed: statements after the cancelled one were stopped too"
+    exit 1
+fi
+
 header 6 "checking syntax arguments"
 
 $S_TSQL "exec procedure sys.cmd.cancel()" > $ooo 2>&1

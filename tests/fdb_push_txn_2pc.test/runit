@@ -1,0 +1,77 @@
+#!/usr/bin/env bash
+bash -n "$0" || exit 1
+
+# The cancel cases of fdb_push_txn, with 2pc on: a cancel that lands while a
+# verify replay of a transaction with a pushed remote write waits just before
+# its COMMIT fails the transaction, and neither db keeps its writes (see
+# tools/fdb_push_cancel_replay.sh).
+#
+# DBNAME is the remote db (the 2pc participant), SECONDARY_DBNAME is the
+# source db (the coordinator)
+
+vars="TESTSROOTDIR DBNAME CDB2_CONFIG SECONDARY_DBNAME SECONDARY_CDB2_CONFIG"
+for required in $vars; do
+    if [[ -z "${!required}" ]]; then
+        echo "$required not set" >&2
+        exit 1
+    fi
+done
+
+REM="${CDB2SQL_EXE} --tabs --cdb2cfg ${CDB2_CONFIG} ${DBNAME}"
+SRC="${CDB2SQL_EXE} --tabs --cdb2cfg ${SECONDARY_CDB2_CONFIG} ${SECONDARY_DBNAME}"
+
+failexit()
+{
+    echo "Failed: $1"
+    exit 1
+}
+
+RTBL="LOCAL_${DBNAME}.t"
+
+# Must match machine_class in tier_local.lrl / tier_cluster.lrl
+if [[ -n "$CLUSTER" ]]; then
+    TIER=prod
+    # each db finds the other through prod: the source its remote, the
+    # participant its coordinator
+    cluster_line=$(head -n 1 ${CDB2_CONFIG})
+    echo "${cluster_line}" >> ${SECONDARY_CDB2_CONFIG}
+    echo "srcdb${cluster_line}" >> ${CDB2_CONFIG}
+else
+    TIER=local
+fi
+
+for db in SRC REM; do
+    v=$(${!db} default "select value from comdb2_tunables where name='enable_2pc'")
+    [[ "$v" != "ON" ]] && failexit "enable_2pc is '$v' on $db, expected ON"
+    # the master creates comdb2_distributed_transactions a few seconds after it
+    # starts; a 2pc transaction before that fails
+    for ((n = 0; n < 60; n++)); do
+        [[ $(${!db} default "select count(*) from comdb2_tables where tablename='comdb2_distributed_transactions'") == 1 ]] && break
+        sleep 1
+    done
+    (( n < 60 )) || failexit "no comdb2_distributed_transactions on $db"
+done
+
+# the remote takes part in the source's 2pc transactions; allow-coordinator is
+# per node (the message does not update comdb2_tunables, so the plain 2pc
+# transaction below is what checks it took effect)
+for node in ${CLUSTER:-$($REM default "select comdb2_host()")}; do
+    $REM --host $node "exec procedure sys.cmd.send('allow-coordinator ${SECONDARY_DBNAME}/${TIER}')" > /dev/null ||
+        failexit "allow-coordinator ${SECONDARY_DBNAME}/${TIER} on $node"
+done
+
+$REM default "create table t(id int)" || failexit "create remote table"
+$SRC default "create table l(a int)" || failexit "create local table"
+# the remote db is known after first access
+$SRC default "select count(*) from ${RTBL}" > /dev/null || failexit "remote select"
+
+# a transaction with a pushed write commits on both dbs when nothing cancels it
+printf '%s\n' "begin" "insert into ${RTBL} values (2)" "insert into l values (2)" "commit" | $SRC default - 2>&1 |
+    grep "failed with rc" && failexit "2pc transaction failed"
+[[ $($REM default "select count(*) from t where id=2") == 1 ]] || failexit "2pc transaction: remote row missing"
+[[ $($SRC default "select count(*) from l where a=2") == 1 ]] || failexit "2pc transaction: local row missing"
+
+source ${TESTSROOTDIR}/tools/fdb_push_cancel_replay.sh
+run_cancel_replay_cases 300
+
+echo "SUCCESS"

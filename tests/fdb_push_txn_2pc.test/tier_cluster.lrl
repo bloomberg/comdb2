@@ -1,0 +1,8 @@
+# Cluster: foreign_db_resolve_tier prod looks the remote db up in a comdb2db
+# metadb, which the test cluster does not have ("no destination for db").
+# Every db runs on every node, so find the remote table through the local
+# pmux, as fdb_push_txn does; 2pc messages still use machine_class (prod),
+# which reaches the coordinator and participant masters through the
+# comdb2db.cfg lines runit adds.
+foreign_db_resolve_local 1
+machine_class prod

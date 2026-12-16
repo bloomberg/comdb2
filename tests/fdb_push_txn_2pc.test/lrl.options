@@ -1,0 +1,9 @@
+# remote writes are pushed to the remote db over cdb2api, as 2pc transactions
+foreign_db_push_remote 1
+foreign_db_push_remote_writes 1
+foreign_db_push_redirect 0
+enable_2pc
+
+# The fdb watchdog pings the coordinator, which unsetup stops first; a ping
+# still retrying it stalls the participant's clean exit past exitalarmsec
+fdb_watchdog_sec 0

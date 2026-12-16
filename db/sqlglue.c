@@ -780,7 +780,7 @@ static int is_sqlite_db_init(BtCursor *pCur)
 
 int check_sql_client_disconnect(struct sqlclntstate *clnt, char *file, int line)
 {
-    if (gbl_watchdog_disable_at_start)
+    if (gbl_watchdog_disable_at_start || replay_must_finish(clnt))
         return 0;
     if (gbl_epoch_time && (gbl_epoch_time - clnt->last_check_time > 5)) {
         clnt->last_check_time = gbl_epoch_time;
@@ -827,12 +827,18 @@ static int sql_tick(struct sql_thread *thd, int no_recover_deadlock)
         sleep(1);
 
     /* statement cancelled? done */
-    if (thd->stop_this_statement) {
-        rc = SQLITE_ABORT;
-        goto done;
-    } else if (clnt->discard_this) {
-        rc = SQLITE_ABORT;
+    if (clnt->discard_this && !replay_must_finish(clnt)) {
         clnt->discard_this = 0;
+        /* a verify replay reads stop_this_statement after each statement; elsewhere a cancel
+           stops only the statement it lands in */
+        if (!clnt->osql.in_replay_nested) {
+            rc = SQLITE_ABORT;
+            goto done;
+        }
+        thd->stop_this_statement = 1;
+    }
+    if (thd->stop_this_statement && !replay_must_finish(clnt)) {
+        rc = SQLITE_ABORT;
         goto done;
     }
 
@@ -6508,6 +6514,7 @@ int sqlite3BtreeCommit(Btree *pBt)
         break;
 
     case TRANLEVEL_SOSQL:
+        replay_cancel_before_commit(clnt, thd);
         if (!clnt->skip_peer_chk && gbl_early_verify && !clnt->early_retry && gbl_osql_send_startgen) {
             if (clnt->start_gen != bdb_get_rep_gen(thedb->bdb_env))
                 clnt->early_retry = EARLY_ERR_GENCHANGE;
@@ -6542,6 +6549,9 @@ int sqlite3BtreeCommit(Btree *pBt)
                 clnt->osql.xerr.errval = ERR_BLOCK_FAILED + ERR_VERIFY;
                 errstat_cat_str(&(clnt->osql.xerr),
                                 "verify error on master swing");
+            } else if (clnt->early_retry == EARLY_ERR_CANCELLED) {
+                errstat_set_rcstrf(&clnt->osql.xerr, ERR_BLOCK_FAILED + ERR_VERIFY,
+                                   "transaction cancelled during verify retries");
             }
             if (clnt->early_retry) {
                 clnt->early_retry = 0;
