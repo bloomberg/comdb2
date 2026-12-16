@@ -1,0 +1,28 @@
+CREATE TABLE t {csc2} PARTITIONED BY ... in one statement.
+
+run.sh          the statement forms: regress (must also pass on upstream/main),
+                after ({csc2} then PARTITIONED BY), ws (whitespace inside and
+                around the block), before (PARTITIONED BY then {csc2}; not
+                supported on this branch, so runit skips it)
+options.sh      OPTIONS before and after the block take effect, on plain tables
+                and on a TPT's shards
+concurrency.sh  parallel csc2 TPT creates racing csc2 ALTERs
+leak.sh         the csc2 memory pool stays flat over many scans that fail
+                before a schema change
+
+In the test suite (single node or cluster), from the build's tests directory:
+
+    make tpt_csc2
+
+Standalone, against a build directory; each script starts its own db under
+/tmp/tpt-harness/<dbname> and stops it afterwards:
+
+    tests/tpt_csc2.test/run.sh build tptdb regress after ws
+    tests/tpt_csc2.test/options.sh build tptdb2
+    tests/tpt_csc2.test/concurrency.sh build tptdb3
+    tests/tpt_csc2.test/leak.sh build tptdb4 [scans]
+
+Against a running db instead, set EXT_DB=1 and pass - as the build; EXT_HOST
+pins every statement to one node, which leak.sh needs:
+
+    EXT_DB=1 EXT_HOST=node1 tests/tpt_csc2.test/run.sh - mydb

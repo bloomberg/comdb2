@@ -1,0 +1,14 @@
+#!/usr/bin/env bash
+bash -n "$0" || exit 1
+db=$1; H=$(dirname "$(readlink -f "$0")")
+export EXT_DB=1
+q() { cdb2sql ${CDB2_OPTIONS} -tabs $db default "$1"; }
+# leak.sh reads one node's memstat, so its statements must all reach that node
+node=$(q "select host from comdb2_cluster where is_master='N' limit 1")
+[[ -z $node ]] && node=$(q "select host from comdb2_cluster limit 1")
+rc=0
+EXT_HOST=$node $H/run.sh - $db regress after ws || rc=1
+$H/options.sh - $db || rc=1
+$H/concurrency.sh - $db || rc=1
+EXT_HOST=$node $H/leak.sh - $db 300 || rc=1
+exit $rc
