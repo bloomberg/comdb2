@@ -1951,7 +1951,41 @@ clipper_usage:
             logmsg(LOGMSG_ERROR, "cache coll: %u\n", rcache_collide);
         }
 #endif
-        else if (tokcmp(tok, ltok, "autoanalyze") == 0) {
+        else if (tokcmp(tok, ltok, "lrcache") == 0) {
+            extern void lrc_print_stats(void);
+            extern int gbl_leaf_range_cache_file_stats;
+            int fs = gbl_leaf_range_cache_file_stats;
+            lrc_print_stats();
+            /* Per file: "file <table> <index or data> lookups .. wfallbacks ..",
+               under the bdb lock (files are closed and reopened under its write
+               lock, e.g. on a master swing) and the schema lock (no table is
+               freed meanwhile), taken in that order. */
+            bdb_state_type *bdb_state = thedb->bdb_env;
+            if (fs) {
+                BDB_READLOCK("stat lrcache");
+                rdlock_schema_lk();
+            }
+            for (int t = 0; fs && t < thedb->num_dbs; t++) {
+                struct dbtable *d = thedb->dbs[t];
+                if (d == NULL || d->handle == NULL)
+                    continue;
+                for (int ix = -1; ix < d->nix; ix++) {
+                    uint64_t s[BDB_LRC_FILE_STATS];
+                    int keybytes = bdb_lrc_file_stats(d->handle, ix, s);
+                    if (s[0] == 0)
+                        continue;
+                    logmsg(LOGMSG_USER,
+                           "  file %s %s lookups %" PRIu64 " direct %" PRIu64 " fallbacks %" PRIu64 " wlookups %" PRIu64
+                           " wdirect %" PRIu64 " wfallbacks %" PRIu64 " keybytes %d\n",
+                           d->tablename, ix < 0 ? "data" : d->ixschema[ix]->csctag, s[0], s[1], s[2], s[3], s[4], s[5],
+                           keybytes);
+                }
+            }
+            if (fs) {
+                unlock_schema_lk();
+                BDB_RELLOCK();
+            }
+        } else if (tokcmp(tok, ltok, "autoanalyze") == 0) {
             stat_auto_analyze();
         } else if (tokcmp(tok, ltok, "alias") == 0) {
             fdb_stat_alias();

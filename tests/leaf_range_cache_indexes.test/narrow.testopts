@@ -1,0 +1,2 @@
+# 8-byte cache keys for every index.
+leaf_range_cache_index_wide 0
