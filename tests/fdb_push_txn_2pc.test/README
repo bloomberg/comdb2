@@ -1,0 +1,8 @@
+The cancel cases of fdb_push_txn with 2pc on (enable_2pc on both dbs). A
+client transaction on the source db writes a remote table and a local table;
+every COMMIT fails verify, so the source replays it. A cancel that lands
+while a replay waits just before its COMMIT fails the transaction with rc 2
+"transaction cancelled during verify retries": neither db keeps its writes,
+the retries stop, and the connection still runs the next statement. A client
+that leaves at that point leaves both dbs with the transaction's writes or
+neither.

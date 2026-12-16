@@ -14,3 +14,9 @@ with two remote dbs (TERTIARY_DBNAME is the second remote) is reported
 whatever the order of the writes, and a failed write in a remote
 transaction that had earlier writes stops the transaction from committing,
 even if a stored procedure ignores the error.
+
+A cancel that lands while a verify replay of a transaction with a pushed
+remote write waits just before its COMMIT is ignored: the first COMMIT
+already committed the remote write, so the transaction commits with one
+remote row and its local write, the retries stop, and the connection still
+runs the next statement. fdb_push_txn_2pc runs the same cases with 2pc on.
