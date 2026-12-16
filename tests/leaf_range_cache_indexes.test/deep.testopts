@@ -1,0 +1,4 @@
+# 1 KB index pages: index trees of three levels or more; at most 128 leaf
+# slots per file, so caches fill up and evict.
+pagesizeix 1024
+leaf_range_cache_slots 128

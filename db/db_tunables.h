@@ -712,6 +712,45 @@ REGISTER_TUNABLE("inflatelog", NULL, TUNABLE_INTEGER, &gbl_inflate_log,
 REGISTER_TUNABLE("init_with_bthash", NULL, TUNABLE_INTEGER,
                  &gbl_init_with_bthash, READONLY | NOZERO, NULL, NULL, NULL,
                  NULL);
+REGISTER_TUNABLE("leaf_range_cache",
+                 "Cache of B-tree leaf pages by key range, for exact lookups: "
+                 "data files by genid, and index files with "
+                 "leaf_range_cache_indexes. (Default: on)",
+                 TUNABLE_BOOLEAN, &gbl_leaf_range_cache, EXPERIMENTAL, NULL, NULL, NULL, NULL);
+REGISTER_TUNABLE("leaf_range_cache_slots",
+                 "Most leaf slots (12 bytes each, 20 for 16-byte keys) one file's leaf range "
+                 "cache may allocate, in blocks of a parent page's children; 0: "
+                 "limited only by the total for all files (see "
+                 "leaf_range_cache_mb). (Default: 0)",
+                 TUNABLE_INTEGER, &gbl_leaf_range_cache_slots, READONLY | EXPERIMENTAL, NULL, NULL, NULL, NULL);
+REGISTER_TUNABLE("leaf_range_cache_file_stats",
+                 "Count leaf range cache lookups per data file and index, "
+                 "shown by stat lrcache (one shared counter per file: "
+                 "slows concurrent lookups). (Default: off)",
+                 TUNABLE_BOOLEAN, &gbl_leaf_range_cache_file_stats, EXPERIMENTAL, NULL, NULL, NULL, NULL);
+REGISTER_TUNABLE("leaf_range_cache_index_wide",
+                 "Leaf range cache: key the leaves of indexes with keys longer "
+                 "than 9 bytes (counting the 8-byte genid of indexes with "
+                 "duplicates) by 16 bytes of their keys rather than 8 (20-byte "
+                 "entries rather than 12). For indexes opened after a change. "
+                 "(Default: on)",
+                 TUNABLE_BOOLEAN, &gbl_leaf_range_cache_index_wide, EXPERIMENTAL, NULL, NULL, NULL, NULL);
+REGISTER_TUNABLE("leaf_range_cache_indexes",
+                 "With leaf_range_cache on, cache the leaves of index B-trees "
+                 "too, by 8 or 16 bytes of their keys after the first column's "
+                 "header byte. (Default: on)",
+                 TUNABLE_BOOLEAN, &gbl_leaf_range_cache_indexes, EXPERIMENTAL, NULL, NULL, NULL, NULL);
+REGISTER_TUNABLE("leaf_range_cache_mb",
+                 "Most memory, in MB, all data and index files' leaf range "
+                 "caches may allocate together; 0: no limit. Caching every "
+                 "data leaf takes about 0.45% of the data files' size; index "
+                 "files take more. (Default: 0)",
+                 TUNABLE_INTEGER, &gbl_leaf_range_cache_mb, EXPERIMENTAL, NULL, NULL, NULL, NULL);
+REGISTER_TUNABLE("leaf_range_cache_test_delay_us",
+                 "Pause between finding a cached leaf and locking it. Testing "
+                 "only. (Default: 0)",
+                 TUNABLE_INTEGER, &gbl_leaf_range_cache_test_delay_us, READONLY | EXPERIMENTAL | INTERNAL, NULL, NULL,
+                 NULL, NULL);
 REGISTER_TUNABLE("init_with_compr", NULL, TUNABLE_ENUM, &gbl_init_with_compr,
                  READONLY, init_with_compr_value, NULL, init_with_compr_update,
                  NULL);
