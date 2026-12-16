@@ -1881,6 +1881,7 @@ void ssl_set_clnt_user(struct sqlclntstate *);
 void clnt_plugin_reset(struct sqlclntstate *clnt);
 
 int check_sql_client_disconnect(struct sqlclntstate *clnt, char *file, int line);
+int clnt_can_stop_statement(struct sqlclntstate *clnt);
 int is_stored_proc(struct sqlclntstate *clnt);
 
 /* Convert a sequence of Mem * to a serialized sqlite row */

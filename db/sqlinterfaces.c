@@ -5151,14 +5151,19 @@ void sqlengine_work_appsock(struct sqlthdstate *thd, struct sqlclntstate *clnt)
     struct sql_thread *sqlthd = thd->sqlthd;
 
     assert(sqlthd);
-    sqlthd->clnt = clnt;
-    clnt_set_thd(clnt, thd);
-    /* Reset the cancel-statement flag */
-    if (clnt->discard_this) {
+    /* Reset the cancel-statement flag.  A retrying txn leaves the cancel for srs_tran_replay:
+       a replayed statement that stopped early would let the replay commit without it.
+       Reset it before sqlthd->clnt is set: from then on a cancel can find this thread, and
+       resetting after that could wipe it. */
+    if (clnt->osql.in_replay_nested && sqlthd->stop_this_statement)
+        clnt->discard_this = 1; /* cancel since the retry's worker attached: srs_tran_replay ends the retries */
+    if (clnt->discard_this && clnt_can_stop_statement(clnt)) {
         thd->sqlthd->stop_this_statement = 1;
         clnt->discard_this = 0;
     } else
         thd->sqlthd->stop_this_statement = 0;
+    sqlthd->clnt = clnt;
+    clnt_set_thd(clnt, thd);
 
     thr_set_user("appsock", (intptr_t)clnt->appsock_id);
 

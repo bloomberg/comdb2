@@ -303,6 +303,13 @@ int srs_tran_replay_prepare(struct sqlclntstate *clnt)
     clnt->done_cb = NULL;
     clnt->verify_retries = 0;
 
+    /* A cancel by statement id, cnonce or cancel('running') that hit the client's own COMMIT:
+       COMMIT never looks at it, and the first retry's worker would clear it.  The flag was reset
+       when this COMMIT started, and signal_clnt_as_done has detached the thread, so it can only
+       be a cancel aimed at this COMMIT. */
+    if (clnt->thd && clnt->thd->sqlthd->stop_this_statement)
+        clnt->discard_this = 1;
+
     /* Distributed txns pause before every replay, the first one included. */
     int rc = (clnt->dist_timestamp > 0) ? srs_tran_redispatch(clnt) : srs_tran_requeue(clnt);
     if (rc == 0) {
@@ -312,6 +319,8 @@ int srs_tran_replay_prepare(struct sqlclntstate *clnt)
     // Dispatch failed - restore done_cb
     clnt->done_cb = clnt->save_cb;
     clnt->save_cb = NULL;
+    /* No retry will run: a cancel left pending for it must not stop the next statement */
+    clnt->discard_this = 0;
 
     if (!clnt->query_rc) {
         clnt->query_rc = clnt->osql.xerr.errval ? clnt->osql.xerr.errval : CDB2ERR_VERIFY_ERROR;
@@ -371,7 +380,12 @@ static int srs_tran_replay_once(struct sqlclntstate *clnt, int(dispatch_fn)(stru
             continue;
         clnt->done = 0; /* reset done flag */
         restore_stmt(clnt, item);
-        if ((rc = dispatch_fn(clnt)) != 0)
+        rc = dispatch_fn(clnt);
+        /* A cancel by statement id or cancel('running') marks only the statement running then,
+           and the next statement clears the mark: keep it for srs_tran_replay */
+        if (clnt->thd->sqlthd->stop_this_statement)
+            clnt->discard_this = 1;
+        if (rc != 0)
             return rc;
         if (!osql->history)
             return 0; // normal completion - inner commit consumed history
@@ -453,9 +467,9 @@ int srs_tran_replay(struct sqlclntstate *clnt)
         return 0;
     }
 
-    /* Cancelled while it waited.  The worker turned the cancel into stop_this_statement,
-       but the replayed statements below would reset it, so honour it here. */
-    if (clnt->thd->sqlthd->stop_this_statement) {
+    /* Cancelled while this retry waited for its turn.  (A cancel during the last replay
+       ends the retries through `more` below.) */
+    if (clnt->discard_this) {
         srs_tran_replay_end(clnt, 0, 0);
         return 0;
     }
@@ -463,7 +477,9 @@ int srs_tran_replay(struct sqlclntstate *clnt)
     // replay all the stmts
     rc = srs_tran_replay_once(clnt, run_sql_query);
 
-    int more = (rc == 0 && osql->replay == OSQL_RETRY_DO && clnt->verify_retries <= gbl_osql_verify_retries_max);
+    /* A cancel that landed during this replay ends the retries now, without waiting out the backoff */
+    int more = (rc == 0 && osql->replay == OSQL_RETRY_DO && clnt->verify_retries <= gbl_osql_verify_retries_max &&
+                !clnt->discard_this);
 
     int dispatch_rc = 0;
     if (more) {
@@ -514,4 +530,6 @@ static void srs_tran_replay_end(struct sqlclntstate *clnt, int rc, int dispatch_
     clnt->done_cb = clnt->save_cb;
     clnt->save_cb = NULL;
     clnt->verify_retries = 0;
+    /* The retries are over: a cancel left pending for them must not stop the next statement */
+    clnt->discard_this = 0;
 }

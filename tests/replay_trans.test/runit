@@ -346,10 +346,13 @@ EOF
 }
 
 # A cancel sent while a txn is retrying should end the retries; the client
-# gets an error instead of waiting for all of them.
+# gets an error instead of waiting for all of them.  With a 200ms wait the
+# cancel mostly lands while the txn waits; with no wait it mostly lands while
+# a replay is running.
 function run_cancel_during_retry() {
-    echo "Test: cancel during retry"
-    set_retry_tunables 100000 0 200
+    local when=$1 count_before=$2 backoff=$3
+    echo "Test: cancel during retry ($when)"
+    set_retry_tunables 100000 $count_before $backoff
 
     local node=$(cdb2sql --tabs ${CDB2_OPTIONS} $dbnm default "SELECT comdb2_host()")
     cdb2sql ${CDB2_OPTIONS} $dbnm --host $node - <<EOF > cancel.out 2>&1 &
@@ -360,18 +363,166 @@ EOF
     local txpid=$!
     sleep 1
     local uuid=$(cdb2sql --tabs ${CDB2_OPTIONS} $dbnm --host $node "SELECT uuid FROM comdb2_connections WHERE pid=$txpid")
-    [ -n "$uuid" ] || failexit "cancel during retry: txn not found in comdb2_connections"
+    [ -n "$uuid" ] || failexit "cancel during retry ($when): txn not found in comdb2_connections"
     cdb2sql ${CDB2_OPTIONS} $dbnm --host $node "EXEC PROCEDURE sys.cmd.send('sql ucancel uuid $uuid')"
     # 100000 retries take minutes; give the cancel 5s.
     if ! retry_in_loop 50 0.1 "! kill -0 $txpid 2>/dev/null"; then
         kill $txpid
         set_retry_tunables 499 3 50
-        failexit "cancel during retry: still retrying 5s after the cancel"
+        failexit "cancel during retry ($when): still retrying 5s after the cancel"
     fi
     cat cancel.out
-    grep -q "failed with rc" cancel.out || failexit "cancel during retry: COMMIT did not fail"
+    grep -q "failed with rc" cancel.out || failexit "cancel during retry ($when): COMMIT did not fail"
     set_retry_tunables 499 3 50
-    echo "cancel during retry: passed"
+    echo "cancel during retry ($when): passed"
+}
+
+# A cancel that lands while a replay runs must not stop the replayed statements
+# early: that replay would then commit only the part it ran so far.  The txn
+# must fail with none of its writes, and the next statement must still run.
+function run_cancel_during_replay_partial() {
+    echo "Test: cancel during replay commits nothing"
+    cdb2sql ${CDB2_OPTIONS} $dbnm default "CREATE TABLE src(a INT)"
+    cdb2sql ${CDB2_OPTIONS} $dbnm default "INSERT INTO src SELECT value FROM generate_series(1, 5000)"
+    cdb2sql ${CDB2_OPTIONS} $dbnm default "CREATE TABLE t2(a INT)"
+    set_retry_tunables 100000 100000 0
+
+    local node=$(cdb2sql --tabs ${CDB2_OPTIONS} $dbnm default "SELECT comdb2_host()")
+    local it txpid uuid rows
+    for it in $(seq 1 20); do
+        cdb2sql ${CDB2_OPTIONS} $dbnm --host $node - <<EOF > partial.out 2>&1 &
+BEGIN
+INSERT INTO t2 SELECT a FROM src;
+UPDATE t1 SET j = NOW() WHERE i = 1;
+COMMIT
+SELECT i AS next FROM t1 WHERE i = 1
+EOF
+        txpid=$!
+        sleep 1
+        uuid=$(cdb2sql --tabs ${CDB2_OPTIONS} $dbnm --host $node "SELECT uuid FROM comdb2_connections WHERE pid=$txpid")
+        [ -n "$uuid" ] || failexit "cancel during replay $it: txn not found in comdb2_connections"
+        cdb2sql ${CDB2_OPTIONS} $dbnm --host $node "EXEC PROCEDURE sys.cmd.send('sql ucancel uuid $uuid')"
+        if ! retry_in_loop 50 0.1 "! kill -0 $txpid 2>/dev/null"; then
+            kill $txpid
+            set_retry_tunables 499 3 50
+            failexit "cancel during replay $it: still retrying 5s after the cancel"
+        fi
+        cat partial.out
+        rows=$(cdb2sql --tabs ${CDB2_OPTIONS} $dbnm --host $node "SELECT count(*) FROM t2")
+        grep -q "failed with rc 2" partial.out || failexit "cancel during replay $it: COMMIT did not fail (t2 has $rows rows)"
+        [ "$rows" = "0" ] || failexit "cancel during replay $it: t2 has $rows rows"
+        grep -q "^(next=1)$" partial.out || failexit "cancel during replay $it: next statement got no row"
+    done
+    set_retry_tunables 499 3 50
+    cdb2sql ${CDB2_OPTIONS} $dbnm default "DROP TABLE t2"
+    cdb2sql ${CDB2_OPTIONS} $dbnm default "DROP TABLE src"
+    echo "cancel during replay commits nothing: passed"
+}
+
+# Same as above for the cancels that stop the running statement instead: `sql cancel <id>` and
+# cancel('running').  They must end the retries too, and must not stop a replayed statement early.
+#   $1 "id", "running", or "kill": kill the client instead (notimeout off).  The retries must stop,
+#      and no replay may stop early for the gone client (only run with "commit").
+#   $2 "commit": turn invalid_genid off just before the cancel, so the replay it lands in commits.
+#      That replay must commit every row, or fail with none.
+function run_stop_during_replay() {
+    local how=$1 commit=$2 label="stop during replay ($1 $2)" nrows=40000
+    echo "Test: $label"
+    cdb2sql ${CDB2_OPTIONS} $dbnm default "CREATE TABLE src(a INT)"
+    cdb2sql ${CDB2_OPTIONS} $dbnm default "INSERT INTO src SELECT value FROM generate_series(1, $nrows)"
+    cdb2sql ${CDB2_OPTIONS} $dbnm default "CREATE TABLE pad(b INT)"
+    cdb2sql ${CDB2_OPTIONS} $dbnm default "INSERT INTO pad SELECT value FROM generate_series(1, 100)"
+    cdb2sql ${CDB2_OPTIONS} $dbnm default "CREATE TABLE t2(a INT)"
+    set_retry_tunables 100000 100000 0
+
+    local node=$(cdb2sql --tabs ${CDB2_OPTIONS} $dbnm default "SELECT comdb2_host()")
+    local it txpid id rows
+    for it in 1; do
+        # Scanning pad for every row keeps each replay inside the INSERT long enough for the cancel
+        # to land there.  (sleep() would not do: a cancel during a sleep fails the statement.)
+        cdb2sql ${CDB2_OPTIONS} $dbnm --host $node - <<EOF > stop.out 2>&1 &
+BEGIN
+INSERT INTO t2 SELECT a FROM src WHERE (SELECT count(*) FROM pad WHERE b != src.a) >= 0;
+UPDATE t1 SET j = NOW() WHERE i = 1;
+COMMIT
+SELECT i AS next FROM t1 WHERE i = 1
+EOF
+        txpid=$!
+        # Wait for a replay of the INSERT to be running.  The first, non-replayed INSERT
+        # alone took over 6s on a slow test machine, so allow far more than that.
+        sleep 1
+        id=""
+        retry_in_loop 600 0.05 "id=\$(cdb2sql --tabs ${CDB2_OPTIONS} $dbnm --host $node \"EXEC PROCEDURE sys.cmd.send('sql dump')\" | grep '\[replay\] INSERT INTO t2' | cut -f2 -d' '); [ -n \"\$id\" ]" ||
+            failexit "$label $it: no replayed INSERT in sql dump"
+        if [ "$how" = "kill" ]; then
+            kill -9 $txpid
+            wait $txpid 2>/dev/null
+            [ -n "$commit" ] && cdb2sql ${CDB2_OPTIONS} $dbnm --host $master "PUT TUNABLE 'debug.invalid_genid' 0"
+            # Nobody is left to answer: soon no replay may run, and no new one may start
+            local dump="cdb2sql ${CDB2_OPTIONS} $dbnm --host $node \"EXEC PROCEDURE sys.cmd.send('sql dump')\""
+            retry_in_loop 300 0.1 "r1=\$(total_replays); ! $dump | grep -q '\[replay\]' && sleep 0.5 &&
+                ! $dump | grep -q '\[replay\]' && (( \$(total_replays) == r1 ))" ||
+                failexit "$label $it: still retrying 300 checks after the client left"
+            cdb2sql ${CDB2_OPTIONS} $dbnm --host $master "PUT TUNABLE 'debug.invalid_genid' 1"
+            rows=$(cdb2sql --tabs ${CDB2_OPTIONS} $dbnm --host $node "SELECT count(*) FROM t2")
+            [ "$rows" = "0" -o "$rows" = "$nrows" ] || failexit "$label $it: committed $rows of $nrows rows"
+            cdb2sql ${CDB2_OPTIONS} $dbnm default "DELETE FROM t2 WHERE 1"
+            continue
+        fi
+        [ -n "$commit" ] && cdb2sql ${CDB2_OPTIONS} $dbnm --host $master "PUT TUNABLE 'debug.invalid_genid' 0"
+        if [ "$how" = "id" ]; then
+            cdb2sql ${CDB2_OPTIONS} $dbnm --host $node "EXEC PROCEDURE sys.cmd.send('sql cancel $id')" > cancel.out
+            # In the commit variants a cancel that missed would pass unnoticed
+            grep -q "was told to stop" cancel.out || failexit "$label $it: the cancel missed the replayed INSERT"
+        else
+            cdb2sql ${CDB2_OPTIONS} $dbnm --host $node "EXEC PROCEDURE sys.cmd.cancel('running')"
+        fi
+        # The replay the cancel lands in runs to its end first, which takes a few seconds here
+        wait_for_answer $txpid "$label $it"
+        cdb2sql ${CDB2_OPTIONS} $dbnm --host $master "PUT TUNABLE 'debug.invalid_genid' 1"
+        cat stop.out
+        rows=$(cdb2sql --tabs ${CDB2_OPTIONS} $dbnm --host $node "SELECT count(*) FROM t2")
+        if grep -q "failed with rc" stop.out; then
+            grep -q "failed with rc 2" stop.out || failexit "$label $it: COMMIT failed with no verify error"
+            [ "$rows" = "0" ] || failexit "$label $it: COMMIT failed but t2 has $rows rows"
+        else
+            [ -n "$commit" ] || failexit "$label $it: COMMIT succeeded with invalid_genid on (t2 has $rows rows)"
+            [ "$rows" = "$nrows" ] || failexit "$label $it: committed $rows of $nrows rows"
+        fi
+        grep -q "^(next=1)$" stop.out || failexit "$label $it: next statement got no row"
+        cdb2sql ${CDB2_OPTIONS} $dbnm default "DELETE FROM t2 WHERE 1"
+    done
+    set_retry_tunables 499 3 50
+    cdb2sql ${CDB2_OPTIONS} $dbnm default "DROP TABLE t2"
+    cdb2sql ${CDB2_OPTIONS} $dbnm default "DROP TABLE pad"
+    cdb2sql ${CDB2_OPTIONS} $dbnm default "DROP TABLE src"
+    echo "$label: passed"
+}
+
+# A cancel that lands on the client's own COMMIT, while it waits on the master, must end the
+# retries that follow when that COMMIT fails verify.
+function run_cancel_on_commit() {
+    local label="cancel on the first COMMIT"
+    echo "Test: $label"
+    set_retry_tunables 100000 100000 0
+    local node=$(cdb2sql --tabs ${CDB2_OPTIONS} $dbnm default "SELECT comdb2_host()")
+    cdb2sql ${CDB2_OPTIONS} $dbnm --host $master "PUT TUNABLE 'sleep_before_dispatch' 3"
+    cdb2sql ${CDB2_OPTIONS} $dbnm --host $node - <<EOF > commit.out 2>&1 &
+BEGIN
+UPDATE t1 SET j = NOW() WHERE i = 1;
+COMMIT
+EOF
+    local txpid=$! id=""
+    retry_in_loop 100 0.05 "id=\$(cdb2sql --tabs ${CDB2_OPTIONS} $dbnm --host $node \"EXEC PROCEDURE sys.cmd.send('sql dump')\" | grep -v '\[replay\]' | grep ' COMMIT$' | cut -f2 -d' '); [ -n \"\$id\" ]" ||
+        failexit "$label: no COMMIT in sql dump"
+    cdb2sql ${CDB2_OPTIONS} $dbnm --host $node "EXEC PROCEDURE sys.cmd.send('sql cancel $id')" | grep -q "was told to stop" ||
+        failexit "$label: the cancel missed the COMMIT"
+    cdb2sql ${CDB2_OPTIONS} $dbnm --host $master "PUT TUNABLE 'sleep_before_dispatch' 0"
+    wait_for_answer $txpid "$label"
+    set_retry_tunables 499 3 50
+    cat commit.out
+    grep -q "failed with rc 2" commit.out || failexit "$label: COMMIT did not fail with a verify error"
+    echo "$label: passed"
 }
 
 # When a ruleset rejects the re-queue, the rejection has already answered the
@@ -429,7 +580,15 @@ run_failed_requeue "when a parked retry wakes up" 0 200
 # The first retry, sent straight from the failed COMMIT.
 run_failed_requeue "on the first retry" 100000 0 first
 run_waiting_retry_state
-run_cancel_during_retry
+run_cancel_during_retry "while it waits" 0 200
+run_cancel_during_retry "while a replay runs" 100000 0
+run_cancel_during_replay_partial
+run_stop_during_replay id
+run_stop_during_replay running
+run_stop_during_replay id commit
+run_stop_during_replay running commit
+run_stop_during_replay kill commit
+run_cancel_on_commit
 run_rejected_requeue "on immediate re-queue" 100000 0
 run_rejected_requeue "when a parked retry wakes up" 0 200
 verify
