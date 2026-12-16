@@ -1649,3 +1649,26 @@ with and once without `-DSQLITE_BUILDING_FOR_COMDB2`.
   candidate, including `sqlite_record()`. That snapshot was removed, because
   the test is about a non-op user's DISTINCT over a system table, not about
   the completion list.
+
+### `tests/yast.test`
+
+- **OBSERVATION**: comdb2 tells SQLite that no index is unique, so a query that
+  upstream's tests expect to run without a sort can sort in comdb2.
+
+  `create_sqlmaster_record()` in `db/sqlglue.c` declares every comdb2 index to
+  SQLite with a plain `create index`, unique or not. comdb2 checks uniqueness
+  at commit, so inside a transaction a unique index can hold duplicate keys
+  for a while. If SQLite knew the index was unique, it would stop after the
+  first match and miss the transaction's own rows. comdb2 briefly declared
+  unique indexes as unique in March 2011. DRQS 24490946 reported exactly that
+  wrong result the day the change reached a production branch, and it was
+  reverted the next day. A later change got some of the speed back below
+  SQLite: `move_is_nop()` skips the extra next/prev step on a unique index,
+  except under the isolation levels where duplicates can appear.
+
+  The cost is any plan that depends on uniqueness. In where2-7.2 and 7.4,
+  `a=1` on `t8(a unique)` can match only one row, so upstream needs no sort
+  for the ORDER BY and expects `nosort`. comdb2's planner sees an ordinary
+  index on `a` and sorts, so yast expects `sort`. A plain SQLite 3.51.2 build
+  gives the same plan when `t8.a` has a non-unique index instead. Cases like
+  these are expected differences from upstream, not planner bugs.
