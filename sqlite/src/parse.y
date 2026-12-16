@@ -216,8 +216,8 @@ create_table ::= createkw temp(T) TABLE ifnotexists(E) nm(Y) dbnm(Z). {
 
 %ifdef SQLITE_BUILDING_FOR_COMDB2
 cmd ::= comdb2_create_table_csc2.
-comdb2_create_table_csc2 ::= dryrun createkw temp(T) TABLE ifnotexists(E) nm(Y) dbnm(Z) comdb2opt(O) NOSQL(C). {
-  comdb2CreateTableCSC2(pParse,&Y,&Z,O,&C,T,E);
+comdb2_create_table_csc2 ::= dryrun createkw temp(T) TABLE ifnotexists(E) nm(Y) dbnm(Z) comdb2opt(O) NOSQL(C) comdb2opt(P) partitioned. {
+  comdb2CreateTableCSC2(pParse,&Y,&Z,O|P,&C,T,E);
 }
 %endif SQLITE_BUILDING_FOR_COMDB2
 createkw(A) ::= CREATE(A).  {disableLookaside(pParse);}

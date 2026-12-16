@@ -811,6 +811,14 @@ static int authenticateSC(const char * table,  Parse *pParse)
     return -1;
 }
 
+static void free_ddl_context(Parse *pParse);
+static struct comdb2_partition *ddl_ctx_partition(Parse *pParse);
+static void createTableCSC2(Parse *pParse, Token *pName1, Token *pName2,
+                            int opt, Token *csc2, int temp, int noErr,
+                            struct comdb2_partition *partition);
+
+/* A PARTITIONED BY clause after the csc2 block has already been reduced, and
+ * left its partition on the DDL context. */
 void comdb2CreateTableCSC2(
   Parse *pParse,   /* Parser context */
   Token *pName1,   /* First part of the name of the table or view */
@@ -820,6 +828,16 @@ void comdb2CreateTableCSC2(
   int temp,
   int noErr
 )
+{
+    if (pParse->rc == SQLITE_OK)
+        createTableCSC2(pParse, pName1, pName2, opt, csc2, temp, noErr,
+                        ddl_ctx_partition(pParse));
+    free_ddl_context(pParse);
+}
+
+static void createTableCSC2(Parse *pParse, Token *pName1, Token *pName2,
+                            int opt, Token *csc2, int temp, int noErr,
+                            struct comdb2_partition *partition)
 {
     if (comdb2IsPrepareOnly(pParse))
         return;
@@ -871,6 +889,15 @@ void comdb2CreateTableCSC2(
 
     fillTableOption(sc, opt);
     copyNoSqlToken(v, pParse, &sc->newcsc2, csc2);
+
+    if (partition) {
+        sc->partition = *partition;
+        if (partition->type == PARTITION_ADD_GENSHARD_COORD) {
+            /* sc owns these now */
+            partition->u.genshard.dbnames = NULL;
+            partition->u.genshard.columns = NULL;
+        }
+    }
 
     if(sc->dryrun)
         comdb2prepareSString(v, pParse, 0,  sc, &comdb2SqlDryrunSchemaChange,
@@ -3499,6 +3526,11 @@ err:
     }
     free(ctx);
     return NULL;
+}
+
+static struct comdb2_partition *ddl_ctx_partition(Parse *pParse)
+{
+    return pParse->comdb2_ddl_ctx ? pParse->comdb2_ddl_ctx->partition : NULL;
 }
 
 /*
