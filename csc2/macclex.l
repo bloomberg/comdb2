@@ -24,11 +24,14 @@
 #include <string.h>
 #include "maccparse.h"
 #include "logmsg.h"
+#include <pthread.h>
+#include <sys_wrap.h>
 extern int current_line;
 extern YYSTYPE yylval;
 static int    rectplvl=0;
 extern int    parser_reset;
 int    charidx=0;
+static int block_scan;
 
 #define YY_ALWAYS_INTERACTIVE 1
 
@@ -59,6 +62,7 @@ void yyerror(const char *msg);
 
 extern void *csc2_malloc(size_t size);
 extern char *csc2_strdup(char*);
+extern void csc2_free(void *);
 extern void csc2_error(const char *fmt, ...);
 void csc2_syntax_error(const char *fmt, ...);
 
@@ -332,6 +336,11 @@ nonclosingbrkt [^}]*
 void yyerror(const char *msg)
 {
     parser_reset=1;
+    if (block_scan) {
+        rectplvl = 0;
+        YY_FLUSH_BUFFER;
+        return;
+    }
     csc2_error("ERROR at line %3d: %s: %s\n",current_line, msg, yytext);
     csc2_syntax_error("ERROR at line %3d: %s: %s",current_line, msg, yytext);
     rectplvl = 0;
@@ -339,4 +348,53 @@ void yyerror(const char *msg)
 #ifdef FLEX_SCANNER
     YY_FLUSH_BUFFER;
 #endif
+}
+
+/* Length of the csc2 block at z, from its '{' up to and including the
+ * matching '}', or 0 if csc2's lexer finds none.  csc2 receives the block
+ * without its outer braces, so the interior is lexed exactly as it will be. */
+int csc2_block_len(const char *z)
+{
+    extern pthread_mutex_t csc2_subsystem_mtx;
+    YY_BUFFER_STATE saved, scan;
+    int depth = 1, len = 0, tok, saved_line;
+
+    Pthread_mutex_lock(&csc2_subsystem_mtx);
+    saved = YY_CURRENT_BUFFER;
+    saved_line = current_line;
+    block_scan = 1;
+    parser_reset = 1;
+    scan = yy_scan_string(z + 1);
+    for (;;) {
+        /* Rules that copy their text into csc2's pool for the parser set
+         * yylval to the copy; nothing keeps it here.  The where rule copies
+         * before it can fail, so clear its slot to tell a copy from a stale
+         * value when yylex returns 0. */
+        yylval.where = NULL;
+        tok = yylex();
+        if (tok == 0) {
+            csc2_free(yylval.where);
+            break;
+        }
+        if (tok == T_NUM) {
+            csc2_free(yylval.numstr.numstr);
+        } else if (tok == T_WHERE) {
+            csc2_free(yylval.where);
+        } else if (tok == T_SQLHEXSTR) {
+            csc2_free(yylval.bytestr);
+        } else if (tok == '{') {
+            depth++;
+        } else if (tok == '}' && --depth == 0) {
+            len = 1 + (int)(yytext - scan->yy_ch_buf) + yyleng;
+            break;
+        }
+    }
+    yy_delete_buffer(scan);
+    if (saved)
+        yy_switch_to_buffer(saved);
+    parser_reset = 1;
+    block_scan = 0;
+    current_line = saved_line;
+    Pthread_mutex_unlock(&csc2_subsystem_mtx);
+    return len;
 }

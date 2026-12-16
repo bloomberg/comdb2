@@ -3041,6 +3041,11 @@ char *csc2_strdup(char *s)
     return comdb2_strdup(csc2a, s);
 }
 
+void csc2_free(void *p)
+{
+    comdb2_free(p);
+}
+
 void csc2_free_all(void)
 {
     extern pthread_mutex_t csc2_subsystem_mtx;

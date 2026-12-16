@@ -277,6 +277,11 @@ static int analyzeFilterKeyword(const unsigned char *z, int lastToken){
 }
 #endif /* SQLITE_OMIT_WINDOWFUNC */
 
+#if defined(SQLITE_BUILDING_FOR_COMDB2)
+/* csc2's own lexer finds where the block ends: csc2/macclex.l */
+int csc2_block_len(const char *z);
+#endif /* defined(SQLITE_BUILDING_FOR_COMDB2) */
+
 /*
 ** Return the length (in bytes) of the token that begins at z[0]. 
 ** Store the token type in *tokenType before returning.
@@ -538,9 +543,9 @@ int sqlite3GetToken(const unsigned char *z, int *tokenType){
 #if defined(SQLITE_BUILDING_FOR_COMDB2)
     case CC_LB: {
       /*
-      ** NOTE: This code assumes that the curly braced block represents the
-      **       last token in the string.  For backward compatibility, there
-      **       is no checking for unmatched curly braces.
+      ** Outside a csc2 context (see sqlite3RunParser) a braced block, such
+      ** as a procedure body, runs to the end of the statement and must end
+      ** in '}'.
       */
       for(i=1; (c=z[i])!=0; i++){}
       testcase( z[i-1]=='}' );  testcase( z[i-1]!='}' );
@@ -637,8 +642,15 @@ int sqlite3RunParser(Parse *pParse, const char *zSql, char **pzErrMsg){
   db->pParse = pParse;
 #if defined(SQLITE_BUILDING_FOR_COMDB2)
   int need_to_check_for_semi = pParse->prepFlags & SQLITE_PREPARE_REQUIRE_SEMI;
+  /* 1 after CREATE or ALTER; 2 once TABLE follows, where a '{' starts csc2 */
+  int csc2Ctx = 0;
 #endif
   while( 1 ){
+#if defined(SQLITE_BUILDING_FOR_COMDB2)
+    if( zSql[0]=='{' && csc2Ctx==2 && (n = csc2_block_len(zSql))>0 ){
+      tokenType = TK_NOSQL;
+    }else
+#endif
     n = sqlite3GetToken((u8*)zSql, &tokenType);
     mxSqlLen -= n;
     if( mxSqlLen<0 ){
@@ -711,6 +723,15 @@ int sqlite3RunParser(Parse *pParse, const char *zSql, char **pzErrMsg){
     pParse->sLastToken.n = n;
     sqlite3Parser(pEngine, tokenType, pParse->sLastToken);
     lastTokenParsed = tokenType;
+#if defined(SQLITE_BUILDING_FOR_COMDB2)
+    switch( tokenType ){
+      case TK_CREATE: case TK_ALTER: csc2Ctx = 1; break;
+      case TK_TEMP: break;
+      case TK_TABLE: csc2Ctx = csc2Ctx==1 ? 2 : 0; break;
+      case TK_LP: case TK_AS: case TK_NOSQL: case TK_SEMI: csc2Ctx = 0; break;
+      default: if( csc2Ctx==1 ) csc2Ctx = 0; break;
+    }
+#endif
     zSql += n;
     assert( db->mallocFailed==0 || pParse->rc!=SQLITE_OK || startedWithOom );
 #if defined(SQLITE_BUILDING_FOR_COMDB2)
