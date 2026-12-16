@@ -827,12 +827,13 @@ static int sql_tick(struct sql_thread *thd, int no_recover_deadlock)
         sleep(1);
 
     /* statement cancelled? done */
+    if (clnt->discard_this) {
+        /* a verify replay reads stop_this_statement after each statement */
+        thd->stop_this_statement = 1;
+        clnt->discard_this = 0;
+    }
     if (thd->stop_this_statement) {
         rc = SQLITE_ABORT;
-        goto done;
-    } else if (clnt->discard_this) {
-        rc = SQLITE_ABORT;
-        clnt->discard_this = 0;
         goto done;
     }
 
@@ -6173,6 +6174,9 @@ int sqlite3BtreeCommit(Btree *pBt)
         break;
 
     case TRANLEVEL_SOSQL:
+        /* A cancel during a verify replay: abort this implicit COMMIT, as do_commitrollback does */
+        if (clnt->osql.in_replay_nested && !clnt->early_retry && (thd->stop_this_statement || clnt->discard_this))
+            clnt->early_retry = EARLY_ERR_CANCELLED;
         if (!clnt->skip_peer_chk && gbl_early_verify && !clnt->early_retry && gbl_osql_send_startgen) {
             if (clnt->start_gen != bdb_get_rep_gen(thedb->bdb_env))
                 clnt->early_retry = EARLY_ERR_GENCHANGE;
@@ -6207,6 +6211,9 @@ int sqlite3BtreeCommit(Btree *pBt)
                 clnt->osql.xerr.errval = ERR_BLOCK_FAILED + ERR_VERIFY;
                 errstat_cat_str(&(clnt->osql.xerr),
                                 "verify error on master swing");
+            } else if (clnt->early_retry == EARLY_ERR_CANCELLED) {
+                errstat_set_rcstrf(&clnt->osql.xerr, ERR_BLOCK_FAILED + ERR_VERIFY,
+                                   "transaction cancelled during verify retries");
             }
             if (clnt->early_retry) {
                 clnt->early_retry = 0;
