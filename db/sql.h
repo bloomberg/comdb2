@@ -194,6 +194,8 @@ typedef struct osqlstate {
     int num_queries;   /* statements dispatched in the current replay iteration */
     int total_queries; /* statements dispatched in the most recent clean replay iteration */
     int in_replay_nested;
+    int remote_committed;     /* without 2pc, the first COMMIT committed remote writes before the local half */
+    int remote_commit_failed; /* a remote db failed its commit; osql.xerr holds its error */
     int replay;  /* set this when a session is replayed, used by sorese */
     int sent_column_data; /* set this if we've already sent the column data */
 
@@ -350,7 +352,8 @@ enum early_verify_error {
     EARLY_ERR_VERIFY = 1,
     EARLY_ERR_SELECTV = 2,
     EARLY_ERR_GENCHANGE = 3,
-    EARLY_ERR_REMOTE = 4 /* osql.xerr holds the error */
+    EARLY_ERR_REMOTE = 4,   /* osql.xerr holds the error */
+    EARLY_ERR_CANCELLED = 5 /* a cancel stopped a statement of a verify replay */
 };
 
 enum connection_state {
@@ -1910,5 +1913,8 @@ struct sp_tmptbl {
 };
 void set_tmptbl(struct sp_tmptbl *);
 int endianness_mismatch(struct sqlclntstate *clnt);
+void replay_cancel_before_commit(struct sqlclntstate *clnt, struct sql_thread *thd);
+int replay_cancelled(struct sqlclntstate *clnt, struct sql_thread *thd);
+int replay_must_finish(struct sqlclntstate *clnt);
 
 #endif /* _SQL_H_ */

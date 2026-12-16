@@ -2072,6 +2072,11 @@ static inline int replicant_can_retry_rc(struct sqlclntstate *clnt, int rc)
     if (clnt->verifyretry_off || clnt->dbtran.trans_has_sp || clnt->is_participant)
         return 0;
 
+    /* without 2pc a replay reruns only the local writes (pushed remote writes
+     * are not in its history), so it would drop the failed remote's writes */
+    if (clnt->osql.remote_commit_failed && !clnt->use_2pc)
+        return 0;
+
     /* Any isolation level can retry if nothing has been read by the client.
      *
      * Snapshot and serializable transactions can be retried against a new
@@ -2200,6 +2205,34 @@ static inline int should_change_client_rcode(void)
     return 1;
 }
 
+int gbl_debug_replay_commit_pause_ms = 0;
+
+/* Without 2pc the first COMMIT committed the remote writes before its local half failed verify.  A cancel or
+   a client that left can't undo them, so the verify replays ignore it and run to their real result. */
+int replay_must_finish(struct sqlclntstate *clnt)
+{
+    return clnt->osql.remote_committed && clnt->osql.replay != OSQL_RETRY_NONE;
+}
+
+/* A cancel or a client that left, during a verify replay; dropped if the replay must finish */
+int replay_cancelled(struct sqlclntstate *clnt, struct sql_thread *thd)
+{
+    if (replay_must_finish(clnt))
+        thd->stop_this_statement = clnt->discard_this = 0;
+    return thd->stop_this_statement || clnt->discard_this;
+}
+
+/* A cancel during a verify replay, up to the COMMIT: abort the COMMIT instead of sending it */
+void replay_cancel_before_commit(struct sqlclntstate *clnt, struct sql_thread *thd)
+{
+    if (!clnt->osql.in_replay_nested || clnt->early_retry)
+        return;
+    if (gbl_debug_replay_commit_pause_ms > 0)
+        poll(NULL, 0, gbl_debug_replay_commit_pause_ms);
+    if (replay_cancelled(clnt, thd))
+        clnt->early_retry = EARLY_ERR_CANCELLED;
+}
+
 static int do_commitrollback(struct sqlthdstate *thd, struct sqlclntstate *clnt, enum trans_clntcomm sideeffects)
 {
     int irc = 0, rc = 0, bdberr = 0;
@@ -2208,11 +2241,21 @@ static int do_commitrollback(struct sqlthdstate *thd, struct sqlclntstate *clnt,
         clear_modsnap_state(clnt);
     }
 
+    replay_cancel_before_commit(clnt, thd->sqlthd);
+
     if (!clnt->intrans && !clnt->inremtrans) {
         reqlog_logf(thd->logger, REQL_QUERY, "\"%s\" ignore (no transaction)\n",
                     (clnt->sql) ? clnt->sql : "(???.)");
 
-        rc = SQLITE_OK;
+        if (clnt->early_retry == EARLY_ERR_CANCELLED) {
+            /* a cancel stopped this verify replay before its first write */
+            errstat_set_rcstrf(&clnt->osql.xerr, ERR_BLOCK_FAILED + ERR_VERIFY,
+                               "transaction cancelled during verify retries");
+            clnt->early_retry = 0;
+            rc = blockproc2sql_error(clnt->osql.xerr.errval, __func__, __LINE__);
+        } else {
+            rc = SQLITE_OK;
+        }
     } else {
         clear_session_tbls(clnt);
         clear_participants(clnt);
@@ -2443,6 +2486,9 @@ static int do_commitrollback(struct sqlthdstate *thd, struct sqlclntstate *clnt,
                     } else if (clnt->early_retry == EARLY_ERR_REMOTE && !clnt->osql.xerr.errval) {
                         /* the error was reset, e.g. by a later osql_sock_start */
                         errstat_set_rcstrf(&clnt->osql.xerr, ERR_DIST_ABORT, "remote write failed in transaction");
+                    } else if (clnt->early_retry == EARLY_ERR_CANCELLED) {
+                        errstat_set_rcstrf(&clnt->osql.xerr, ERR_BLOCK_FAILED + ERR_VERIFY,
+                                           "transaction cancelled during verify retries");
                     }
                     clnt->early_retry = 0;
                     rc = SQLITE_ABORT;
@@ -5231,14 +5277,17 @@ void sqlengine_work_appsock(struct sqlthdstate *thd, struct sqlclntstate *clnt)
     struct sql_thread *sqlthd = thd->sqlthd;
 
     assert(sqlthd);
-    sqlthd->clnt = clnt;
-    clnt_set_thd(clnt, thd);
-    /* Reset the cancel-statement flag */
+    /* Reset the cancel-statement flag before sqlthd->clnt is set: from then on a cancel can find
+       this thread, and resetting after that could wipe it. */
+    if (clnt->osql.in_replay_nested && sqlthd->stop_this_statement)
+        clnt->discard_this = 1; /* a cancel during a replay also stops the statements after it */
     if (clnt->discard_this) {
         thd->sqlthd->stop_this_statement = 1;
         clnt->discard_this = 0;
     } else
         thd->sqlthd->stop_this_statement = 0;
+    sqlthd->clnt = clnt;
+    clnt_set_thd(clnt, thd);
 
     thr_set_user("appsock", (intptr_t)clnt->appsock_id);
 
@@ -5290,8 +5339,10 @@ void sqlengine_work_appsock(struct sqlthdstate *thd, struct sqlclntstate *clnt)
     }
 
     /* it is a new query, it is time to clean the error */
-    if (clnt->ctrl_sqlengine == SQLENG_NORMAL_PROCESS)
+    if (clnt->ctrl_sqlengine == SQLENG_NORMAL_PROCESS) {
         bzero(&clnt->osql.xerr, sizeof(clnt->osql.xerr));
+        clnt->osql.error_is_remote = 0;
+    }
 
     if (clnt->ctrl_sqlengine == SQLENG_STRT_STATE ||
         clnt->ctrl_sqlengine == SQLENG_NORMAL_PROCESS) {
@@ -6661,6 +6712,13 @@ int sql_check_errors(struct sqlclntstate *clnt, sqlite3 *sqldb,
         /* no error in this case, regular abort or
            block processor failure to commit */
         rc = SQLITE_OK;
+        /* A cancel stopped a replayed single statement, so its writes were rolled back.  The
+           retries must end with the cancel, not with success. */
+        if (clnt->osql.in_replay_nested && clnt->ctrl_sqlengine == SQLENG_NORMAL_PROCESS &&
+            clnt->thd->sqlthd->stop_this_statement && !clnt->osql.remote_committed &&
+            (!clnt->osql.xerr.errval || clnt->osql.xerr.errval == ERR_BLOCK_FAILED + ERR_VERIFY))
+            errstat_set_rcstrf(&clnt->osql.xerr, ERR_BLOCK_FAILED + ERR_VERIFY,
+                               "transaction cancelled during verify retries");
         break;
 
     case SQLITE_ERROR:

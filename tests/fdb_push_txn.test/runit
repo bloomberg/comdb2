@@ -560,6 +560,104 @@ EOF
 expect3 "failed remote insert" SRC "select count(*) from t where id=807" 0
 expect3 "failed remote insert" REM "select count(*) from t where id=222" 0
 
+# A cancel or a client that leaves while a verify replay waits just before its
+# COMMIT, with 2pc off: the cancel is ignored, since the first COMMIT already
+# committed the remote write (see tools/fdb_push_cancel_replay.sh;
+# fdb_push_txn_2pc runs the same cases with 2pc on). A client transaction can
+# push remote writes only in the default isolation level (read committed
+# rejects them, see fdb_push_srcdb), so this runs there.
+source ${TESTSROOTDIR}/tools/fdb_push_cancel_replay.sh
+[[ "$TWOPC" == "ON" ]] && failexit "enable_2pc is on, expected off"
+run_cancel_replay_cases 300
+
+# 2pc off: a remote's commit fails with a serializable conflict
+# (CDB2ERR_NOTSERIAL). The source must not replay: a replay reruns only the
+# local writes (pushed remote writes are not in its history), so it would
+# report success without that remote's write. The client gets the remote's
+# error and no local write is applied. A remote that committed before the
+# failing one keeps its row (inherent to 2pc off).
+# $1: id of the first remote's row; $2: "single" writes only the failing
+# remote, "push" also writes a first remote, "legacy" writes that first remote
+# through the old (non-push) path, which commits once its commit is sent.
+remote_commit_fails_case()
+{
+    local rid=$1 mode=$2 n txpid rows sum sum0 r0 a0 a
+    echo "== a remote commit fails with NOTSERIAL ($rid $mode)"
+    sum0=$($SRC default "select sum(a) from ct")
+    a0=$($REM2 default "select a from s where id=1")
+    r0=$(src_replays)
+    rm -f partial.go partial.go1
+    # the failing remote is written first, so it commits last
+    {
+        printf '%s\n' "begin" "update ${STBL2} set a = a + 1 where id = 1"
+        # bounded, so a test that failed before it touches partial.go1 does not leave the client waiting
+        for ((w = 0; w < 600; w++)); do [[ -f partial.go1 ]] && break; sleep 0.1; done
+        [[ -f partial.go1 ]] || { echo "feeder: timed out after 60s waiting for partial.go1" >&2; exit 1; }
+        [[ "$mode" != "single" ]] && printf '%s\n' "insert into ${RTBL} values ($rid)"
+        printf '%s\n' "update ct set a = a + 1"
+        # bounded, so a test that failed before it touches partial.go does not leave the client waiting
+        for ((w = 0; w < 600; w++)); do [[ -f partial.go ]] && break; sleep 0.1; done
+        [[ -f partial.go ]] || { echo "feeder: timed out after 60s waiting for partial.go" >&2; exit 1; }
+        printf '%s\n' "commit" "select 'next', count(*) from ${RTBL} where id=$rid"
+    } | COMDB2_IOLBF=1 $SRC --host $SRCREPLICANT - > partial.out 2>&1 &
+    txpid=$!
+    echo "waiting up to 30s for the update of the failing remote to run"
+    for ((n = 0; n < 300; n++)); do
+        grep -qF "[update ${STBL2} set a = a + 1 where id = 1] rc 0" partial.out && break
+        sleep 0.1
+    done
+    (( n < 300 )) || failexit "remote commit fails $rid: remote write did not run"
+    # push mode is read as each statement is prepared
+    [[ "$mode" == "legacy" ]] && { $SRC --host $SRCREPLICANT "put tunable 'foreign_db_push_remote_writes' 0" > /dev/null || failexit "push off"; }
+    touch partial.go1
+    echo "waiting up to 30s for the remaining writes to run"
+    for ((n = 0; n < 300; n++)); do
+        # no select here: a read sent to the client turns off the retries
+        grep -qF "[update ct set a = a + 1] rc 0" partial.out && break
+        sleep 0.1
+    done
+    [[ "$mode" == "legacy" ]] && { $SRC --host $SRCREPLICANT "put tunable 'foreign_db_push_remote_writes' 1" > /dev/null || failexit "push on"; }
+    (( n < 300 )) || { cat partial.out; failexit "remote commit fails $rid: writes did not run"; }
+    # a row the remote's serializable update scanned changes under it
+    $REM2 default "insert into s values ($rid, 0)" || failexit "conflicting insert on second remote"
+    touch partial.go
+    echo "waiting up to 30s for the transaction to answer"
+    for ((n = 0; n < 300; n++)); do
+        kill -0 $txpid 2>/dev/null || break
+        sleep 0.1
+    done
+    kill -0 $txpid 2>/dev/null && { kill $txpid; failexit "remote commit fails $rid: transaction never answered"; }
+    cat partial.out
+    rows=$($REM default "select count(*) from t where id=$rid")
+    a=$($REM2 default "select a from s where id=1")
+    sum=$($SRC default "select sum(a) from ct")
+    echo "remote commit fails $rid: replays $(( $(src_replays) - r0 )), first remote rows $rows, failing remote a $a (was $a0), local sum $sum (was $sum0)"
+    grep -q "\[commit\] failed with rc 230" partial.out || failexit "remote commit fails $rid: commit did not return the remote's error"
+    (( $(src_replays) == r0 )) || failexit "remote commit fails $rid: the source replayed"
+    [[ "$a" == "$a0" ]] || failexit "remote commit fails $rid: failing remote's write applied"
+    [[ "$sum" == "$sum0" ]] || failexit "remote commit fails $rid: local write applied"
+    if [[ "$mode" == "single" ]]; then
+        [[ "$rows" == "0" ]] || failexit "remote commit fails $rid: unexpected row on the first remote"
+    else
+        [[ "$rows" == "1" ]] || failexit "remote commit fails $rid: first remote has $rows rows, expected 1"
+    fi
+}
+
+STBL2="LOCAL_${TERTIARY_DBNAME}.s"
+$REM2 default "create table s(id int, a int)" || failexit "create second remote table s"
+$REM2 default "insert into s values (1, 0)" || failexit "populate second remote s"
+$SRC default "select count(*) from ${STBL2}" > /dev/null || failexit "second remote select s"
+REM2NODES=${CLUSTER:-$($REM2 default "select comdb2_host()")}
+for node in $REM2NODES; do
+    $REM2 --host $node "put tunable 'sql_tranlevel_default' 'serial'" > /dev/null || failexit "serial on $node"
+done
+remote_commit_fails_case 309 single
+remote_commit_fails_case 310 push
+remote_commit_fails_case 311 legacy
+for node in $REM2NODES; do
+    $REM2 --host $node "put tunable 'sql_tranlevel_default' 'blocksock'" > /dev/null || failexit "default on $node"
+done
+
 if cat ${TESTDIR}/logs/${SECONDARY_DBNAME}*.db 2>/dev/null | grep -q "wrong sql transaction"; then
     failexit "source db ran a local write without a local transaction"
 fi

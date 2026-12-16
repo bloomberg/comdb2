@@ -90,6 +90,7 @@ int gbl_fdb_io_error_retries_phase_2_poll = 100;
 int gbl_fdb_auth_enabled = 1;
 int gbl_fdb_remsql_cdb2api = 1;
 int gbl_fdb_emulate_old = 0;
+int gbl_debug_fdb_get_effects_fail = 0; /* act as if cdb2_get_effects failed after a remote commit */
 int gbl_fdb_watchdog_debug = 0;         /* keep fdbs mutex blocked for this many seconds for watchdog testing */
 int gbl_fdb_add_stat_delay_ms = 0;      /* testing only: sleep this many ms in the schema/stats retrieval window
                                            to widen the stat-collection race in _add_table_and_stats_fdb */
@@ -4500,6 +4501,7 @@ static void fdb_trans_set_remote_error(sqlclntstate *clnt, fdb_tran_t *tran, int
     if (tran->errstr)
         errstat_set_str(&clnt->osql.xerr, tran->errstr);
     clnt->osql.error_is_remote = 1;
+    clnt->osql.remote_commit_failed = 1;
 }
 
 int fdb_trans_commit(sqlclntstate *clnt, enum trans_clntcomm sideeffects, int *is_distributed)
@@ -4559,9 +4561,18 @@ int fdb_trans_commit(sqlclntstate *clnt, enum trans_clntcomm sideeffects, int *i
                     free(tran->errstr);
                     tran->errstr = strdup(cdb2_errstr(tran->fcon.hndl));
                 } else {
-                    cdb2_effects_tp effects;
+                    cdb2_effects_tp effects = {0};
                     int irc;
-                    if ((irc = cdb2_get_effects(tran->fcon.hndl, &effects))) {
+                    /* without 2pc this remote is committed now, even if a later one fails;
+                     * the commit reply is OK, so do not depend on the row count
+                     */
+                    if (!clnt->use_2pc)
+                        clnt->osql.remote_committed = 1;
+                    if (gbl_debug_fdb_get_effects_fail)
+                        irc = -1;
+                    else
+                        irc = cdb2_get_effects(tran->fcon.hndl, &effects);
+                    if (irc) {
                         logmsg(LOGMSG_ERROR, "%s failed to get effects rc %d %s\n", __func__, irc,
                                cdb2_errstr(tran->fcon.hndl));
                     } else {
@@ -4570,11 +4581,13 @@ int fdb_trans_commit(sqlclntstate *clnt, enum trans_clntcomm sideeffects, int *i
                         clnt->remote_effects.num_updated += effects.num_updated;
                         clnt->remote_effects.num_deleted += effects.num_deleted;
                         clnt->remote_effects.num_inserted += effects.num_inserted;
+                        /* 2pc case; if the remote did not generate any writes, there is no
+                         * remote bplog, so do not include this fdb as a participant;
+                         * without effects, keep the count the pushed statements recorded
+                         * (with 2pc off and verify retry on, that count is 0)
+                         */
+                        tran->nwrites = effects.num_inserted + effects.num_deleted + effects.num_updated;
                     }
-                    /* 2pc case; if the remote did no generate any writes, there is no
-                     * remote bplog, so do not include this fdb as a participant
-                     */
-                    tran->nwrites = effects.num_inserted + effects.num_deleted + effects.num_updated;
                     /* a ddl writes no rows */
                     if (tran->nwrites || tran->is_ddl) {
                         tran->writes_status = FDB_TRAN_WRITES;
@@ -4637,6 +4650,9 @@ int fdb_trans_commit(sqlclntstate *clnt, enum trans_clntcomm sideeffects, int *i
                 fdb_trans_set_remote_error(clnt, tran, rc);
                 break;
             }
+            /* without 2pc this remote is committed now, even if a later one fails */
+            if (!clnt->use_2pc)
+                clnt->osql.remote_committed = 1;
         }
     }
 

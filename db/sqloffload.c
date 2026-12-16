@@ -265,6 +265,10 @@ static int rese_commit(struct sqlclntstate *clnt, struct sql_thread *thd,
         rc = SQLITE_ABORT;
     } else if (clnt->early_retry == EARLY_ERR_REMOTE) {
         rc = SQLITE_ABORT;
+    } else if (clnt->early_retry == EARLY_ERR_CANCELLED) {
+        errstat_set_rcstrf(&clnt->osql.xerr, ERR_BLOCK_FAILED + ERR_VERIFY,
+                           "transaction cancelled during verify retries");
+        rc = SQLITE_ABORT;
     }
 
     BDB_RELLOCK();
@@ -422,9 +426,17 @@ int recom_commit(struct sqlclntstate *clnt, struct sql_thread *thd,
 {
     int rc = 0;
 
+    /* the last cancel check comes before the remote commit; a cancel after it lets both halves commit */
+    if (thd)
+        replay_cancel_before_commit(clnt, thd);
+
     /* temp hook for sql transactions */
     if (clnt->dbtran.dtran) {
-        rc = fdb_trans_commit(clnt, TRANS_CLNTCOMM_NORMAL, &is_distributed_tran);
+        /* a cancel during a verify replay: rese_commit aborts the local half, so roll back the remote half */
+        if (clnt->early_retry == EARLY_ERR_CANCELLED)
+            rc = fdb_trans_rollback(clnt);
+        else
+            rc = fdb_trans_commit(clnt, TRANS_CLNTCOMM_NORMAL, &is_distributed_tran);
         if (rc) {
             logmsg(LOGMSG_ERROR, "%s distributed failure rc=%d\n", __func__, rc);
             return rc;
@@ -452,6 +464,8 @@ int recom_abort(struct sqlclntstate *clnt)
 
 int snapisol_commit(struct sqlclntstate *clnt, struct sql_thread *thd, char *tzname, int is_distributed_tran)
 {
+    if (thd)
+        replay_cancel_before_commit(clnt, thd);
 
     return rese_commit(clnt, thd, tzname, OSQL_SNAPISOL_REQ, is_distributed_tran);
 }
@@ -465,6 +479,8 @@ int snapisol_abort(struct sqlclntstate *clnt)
 int serial_commit(struct sqlclntstate *clnt, struct sql_thread *thd,
                   char *tzname)
 {
+    if (thd)
+        replay_cancel_before_commit(clnt, thd);
 
     return rese_commit(clnt, thd, tzname, OSQL_SERIAL_REQ, 0);
 }

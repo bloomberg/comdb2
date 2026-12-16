@@ -390,6 +390,11 @@ REGISTER_TUNABLE("snapcur_ovfl_copy_sleep_ms",
 REGISTER_TUNABLE("sleep_in_sqlsession_rc",
                  "Sleep this long holding the checkboard entry lock in osql_chkboard_sqlsession_rc. (Default: 0)",
                  TUNABLE_INTEGER, &gbl_debug_sleep_in_sqlsession_rc, EXPERIMENTAL | INTERNAL, NULL, NULL, NULL, NULL);
+REGISTER_TUNABLE("debug_replay_commit_pause_ms",
+                 "A verify replay pauses this long just before its COMMIT checks for a cancel; an explicit COMMIT in "
+                 "read committed, snapshot or serializable pauses up to twice: the second pause is skipped if the "
+                 "first check already saw a cancel. (Default: 0)",
+                 TUNABLE_INTEGER, &gbl_debug_replay_commit_pause_ms, EXPERIMENTAL | INTERNAL, NULL, NULL, NULL, NULL);
 REGISTER_TUNABLE("sleep_after_commitrc_timeout",
                  "Sleep this long after a commit-rc timeout, before unregistering from the checkboard. (Default: 0)",
                  TUNABLE_INTEGER, &gbl_debug_sleep_after_commitrc_timeout, EXPERIMENTAL | INTERNAL, NULL, NULL, NULL,
@@ -651,6 +656,9 @@ REGISTER_TUNABLE("fdb_watchdog_latency_sec",
                  &gbl_fdb_watchdog_latency_secs, 0, NULL, NULL, NULL, NULL);
 REGISTER_TUNABLE("fdb_watchdog_debug", "Introduces a long lock wait for fdb array to test fdb watchdog",
                  TUNABLE_INTEGER, &gbl_fdb_watchdog_debug, INTERNAL, NULL, NULL, NULL, NULL);
+REGISTER_TUNABLE("debug_fdb_get_effects_fail",
+                 "Testing only: after a remote commit, act as if reading its effects failed. (Default: off)",
+                 TUNABLE_BOOLEAN, &gbl_debug_fdb_get_effects_fail, INTERNAL, NULL, NULL, NULL, NULL);
 REGISTER_TUNABLE("fdb_add_stat_delay_ms",
                  "Testing only: sleep this many ms in the fdb schema/stats retrieval window to widen the "
                  "stat-collection race. (Default: 0)",
