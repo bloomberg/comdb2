@@ -1070,7 +1070,7 @@ static int is_api_call_timedout(cdb2_hndl_tp *hndl)
 {
     struct timeval tv;
     gettimeofday(&tv, NULL);
-    long long current_time = tv.tv_sec * 1000 + tv.tv_usec / 1000;
+    long long current_time = (long long)tv.tv_sec * 1000 + tv.tv_usec / 1000;
     if (hndl && hndl->max_call_time && (hndl->max_call_time < current_time)) {
         return 1;
     }
@@ -1083,7 +1083,7 @@ static long long get_call_timeout(const cdb2_hndl_tp *hndl, long long timeout)
         return timeout;
     struct timeval tv;
     gettimeofday(&tv, NULL);
-    long long current_time = tv.tv_sec * 1000 + tv.tv_usec / 1000;
+    long long current_time = (long long)tv.tv_sec * 1000 + tv.tv_usec / 1000;
     long long time_left = hndl->max_call_time - current_time;
     if (hndl->max_call_time && time_left <= 0)
         time_left = 1;
@@ -1097,7 +1097,7 @@ static void set_max_call_time(cdb2_hndl_tp *hndl)
     struct timeval tv;
     gettimeofday(&tv, NULL);
     if (hndl)
-        hndl->max_call_time = tv.tv_sec * 1000 + tv.tv_usec / 1000 + hndl->api_call_timeout;
+        hndl->max_call_time = (long long)tv.tv_sec * 1000 + tv.tv_usec / 1000 + hndl->api_call_timeout;
 }
 
 /* Cap a per-operation timeout to the time left in the api call, if enforce_api_call_timeout is on. */
