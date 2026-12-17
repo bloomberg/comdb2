@@ -58,8 +58,7 @@ extern int bdb_push_pglogs_commit(void *in_bdb_state, DB_LSN commit_lsn,
 
 static int __log_encrypt_record __P((DB_ENV *, DBT *, HDR *, u_int32_t));
 static int __log_file __P((DB_ENV *, const DB_LSN *, char *, size_t));
-static int __log_rep_put_int __P((DB_ENV *, DB_LSN *, const DBT *, int));
-static int __log_last_chksum_other __P((DB_ENV *, u_int32_t *));
+static int __log_last_chksums __P((DB_ENV *, u_int32_t *, u_int32_t *));
 static int __log_fill __P((DB_LOG *, DB_LSN *, void *, u_int32_t));
 static int __log_fill_segments __P((DB_LOG *, DB_LSN *, DB_LSN *, void *,
 	u_int32_t));
@@ -92,6 +91,7 @@ extern int gbl_is_physical_replicant;
 int gbl_abort_on_illegal_log_put = 0;
 int gbl_log_cksum_prev_verify = 1;
 int gbl_debug_corrupt_cksum_prev = 0;
+int gbl_debug_corrupt_cksum_prev_queued = 0;
 
 extern int gbl_wal_osync;
 
@@ -2305,6 +2305,27 @@ err:	__os_free(dbenv, oname);
 /* Log bytes written by a (physical) replicant; sampled by comdb2_metrics */
 int64_t gbl_rep_logbytes = 0;
 
+/* Checksums of our last log record under both algorithms; caller holds db_mutexp, not the region lock */
+static int
+__log_last_chksums(dbenv, crc, hash4)
+	DB_ENV *dbenv;
+	u_int32_t *crc, *hash4;
+{
+	DB_LOGC *logc;
+	DB_LSN lsn;
+	DBT rec;
+	int ret, t_ret;
+
+	if ((ret = __log_cursor(dbenv, &logc)) != 0)
+		return (ret);
+	memset(&rec, 0, sizeof(rec));
+	if ((ret = __log_c_get(logc, &lsn, &rec, DB_LAST)) == 0)
+		__db_chksum_both(rec.data, rec.size, crc, hash4);
+	if ((t_ret = __log_c_close(logc)) != 0 && ret == 0)
+		ret = t_ret;
+	return (ret);
+}
+
 /*
  * __log_rep_put --
  *	Short-circuit way for replication clients to put records into the
@@ -2324,52 +2345,6 @@ __log_rep_put(dbenv, lsnp, rec)
 	DB_LSN *lsnp;
 	const DBT *rec;
 {
-	return (__log_rep_put_int(dbenv, lsnp, rec, 1));
-}
-
-/*
- * __log_rep_put_noverify --
- *	__log_rep_put without the chain check, for records replayed from the repdb gap queue.
- *
- * PUBLIC: int __log_rep_put_noverify __P((DB_ENV *, DB_LSN *, const DBT *));
- */
-int
-__log_rep_put_noverify(dbenv, lsnp, rec)
-	DB_ENV *dbenv;
-	DB_LSN *lsnp;
-	const DBT *rec;
-{
-	return (__log_rep_put_int(dbenv, lsnp, rec, 0));
-}
-
-/* Checksum of our last log record under the other algorithm; caller holds db_mutexp, not the region lock */
-static int
-__log_last_chksum_other(dbenv, out)
-	DB_ENV *dbenv;
-	u_int32_t *out;
-{
-	DB_LOGC *logc;
-	DB_LSN lsn;
-	DBT rec;
-	int ret, t_ret;
-
-	if ((ret = __log_cursor(dbenv, &logc)) != 0)
-		return (ret);
-	memset(&rec, 0, sizeof(rec));
-	if ((ret = __log_c_get(logc, &lsn, &rec, DB_LAST)) == 0)
-		*out = __db_chksum_other(rec.data, rec.size);
-	if ((t_ret = __log_c_close(logc)) != 0 && ret == 0)
-		ret = t_ret;
-	return (ret);
-}
-
-static int
-__log_rep_put_int(dbenv, lsnp, rec, verify)
-	DB_ENV *dbenv;
-	DB_LSN *lsnp;
-	const DBT *rec;
-	int verify;
-{
 	static time_t lastwarn;
 	u_int32_t rectype = 0, prev = 0;
 	int chained = __log_rec_chained(rec);
@@ -2388,7 +2363,7 @@ __log_rep_put_int(dbenv, lsnp, rec, verify)
 
 	/* Refuse a record that doesn't chain to the last one in our log, unless that one wasn't chained */
 	/* Encrypted logs are re-encrypted with a new IV here, so their checksums never match the sender's */
-	if (verify && chained && lp->last_chained && gbl_log_cksum_prev_verify && !CRYPTO_ON(dbenv)) {
+	if (chained && lp->last_chained && gbl_log_cksum_prev_verify && !CRYPTO_ON(dbenv)) {
 		LOGCOPY_32(&rectype, rec->data);
 		if (rec->size >= DB_RECTYPE_CKSUM_PREV_OFF(rectype) + sizeof(u_int32_t))
 			LOGCOPY_32(&prev, (u_int8_t *)rec->data + DB_RECTYPE_CKSUM_PREV_OFF(rectype));
@@ -2396,11 +2371,11 @@ __log_rep_put_int(dbenv, lsnp, rec, verify)
 			gbl_debug_corrupt_cksum_prev--;
 			prev = ~prev;
 		}
-		/* A sender on the other checksum algorithm (crc32c cutover) chains with that one */
+		/* Our last record may be stored under the other checksum algorithm (crc32c cutover): try both */
 		if (prev != lp->last_cksum) {
-			u_int32_t other = 0;
+			u_int32_t crc = 0, hash4 = 0;
 			R_UNLOCK(dbenv, &dblp->reginfo);
-			if (__log_last_chksum_other(dbenv, &other) == 0 && other == prev)
+			if (__log_last_chksums(dbenv, &crc, &hash4) == 0 && (crc == prev || hash4 == prev))
 				prev = lp->last_cksum;
 			R_LOCK(dbenv, &dblp->reginfo);
 		}
