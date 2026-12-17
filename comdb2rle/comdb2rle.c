@@ -179,7 +179,7 @@ static uint8_t varint_need(uint32_t i)
  * r:epeat pattern these many times
  * Adjusts input by the number of bytes consumed
  * Returns number of bytes reqd to decode */
-static uint32_t decode(Data *input, uint8_t **p_, uint32_t *s_, uint32_t *r_)
+static uint64_t decode(Data *input, uint8_t **p_, uint32_t *s_, uint32_t *r_)
 {
     uint32_t r = 0;
     uint8_t *in = input->dt;
@@ -217,7 +217,7 @@ static uint32_t decode(Data *input, uint8_t **p_, uint32_t *s_, uint32_t *r_)
         print_hex(p, s);
     }
 #endif
-    return s * (r + 1);
+    return (uint64_t)s * ((uint64_t)r + 1);
 }
 
 /* Space required for encoding */
@@ -521,8 +521,9 @@ int decompressComdb2RLE(Comdb2RLE *d)
     output.sz = d->outsz;
     while (input.sz) {
         uint8_t *p;
-        uint32_t reqd, s, r;
-        if ((reqd = decode(&input, &p, &s, &r)) > output.sz)
+        uint64_t reqd;
+        uint32_t s, r;
+        if ((reqd = decode(&input, &p, &s, &r)) > output.sz || s == 0)
             return 1;
         if (s == 1) {
             ++r;
