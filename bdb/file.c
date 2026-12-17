@@ -346,16 +346,15 @@ void bdb_log_pin_release(struct bdb_log_pin **pinp)
     *pinp = NULL;
 }
 
-/* Lowest log file a reader has pinned, or 0.  Pins always hold their files; a reader that hasn't
- * reached a new file in tranlog_pin_warn_sec is reported so an operator can end its query. */
-static int bdb_log_pin_lowest(void)
+/* Lowest log file a reader has pinned, or 0; caller holds log_pin_lk.  Pins always hold their files;
+ * a reader that hasn't reached a new file in tranlog_pin_warn_sec is reported so an operator can end it. */
+static int bdb_log_pin_lowest_locked(void)
 {
     static time_t lastwarn;
     int low = 0, stalled = 0;
     time_t now = time(NULL);
     if (!gbl_tranlog_pin_logs)
         return 0;
-    Pthread_mutex_lock(&log_pin_lk);
     struct bdb_log_pin *p;
     LIST_FOREACH(p, &log_pins, lnk)
     {
@@ -372,6 +371,13 @@ static int bdb_log_pin_lowest(void)
                __func__, stalled, gbl_tranlog_pin_warn_sec);
         lastwarn = now;
     }
+    return low;
+}
+
+static int bdb_log_pin_lowest(void)
+{
+    Pthread_mutex_lock(&log_pin_lk);
+    int low = bdb_log_pin_lowest_locked();
     Pthread_mutex_unlock(&log_pin_lk);
     return low;
 }
@@ -4200,6 +4206,18 @@ static void delete_log_files_int(bdb_state_type *bdb_state)
                 /* delete this file if we got this far AND it's <= the
                  * replicated low number */
 
+                /* Recheck pins and hold the lock through the move or unlink: a reader that pinned since
+                 * the snapshot keeps its file */
+                Pthread_mutex_lock(&log_pin_lk);
+                int pinned_now = bdb_log_pin_lowest_locked();
+                if (pinned_now > 0 && filenum >= pinned_now) {
+                    Pthread_mutex_unlock(&log_pin_lk);
+                    logmsg(LOGMSG_INFO, "%s: keeping %s for a comdb2_transaction_logs reader at log file %d\n",
+                           __func__, *file, pinned_now);
+                    delete_adjacent = 0;
+                    continue;
+                }
+
                 print(bdb_state, "%s: delete_log_files: deleting logfile: %s "
                                  "lowfilenum was %d\n", __func__, logname, lowfilenum);
 
@@ -4251,6 +4269,7 @@ static void delete_log_files_int(bdb_state_type *bdb_state)
                                __func__, logname, rc, errno);
                     }
                 }
+                Pthread_mutex_unlock(&log_pin_lk);
             } else {
                 /* Not done - we want to find the highest file we can delete
                  * to broadcast that around to allow others to delete it, so
