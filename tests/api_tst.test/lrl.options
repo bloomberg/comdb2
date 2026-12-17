@@ -1,1 +1,2 @@
 forbid_remote_admin 1
+enable_snapshot_isolation

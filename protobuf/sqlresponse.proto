@@ -119,6 +119,9 @@ enum CDB2ServerFeatures {
     option allow_alias = true;
     SKIP_ROWS            = 1;
     SKIP_INTRANS_RESULTS = 1;
+    /* Sent with the reply to begin when the begin fixed no state, such as a
+       snapshot, so the client may start it again on a new connection. */
+    RESUMABLE_BEGIN      = 2;
 }
 
 message CDB2_DBINFORESPONSE {

@@ -81,6 +81,10 @@ ${TESTSBUILDDIR}/cdb2api_txn ${DBNAME}
 [[ $? -ne 0 ]] && echo "cdb2api_txn - fail" && exit 1
 echo 'cdb2api_txn - pass'
 
+${TESTSBUILDDIR}/cdb2api_resume_begin ${DBNAME}
+[[ $? -ne 0 ]] && echo "cdb2api_resume_begin - fail" && exit 1
+echo 'cdb2api_resume_begin - pass'
+
 pgrep cdb2sockpool
 if [ $? -ne 0 ]; then
     echo 'SOCKPOOL IS REQUIRED TO RUN THE TEST BUT IS NOT RUNNING.' >&2
