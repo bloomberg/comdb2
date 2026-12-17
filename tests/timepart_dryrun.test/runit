@@ -1,0 +1,51 @@
+#!/usr/bin/env bash
+bash -n "$0" || exit 1
+source ${TESTSROOTDIR}/tools/runit_common.sh
+
+# DRYRUN ALTER / REBUILD / REBUILD INDEX must produce the same plan for a time
+# partition created in one step (CREATE TABLE ... PARTITIONED BY) as for one
+# created in two steps (CREATE TABLE, then ALTER TABLE ... PARTITIONED BY).
+
+DBN=$1
+C="cdb2sql ${CDB2_OPTIONS} ${DBN} default"
+
+failexit()
+{
+    echo "FAILED: $1"
+    exit 1
+}
+
+run()
+{
+    echo "$C \"$1\""
+    $C "$1" || failexit "$1"
+}
+
+run "create table one(a int, b int, index ia(a)) partitioned by time period 'daily' retention 2 start '2024-01-01'"
+run "create table two(a int, b int, index ia(a))"
+run "alter table two partitioned by time period 'daily' retention 2 start '2024-01-01'"
+run "select name, shardname from comdb2_timepartshards order by 1, 2"
+
+STMTS=(
+    "DRYRUN REBUILD %s"
+    "DRYRUN REBUILD DATA %s"
+    "DRYRUN REBUILD INDEX %s ia"
+    "DRYRUN ALTER TABLE %s ADD COLUMN c int"
+    "DRYRUN ALTER TABLE %s ALTER COLUMN b SET DATA TYPE longlong"
+    "DRYRUN ALTER TABLE %s ADD INDEX ib(b)"
+    "DRYRUN ALTER TABLE %s DROP INDEX ia"
+)
+
+for s in "${STMTS[@]}"; do
+    s1=$(printf "$s" one)
+    s2=$(printf "$s" two)
+    o1=$($C "$s1" 2>&1) || failexit "$s1: $o1"
+    o2=$($C "$s2" 2>&1) || failexit "$s2: $o2"
+    echo "$s1 -> $o1"
+    echo "$s2 -> $o2"
+    [[ -n "$o1" ]] || failexit "$s1 returned no plan"
+    [[ "$o1" == "$o2" ]] || failexit "plans differ for '$s'"
+done
+
+echo "Success"
+exit 0
