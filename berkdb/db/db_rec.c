@@ -1351,12 +1351,26 @@ __db_pg_free_recover_int(dbenv, argp, file_dbp, lsnp, mpf, op, data)
 	cmp_p = log_compare(&LSN(pagep), &copy_lsn);
 	CHECK_LSN(op, cmp_p, &LSN(pagep), &copy_lsn, lsnp, argp->fileid,
 	    argp->pgno);
+	/*
+	 * A zero copy_lsn frees a page whose allocation was undone.  If our
+	 * copy was freed by an undo in recovery, __db_limbo_fix stamped it
+	 * INIT_LSN without logging, which the master's copy never has.
+	 */
 	if (DB_REDO(op) && (cmp_p == 0 || (IS_ZERO_LSN(copy_lsn) &&
-		    log_compare(&LSN(pagep), &argp->meta_lsn) <= 0))) {
+		    (IS_INIT_LSN(LSN(pagep)) ||
+		    log_compare(&LSN(pagep), &argp->meta_lsn) <= 0)))) {
 		/* Need to redo update described. */
 		__db_pg_free_redo(file_dbp, pagep, argp, lsnp);
 
 		modified = 1;
+	} else if (DB_REDO(op) && cmp_n > 0) {
+		logmsg(LOGMSG_WARN,
+		    "%s: skipping redo at %u:%u for %s page %u: page LSN %u:%u, "
+		    "previous LSN %u:%u, meta LSN %u:%u\n", __func__,
+		    lsnp->file, lsnp->offset,
+		    file_dbp->fname ? file_dbp->fname : "(null)", argp->pgno,
+		    LSN(pagep).file, LSN(pagep).offset, copy_lsn.file,
+		    copy_lsn.offset, argp->meta_lsn.file, argp->meta_lsn.offset);
 	} else if (cmp_n == 0 && DB_UNDO(op)) {
 		/* Need to undo update described. */
 		__db_pg_free_undo(pagep, argp, data);
