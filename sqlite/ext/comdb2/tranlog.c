@@ -393,7 +393,8 @@ static int tranlogNext(sqlite3_vtab_cursor *cur)
 {
   tranlog_cursor *pCur = (tranlog_cursor*)cur;
   int rc = tranlogNextInt(cur);
-  if (pCur->openCursor && !pCur->invalidRecord)
+  /* A descending scan still needs the files below this one: keep its starting pin */
+  if (pCur->openCursor && !pCur->invalidRecord && !(pCur->flags & TRANLOG_FLAGS_DESCENDING))
       bdb_log_pin_set(&pCur->pin, (int)pCur->curLsn.file);
   return rc;
 }
