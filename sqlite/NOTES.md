@@ -1551,9 +1551,12 @@ with and once without `-DSQLITE_BUILDING_FOR_COMDB2`.
   `u.r` anyway, and for a text or blob value that field holds leftover data,
   so `floatcol < 'abc'` returned an arbitrary answer. Now, if either side
   isn't a number, we skip this code and fall through to the code below, which
-  already sorts numbers before text and blobs. Strings that look like numbers
-  aren't affected, because `applyNumericAffinity()` has already converted them
-  to `MEM_Real` or `MEM_Int`.
+  already sorts numbers before text and blobs. `MEM_Small` alone doesn't get a
+  value into the numeric comparison; only a side that is a number does, so two
+  text or blob values with the flag still reach the text and blob comparison.
+  Strings that look like numbers aren't affected, because
+  `applyNumericAffinity()` has already converted them to `MEM_Real` or
+  `MEM_Int`.
 
   A `MEM_IntReal` value is stored in `u.i`, so the code has to check for it
   alongside `MEM_Int`, or it reads the wrong field. No such value can reach
