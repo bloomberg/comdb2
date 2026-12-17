@@ -2166,8 +2166,15 @@ case OP_ResultRow: {
 */
 case OP_Concat: {           /* same as TK_CONCAT, in1, in2, out3 */
   i64 nByte;          /* Total size of the output string or blob */
+#if defined(SQLITE_BUILDING_FOR_COMDB2)
+  /* Mem.flags is 32 bits wide here; a u16 would drop MEM_Ephem and friends
+  ** when the input flags are restored further down. */
+  u32 flags1;         /* Initial flags for P1 */
+  u32 flags2;         /* Initial flags for P2 */
+#else /* defined(SQLITE_BUILDING_FOR_COMDB2) */
   u16 flags1;         /* Initial flags for P1 */
   u16 flags2;         /* Initial flags for P2 */
+#endif /* defined(SQLITE_BUILDING_FOR_COMDB2) */
 
   pIn1 = &aMem[pOp->p1];
   pIn2 = &aMem[pOp->p2];
@@ -5674,7 +5681,13 @@ case OP_SeekGT: {       /* jump0, in3, group, ncycle */
   pC->deferredMoveto = 0;
   pC->cacheStatus = CACHE_STALE;
   if( pC->isTable ){
+#if defined(SQLITE_BUILDING_FOR_COMDB2)
+    /* Mem.flags is 32 bits wide here; a u16 would drop MEM_Ephem and friends
+    ** when the original flags are restored further down. */
+    u32 flags3, newType;
+#else /* defined(SQLITE_BUILDING_FOR_COMDB2) */
     u16 flags3, newType;
+#endif /* defined(SQLITE_BUILDING_FOR_COMDB2) */
     /* The OPFLAG_SEEKEQ/BTREE_SEEK_EQ flag is only set on index cursors */
     assert( sqlite3BtreeCursorHasHint(pC->uc.pCursor, BTREE_SEEK_EQ)==0
               || CORRUPT_DB );
