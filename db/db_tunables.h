@@ -2860,10 +2860,6 @@ REGISTER_TUNABLE("externalauth_warn", "Warn instead of returning error in case o
                  TUNABLE_BOOLEAN, &gbl_externalauth_warn, NOARG | READEARLY,
                  NULL, NULL, NULL, NULL);
 
-REGISTER_TUNABLE("consumer_auth_warnonly",
-                 "Warn instead of denying access for consumer stored procedures (Default: on)", TUNABLE_BOOLEAN,
-                 &gbl_consumer_auth_warnonly, NOARG, NULL, NULL, NULL, NULL);
-
 REGISTER_TUNABLE("admin_bypass_externalauth", "Allow admin connections to bypass external auth checks (Default: OFF)",
                  TUNABLE_BOOLEAN, &gbl_admin_bypass_externalauth, NOARG | READEARLY, NULL, NULL, NULL, NULL);
 
