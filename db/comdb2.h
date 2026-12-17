@@ -1476,7 +1476,7 @@ struct ireq {
     int disttxn_failed;                /* abort_disttxn already ran */
     int disttxn_ddl_resume;            /* resume the 2pc sc_list once this request is done */
     void *disttxn_ddl_pending;         /* disttxn_ddl_pending_begin handle */
-    int disttxn_ddl_logged;            /* 2pc coordinator commit is logged even if the request fails */
+    int disttxn_ddl_logged;            /* 2pc coordinator committed even if the request fails */
     void *disttxn_systable_tran;       /* see sc_comdb2_tables_lock_tran */
     void *disttxn_systable_lock;       /* see sc_lock_comdb2_tables_finalize */
     double cost;
