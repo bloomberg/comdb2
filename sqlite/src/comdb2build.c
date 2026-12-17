@@ -128,7 +128,6 @@ enum table_chk_flags {
     ERROR_IGNORE = 2,
 };
 
-static int authenticateSC(const char *table, Parse *pParse);
 /* chkAndCopyTable expects the dst (OUT) buffer to be of MAXTABLELEN size. */
 static inline int chkAndCopyTable(Parse *pParse, char *dst, const char *name,
                                   size_t name_len, enum table_chk_flags error_flag,
@@ -797,7 +796,7 @@ static void comdb2Rebuild(Parse *p, Token* nm, Token* lnm, int opt, int oplog_cn
 
 /************************** Function definitions ****************************/
 
-static int authenticateSC(const char * table,  Parse *pParse)
+int authenticateSC(const char *table, Parse *pParse)
 {
     const char *username = strstr(table, "@");
     struct sqlclntstate *clnt = get_sql_clnt();
