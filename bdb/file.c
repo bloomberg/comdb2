@@ -346,16 +346,15 @@ void bdb_log_pin_release(struct bdb_log_pin **pinp)
     *pinp = NULL;
 }
 
-/* Lowest log file a reader has pinned, or 0.
+/* Lowest log file a reader has pinned, or 0; caller holds log_pin_lk.
  * A reader that hasn't reached a new file in tranlog_pin_max_age_sec is stalled and stops counting. */
-static int bdb_log_pin_lowest(void)
+static int bdb_log_pin_lowest_locked(void)
 {
     static time_t lastwarn;
     int low = 0, stale = 0;
     time_t now = time(NULL);
     if (!gbl_tranlog_pin_logs)
         return 0;
-    Pthread_mutex_lock(&log_pin_lk);
     struct bdb_log_pin *p;
     LIST_FOREACH(p, &log_pins, lnk)
     {
@@ -372,6 +371,13 @@ static int bdb_log_pin_lowest(void)
                __func__, stale, gbl_tranlog_pin_max_age_sec);
         lastwarn = now;
     }
+    return low;
+}
+
+static int bdb_log_pin_lowest(void)
+{
+    Pthread_mutex_lock(&log_pin_lk);
+    int low = bdb_log_pin_lowest_locked();
     Pthread_mutex_unlock(&log_pin_lk);
     return low;
 }
@@ -4200,6 +4206,18 @@ static void delete_log_files_int(bdb_state_type *bdb_state)
                 /* delete this file if we got this far AND it's <= the
                  * replicated low number */
 
+                /* Recheck pins under the lock: a reader that pinned since the snapshot keeps its file.
+                 * Only rename/unlink run under it; a cross-filesystem backup copies after unlocking. */
+                Pthread_mutex_lock(&log_pin_lk);
+                int pinned_now = bdb_log_pin_lowest_locked();
+                if (pinned_now > 0 && filenum >= pinned_now) {
+                    Pthread_mutex_unlock(&log_pin_lk);
+                    logmsg(LOGMSG_INFO, "%s: keeping %s for a comdb2_transaction_logs reader at log file %d\n",
+                           __func__, *file, pinned_now);
+                    delete_adjacent = 0;
+                    continue;
+                }
+
                 print(bdb_state, "%s: delete_log_files: deleting logfile: %s "
                                  "lowfilenum was %d\n", __func__, logname, lowfilenum);
 
@@ -4209,11 +4227,12 @@ static void delete_log_files_int(bdb_state_type *bdb_state)
                           lwmlsn.file, lwmlsn.offset);
 
                 int deleted = 0;
+                char *newname = NULL;
 
                 if (gbl_backup_logfiles && bdb_state->repinfo->master_host == bdb_state->repinfo->myhost) {
                     // logname includes directory so need just the filename
                     char *base = basename(logname);
-                    char *newname = comdb2_location("backup_logfiles_dir", "%s", base);
+                    newname = comdb2_location("backup_logfiles_dir", "%s", base);
 
                     if (bdb_state->attr->debug_log_deletion) {
                         logmsg(LOGMSG_DEBUG, "%s: backing up log %s to %s\n", __func__, logname, newname);
@@ -4223,18 +4242,18 @@ static void delete_log_files_int(bdb_state_type *bdb_state)
                         ctrace("backing up log %s to %s\n", logname, newname);
                     }
 
-                    char cmd[4048];
-                    int rc = snprintf(cmd, sizeof(cmd), "mv %s %s", logname, newname);
-                    if (rc < sizeof(cmd)) {
-                        rc = system(cmd);
-                        if (rc)
-                            logmsg(LOGMSG_ERROR, "%s: Error system(\"%s\") rc = %d\n", __func__, cmd, rc);
-                        else
-                            deleted = 1;
+                    if (rename(logname, newname) == 0) {
+                        deleted = 1;
+                        free(newname);
+                        newname = NULL;
+                    } else if (errno != EXDEV) {
+                        logmsg(LOGMSG_ERROR, "%s: rename %s to %s failed, errno %d\n", __func__, logname, newname,
+                               errno);
+                        free(newname);
+                        newname = NULL;
                     }
-                    free(newname);
                 }
-                if (!deleted) {
+                if (!deleted && newname == NULL) {
                     if (bdb_state->attr->debug_log_deletion) {
                         logmsg(LOGMSG_DEBUG, "%s: deleting log %s\n", __func__, logname);
                     }
@@ -4250,6 +4269,23 @@ static void delete_log_files_int(bdb_state_type *bdb_state)
                                "%s: unlink for <%s> returned %d %d\n",
                                __func__, logname, rc, errno);
                     }
+                }
+                Pthread_mutex_unlock(&log_pin_lk);
+
+                /* Backup dir on another filesystem: copy without holding the pin lock */
+                if (newname) {
+                    char cmd[4048];
+                    int rc = snprintf(cmd, sizeof(cmd), "mv %s %s", logname, newname);
+                    if (rc < sizeof(cmd)) {
+                        rc = system(cmd);
+                    }
+                    if (rc) {
+                        logmsg(LOGMSG_ERROR, "%s: Error system(\"%s\") rc = %d, deleting %s\n", __func__, cmd, rc,
+                               logname);
+                        __log_invalidate(filenum);
+                        unlink(logname);
+                    }
+                    free(newname);
                 }
             } else {
                 /* Not done - we want to find the highest file we can delete
