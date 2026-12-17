@@ -5293,7 +5293,7 @@ int sqlite3MemCompare(const Mem *pMem1, const Mem *pMem2, const CollSeq *pColl){
   ** If both are numbers, compare as reals if one is a real, or as integers
   ** if both values are integers.
   */
-  if( combined_flags&(MEM_Int|MEM_Real|MEM_IntReal|MEM_Small) ){
+  if( combined_flags&(MEM_Int|MEM_Real|MEM_IntReal) ){
 #else /* defined(SQLITE_BUILDING_FOR_COMDB2) */
   /* At least one of the two values is a number
   */
