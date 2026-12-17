@@ -46,16 +46,125 @@
 #include <comdb2systbl.h>
 #include <comdb2systblInt.h>
 
+#include <disttxn.h>
+
+extern int gbl_tablesizes_include_timepartitions;
+
+/* Accumulated size of all the shards of a time partition */
+typedef struct systbl_tblsize_tpt systbl_tblsize_tpt;
+struct systbl_tblsize_tpt {
+  char *name;                /* time partition name */
+  sqlite3_int64 bytes;       /* sum of the shard sizes */
+  int allowed;               /* user has READ access to the partition */
+};
+
 /* systbl_tblsize_cursor is a subclass of sqlite3_vtab_cursor which
 ** serves as the underlying cursor to enumerate the rows in this
 ** vtable. As of now the only thing this cursor reports is the size of
 ** the table.
+**
+** Rows [0, num_dbs) are the regular tables; time partition shards are
+** not reported individually, but their sizes are accumulated per time
+** partition while walking the tables. The time partitions are reported
+** at the end of the scan, as rows [num_dbs, num_dbs + nTpts).
 */
 typedef struct systbl_tblsize_cursor systbl_tblsize_cursor;
 struct systbl_tblsize_cursor {
   sqlite3_vtab_cursor base;  /* Base class - must be first */
   sqlite3_int64 iRowid;      /* The rowid */
+  systbl_tblsize_tpt *aTpts; /* time partitions found so far */
+  int nTpts;                 /* number of entries in aTpts */
+  int nAlloc;                /* allocated entries in aTpts */
 };
+
+static void systblTblSizeResetTpts(systbl_tblsize_cursor *pCur){
+  int i;
+  for(i=0; i<pCur->nTpts; i++){
+    free(pCur->aTpts[i].name);
+  }
+  pCur->nTpts = 0;
+}
+
+/*
+** Add the size of a shard to the total of its time partition.
+*/
+static int systblTblSizeAddShard(systbl_tblsize_cursor *pCur,
+                                 struct dbtable *pDb){
+  struct sql_thread *thd;
+  systbl_tblsize_tpt *pTpt = NULL;
+  int bdberr;
+  int i;
+
+  for(i=0; i<pCur->nTpts; i++){
+    if( strcmp(pCur->aTpts[i].name, pDb->timepartition_name)==0 ){
+      pTpt = &pCur->aTpts[i];
+      break;
+    }
+  }
+
+  if( pTpt==NULL ){
+    if( pCur->nTpts==pCur->nAlloc ){
+      int n = pCur->nAlloc ? 2*pCur->nAlloc : 16;
+      systbl_tblsize_tpt *a = realloc(pCur->aTpts, n*sizeof(*a));
+      if( a==NULL ) return SQLITE_NOMEM;
+      pCur->aTpts = a;
+      pCur->nAlloc = n;
+    }
+    pTpt = &pCur->aTpts[pCur->nTpts];
+    pTpt->name = strdup(pDb->timepartition_name);
+    if( pTpt->name==NULL ) return SQLITE_NOMEM;
+    pTpt->bytes = 0;
+    thd = pthread_getspecific(query_info_key);
+    pTpt->allowed = bdb_check_user_tbl_access(thedb->bdb_env,
+                                              thd->clnt->current_user.name,
+                                              pTpt->name, ACCESS_READ,
+                                              &bdberr)==0;
+    pCur->nTpts++;
+  }
+
+  if( pTpt->allowed ){
+    pTpt->bytes += (sqlite3_int64)calc_table_size(pDb, 0);
+  }
+  return SQLITE_OK;
+}
+
+/*
+** Position the cursor on the first reportable row at or after iRowid.
+** Shards are skipped, with their sizes added to their time partition
+** totals, which are reported after all the regular tables.
+*/
+static int systblTblSizeAdvance(systbl_tblsize_cursor *pCur){
+  struct sql_thread *thd = pthread_getspecific(query_info_key);
+  struct dbtable *pDb;
+  int bdberr;
+  int rc;
+
+  while( pCur->iRowid < thedb->num_dbs ){
+    pDb = thedb->dbs[pCur->iRowid];
+    /* skip undecided 2pc ddl tables as sqlite_master does */
+    if( !disttxn_ddl_table_pending(pDb->tablename) ){
+      if( pDb->timepartition_name ){
+        if( gbl_tablesizes_include_timepartitions ){
+          rc = systblTblSizeAddShard(pCur, pDb);
+          if( rc!=SQLITE_OK ) return rc;
+        }
+      }else if( bdb_check_user_tbl_access(thedb->bdb_env,
+                                          thd->clnt->current_user.name,
+                                          pDb->tablename, ACCESS_READ,
+                                          &bdberr)==0 ){
+        return SQLITE_OK;
+      }
+    }
+    pCur->iRowid++;
+  }
+
+  /* done with the tables, report the time partitions */
+  while( pCur->iRowid < thedb->num_dbs + pCur->nTpts &&
+         !pCur->aTpts[pCur->iRowid - thedb->num_dbs].allowed ){
+    pCur->iRowid++;
+  }
+  return SQLITE_OK;
+}
 
 static int systblTblSizeConnect(
   sqlite3 *db,
@@ -101,8 +210,6 @@ static int systblTblSizeOpen(sqlite3_vtab *p, sqlite3_vtab_cursor **ppCursor){
   memset(pCur, 0, sizeof(*pCur));
   *ppCursor = &pCur->base;
 
-  comdb2_next_allowed_table(&pCur->iRowid);
-
   return SQLITE_OK;
 }
 
@@ -110,18 +217,20 @@ static int systblTblSizeOpen(sqlite3_vtab *p, sqlite3_vtab_cursor **ppCursor){
 ** Destructor for systbl_tblsize_cursor.
 */
 static int systblTblSizeClose(sqlite3_vtab_cursor *cur){
+  systbl_tblsize_cursor *pCur = (systbl_tblsize_cursor*)cur;
+  systblTblSizeResetTpts(pCur);
+  free(pCur->aTpts);
   sqlite3_free(cur);
   return SQLITE_OK;
 }
 
 /*
-** Advance to the next table name from thedb.
+** Advance to the next table name from thedb, or the next time partition.
 */
 static int systblTblSizeNext(sqlite3_vtab_cursor *cur){
   systbl_tblsize_cursor *pCur = (systbl_tblsize_cursor*)cur;
   pCur->iRowid++;
-  comdb2_next_allowed_table(&pCur->iRowid);
-  return SQLITE_OK;
+  return systblTblSizeAdvance(pCur);
 }
 
 /*
@@ -133,6 +242,22 @@ static int systblTblSizeColumn(
   int i
 ){
   systbl_tblsize_cursor *pCur = (systbl_tblsize_cursor*)cur;
+
+  if( pCur->iRowid >= thedb->num_dbs ){
+    systbl_tblsize_tpt *pTpt = &pCur->aTpts[pCur->iRowid - thedb->num_dbs];
+    switch( i ){
+      case STTS_TABLE: {
+        sqlite3_result_text(ctx, pTpt->name, -1, NULL);
+        break;
+      }
+      case STTS_SIZE: {
+        sqlite3_result_int64(ctx, pTpt->bytes);
+        break;
+      }
+    }
+    return SQLITE_OK;
+  }
+
   struct dbtable *pDb = thedb->dbs[pCur->iRowid];
   char *x = pDb->tablename;
 
@@ -144,6 +269,7 @@ static int systblTblSizeColumn(
     case STTS_SIZE: {
       calc_table_size(pDb, 0);
       sqlite3_result_int64(ctx, (sqlite3_int64)pDb->totalsize);
+      break;
     }
   }
   return SQLITE_OK;
@@ -151,7 +277,8 @@ static int systblTblSizeColumn(
 
 /*
 ** Return the rowid for the current row. The rowid is the just the
-** index of this table into the db array.
+** index of this table into the db array, or num_dbs plus the index of
+** the time partition in the accumulated list.
 */
 static int systblTblSizeRowid(sqlite3_vtab_cursor *cur, sqlite_int64 *pRowid){
   systbl_tblsize_cursor *pCur = (systbl_tblsize_cursor*)cur;
@@ -166,7 +293,7 @@ static int systblTblSizeRowid(sqlite3_vtab_cursor *cur, sqlite_int64 *pRowid){
 static int systblTblSizeEof(sqlite3_vtab_cursor *cur){
   systbl_tblsize_cursor *pCur = (systbl_tblsize_cursor*)cur;
 
-  return pCur->iRowid >= thedb->num_dbs;
+  return pCur->iRowid >= thedb->num_dbs + pCur->nTpts;
 }
 
 /*
@@ -181,8 +308,8 @@ static int systblTblSizeFilter(
 ){
   systbl_tblsize_cursor *pCur = (systbl_tblsize_cursor*)pVtabCursor;
   pCur->iRowid = 0;
-  comdb2_next_allowed_table(&pCur->iRowid);
-  return SQLITE_OK;
+  systblTblSizeResetTpts(pCur);
+  return systblTblSizeAdvance(pCur);
 }
 
 /*
