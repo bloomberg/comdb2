@@ -111,6 +111,8 @@ extern int gbl_debug_fail_push_write_on_replay_rc;
 extern int gbl_debug_fail_push_write_start;
 extern int gbl_debug_log_body_read_eof_file;
 extern int gbl_debug_log_body_read_eof_offset;
+extern int gbl_debug_dist_ddl_sleep_before_mark_ms;
+extern int gbl_debug_ddl_stmt_sleep_ms;
 extern int gbl_sparse_lockerid_map;
 extern int gbl_early;
 extern int gbl_exit_alarm_sec;
@@ -603,6 +605,7 @@ extern int gbl_tranlog_maxpoll;
 /* Physical replication */
 extern int gbl_blocking_physrep;
 extern int gbl_physrep_debug;
+extern int gbl_physrep_wait_cluster_acks;
 extern int gbl_physrep_exit_on_invalid_logstream;
 extern int gbl_physrep_fanout;
 extern int gbl_physrep_hung_replicant_check_freq_sec;

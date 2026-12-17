@@ -332,6 +332,15 @@ REGISTER_TUNABLE("debug_log_body_read_eof_file",
 REGISTER_TUNABLE("debug_log_body_read_eof_offset",
                  "Restrict debug_log_body_read_eof_file to records at or past this offset.  (Default: 0)",
                  TUNABLE_INTEGER, &gbl_debug_log_body_read_eof_offset, EXPERIMENTAL | INTERNAL, NULL, NULL, NULL, NULL);
+REGISTER_TUNABLE("debug_ddl_stmt_sleep_ms",
+                 "The next DDL statement sleeps this long once it holds its table locks; used once, then reset.  "
+                 "(Default: 0)",
+                 TUNABLE_INTEGER, &gbl_debug_ddl_stmt_sleep_ms, EXPERIMENTAL | INTERNAL, NULL, NULL, NULL, NULL);
+REGISTER_TUNABLE("debug_dist_ddl_sleep_before_mark_ms",
+                 "The next distributed DDL sleeps this long after pushing to its first remote shard, before "
+                 "marking that remote write; used once, then reset.  (Default: 0)",
+                 TUNABLE_INTEGER, &gbl_debug_dist_ddl_sleep_before_mark_ms, EXPERIMENTAL | INTERNAL, NULL, NULL, NULL,
+                 NULL);
 REGISTER_TUNABLE("all_waitdie", "Enable waitdie for all transactions.  (Default: off)", TUNABLE_BOOLEAN,
                  &gbl_all_waitdie, READONLY | EXPERIMENTAL | INTERNAL, NULL, NULL, NULL, NULL);
 REGISTER_TUNABLE("debug_disable_waitdie_deadlock_detection", "Disable waitdie deadlock detection.  (Default: off)",
@@ -2168,6 +2177,11 @@ REGISTER_TUNABLE("physrep_verify_source_range",
                  "Physrep verifies a candidate source's live log range covers its LSN before connecting. Schema-"
                  "independent (queries the source directly); no compatibility concerns. (Default: on)",
                  TUNABLE_BOOLEAN, &gbl_physrep_verify_source_range, 0, NULL, NULL, NULL, NULL);
+REGISTER_TUNABLE(
+    "physrep_wait_cluster_acks",
+    "The leader of a clustered physrep waits for every cluster node to ack each commit it applies. This costs a "
+    "round trip per commit and slows catch-up after large rebuilds. (Default: off)",
+    TUNABLE_BOOLEAN, &gbl_physrep_wait_cluster_acks, 0, NULL, NULL, NULL, NULL);
 REGISTER_TUNABLE("physrep_skip_noop_truncation",
                  "Skip the physrep rewind when the source already matches our end-of-log, i.e. when there is nothing "
                  "to unwind. (Default: on)",
@@ -2864,8 +2878,8 @@ REGISTER_TUNABLE("principal_authz_cache_enabled",
 REGISTER_TUNABLE("iam_usermetric_verbosity", "IAM user metric verbosity [Default: 0 (off)]", TUNABLE_INTEGER,
                  &gbl_iam_verbosity, 0, NULL, NULL, NULL, NULL);
 
-REGISTER_TUNABLE("iam_decision_history", "Enable IAM decision history [Default: 1 (on)]", TUNABLE_INTEGER,
-                 &gbl_iam_decision_history, 1, NULL, NULL, NULL, NULL);
+REGISTER_TUNABLE("iam_decision_history", "Enable IAM decision history [Default: on]", TUNABLE_BOOLEAN,
+                 &gbl_iam_decision_history, NOARG, NULL, NULL, NULL, NULL);
 
 REGISTER_TUNABLE("iam_drop_raw_metrics", "Drop raw IAM metrics and keep only pre-aggregated data (Default: off)",
                  TUNABLE_BOOLEAN, &gbl_iam_drop_raw_metrics, NOARG, NULL, NULL, NULL, NULL);

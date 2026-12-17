@@ -1,0 +1,12 @@
+A DDL statement on a time partition created by ALTER TABLE ... PARTITIONED BY
+TIME holds the table read lock of the partition's shard 0 while it runs.
+
+The original table keeps its name as shard 0, aliased $0_<...>, and sqlite
+knows it only by that alias.  The DDL resolves the table to its real name, so
+looking it up in sqlite by that name found the partition's view instead and
+the statement locked nothing: a concurrent schema change could drop or change
+the table under it.
+
+The DDL sleeps inside its statement (debug_ddl_stmt_sleep_ms).  Meanwhile the
+test checks comdb2_locks for its TABLELOCK on t, and runs a concurrent DROP of
+the partition, which must wait for the statement to end.

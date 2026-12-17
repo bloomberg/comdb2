@@ -1663,6 +1663,132 @@ function physrep_burst
     physrep_fanout_restore $oldfanout
 }
 
+# A source rebuild logs one commit per row; the clustered physrep leader must not pay a cluster round trip for each.
+# A peer slowed by delayms per txn makes such a wait visible: rows * delayms with physrep_wait_cluster_acks on.
+function rebuild_catchup_ms
+{
+    local leader=$1 k=$2 t0 j=0 node
+    # Start from a caught-up cluster: a backlog on the slowed peer would be charged to the next wait
+    for node in $CLUSTER; do
+        wait_for_catchup ${REPL_CLUS_DBNAME} ${node} >/dev/null
+    done
+    t0=$(date +%s%3N)
+    $CDB2SQL_EXE ${CDB2_OPTIONS} $DBNAME default "rebuild rbtbl" >/dev/null || cleanFailExit "rebuild rbtbl"
+    $CDB2SQL_EXE ${CDB2_OPTIONS} $DBNAME default "insert into rbmark values($k)" >/dev/null || cleanFailExit "rbmark $k"
+    while [[ "$($CDB2SQL_EXE --tabs ${CDB2_OPTIONS} ${REPL_CLUS_DBNAME} --host $leader \
+        "select count(*) from rbmark where k = $k" 2>/dev/null)" != "1" ]]; do
+        [[ $j -gt 3000 ]] && cleanFailExit "${REPL_CLUS_DBNAME} leader never applied rebuild $k"
+        sleep 0.1
+        let j=j+1
+    done
+    echo $(( $(date +%s%3N) - t0 ))
+}
+
+# Slow-peer demotion would let the control run's waits skip the slowed peer
+function set_slow_incoherent
+{
+    local node out
+    for node in $CLUSTER; do
+        out=$($CDB2SQL_EXE ${CDB2_OPTIONS} ${REPL_CLUS_DBNAME} --host $node \
+            "exec procedure sys.cmd.send('bdb setattr MAKE_SLOW_REPLICANTS_INCOHERENT $1')" 2>&1)
+        echo "$out" | grep -q "Attribute set" || cleanFailExit "could not set MAKE_SLOW_REPLICANTS_INCOHERENT on $node: $out"
+    done
+}
+
+# Every node, so a leadership change between rounds doesn't lose it
+function set_wait_acks
+{
+    local node
+    for node in $CLUSTER; do
+        $CDB2SQL_EXE ${CDB2_OPTIONS} ${REPL_CLUS_DBNAME} --host $node "put tunable 'physrep_wait_cluster_acks' $1" \
+            >/dev/null || cleanFailExit "could not set physrep_wait_cluster_acks $1 on $node"
+    done
+}
+
+function physrep_rebuild_speed
+{
+    local rows=${PHYSREP_REBUILD_ROWS:-3000}
+    local rounds=${PHYSREP_REBUILD_ROUNDS:-1}
+    local delayms=10
+    local leader="" victim="" oldfanout="" oldslow="" start=0 off=0 on=0 r=0 bad=0
+
+    if [[ -z "$CLUSTER" || $(echo $CLUSTER | wc -w) -lt 2 ]]; then
+        echo "physrep_rebuild_speed needs a clustered physrep, skipping"
+        return 0
+    fi
+
+    # Pin the leader to the primary, as in physrep_burst
+    oldfanout=$(physrep_fanout_get)
+    [[ -z "$oldfanout" ]] && cleanFailExit "could not read $DBNAME fanout"
+    physrep_fanout_all_metadbs 99
+
+    $CDB2SQL_EXE ${CDB2_OPTIONS} $DBNAME default "create table rbtbl(a int)" || cleanFailExit "create rbtbl"
+    $CDB2SQL_EXE ${CDB2_OPTIONS} $DBNAME default "create table rbmark(k int)" || cleanFailExit "create rbmark"
+    $CDB2SQL_EXE ${CDB2_OPTIONS} $DBNAME default "insert into rbtbl select value from generate_series(1, $rows)" \
+        || cleanFailExit "fill rbtbl"
+    for node in $CLUSTER; do
+        wait_for_catchup ${REPL_CLUS_DBNAME} ${node}
+    done
+
+    start=$SECONDS
+    while [[ -z "$leader" ]]; do
+        [[ $((SECONDS-start)) -gt 60 ]] && cleanFailExit "could not find ${REPL_CLUS_DBNAME} leader"
+        leader=$($CDB2SQL_EXE --tabs ${CDB2_OPTIONS} ${REPL_CLUS_DBNAME} --host $firstNode \
+            "select host from comdb2_cluster where is_master='Y'" 2>/dev/null)
+        [[ -z "$leader" ]] && sleep 1
+    done
+    for node in $CLUSTER; do
+        [[ "$node" != "$leader" ]] && { victim=$node; break; }
+    done
+    [[ -z "$victim" ]] && cleanFailExit "physrep_rebuild_speed found no non-leader node (leader $leader)"
+    oldslow=$($CDB2SQL_EXE --tabs ${CDB2_OPTIONS} ${REPL_CLUS_DBNAME} --host $leader \
+        "select value from comdb2_tunables where name='make_slow_replicants_incoherent'")
+    [[ -z "$oldslow" ]] && cleanFailExit "could not read make_slow_replicants_incoherent on $leader"
+    [[ "$oldslow" == "ON" ]] && oldslow=1
+    [[ "$oldslow" == "OFF" ]] && oldslow=0
+    set_slow_incoherent 0
+
+    echo "== Rebuilding $rows rows under ${REPL_CLUS_DBNAME}, leader $leader, $victim slowed ${delayms}ms per txn =="
+    $CDB2SQL_EXE ${CDB2_OPTIONS} ${REPL_CLUS_DBNAME} --host $victim \
+        "exec procedure sys.cmd.send('slow_rep_process_txn_minms $delayms')" >/dev/null || cleanFailExit "slow $victim"
+    $CDB2SQL_EXE ${CDB2_OPTIONS} ${REPL_CLUS_DBNAME} --host $victim \
+        "exec procedure sys.cmd.send('slow_rep_process_txn_maxms $((delayms + 1))')" >/dev/null || cleanFailExit "slow $victim"
+
+    while [[ $r -lt $rounds ]]; do
+        let r=r+1
+        off=$(rebuild_catchup_ms $leader $((r * 2 - 1)))
+        [[ "$off" =~ ^[0-9]+$ ]] || cleanFailExit "rebuild round $r: $off"
+        # Control: with the per-commit wait on, the same rebuild must be visibly slower, or this measures nothing
+        set_wait_acks 1
+        on=$(rebuild_catchup_ms $leader $((r * 2)))
+        set_wait_acks 0
+        [[ "$on" =~ ^[0-9]+$ ]] || cleanFailExit "rebuild round $r: $on"
+        echo "round $r: leader applied the rebuild in ${off}ms by default, ${on}ms with physrep_wait_cluster_acks on"
+        if [[ $on -lt $((rows * delayms / 2)) ]]; then
+            echo "round $r: per-commit wait not visible (${on}ms for $rows commits)"
+            let bad=bad+1
+        elif [[ $((off * 3)) -gt $on ]]; then
+            echo "round $r: rebuild under the physrep is too slow (${off}ms vs ${on}ms with the wait on)"
+            let bad=bad+1
+        fi
+    done
+
+    $CDB2SQL_EXE ${CDB2_OPTIONS} ${REPL_CLUS_DBNAME} --host $victim \
+        "exec procedure sys.cmd.send('slow_rep_process_txn_maxms 0')" >/dev/null
+    $CDB2SQL_EXE ${CDB2_OPTIONS} ${REPL_CLUS_DBNAME} --host $victim \
+        "exec procedure sys.cmd.send('slow_rep_process_txn_minms 0')" >/dev/null
+    set_slow_incoherent $oldslow
+
+    [[ $bad -eq 0 ]] || cleanFailExit "physrep_rebuild_speed failed $bad of $rounds rounds"
+
+    for node in $CLUSTER; do
+        wait_for_catchup ${REPL_CLUS_DBNAME} ${node}
+    done
+    $CDB2SQL_EXE ${CDB2_OPTIONS} $DBNAME default "drop table rbtbl"
+    $CDB2SQL_EXE ${CDB2_OPTIONS} $DBNAME default "drop table rbmark"
+    physrep_fanout_restore $oldfanout
+}
+
 # A peer too slow to ack must be marked incoherent, not kill the leader; slow (not stop) it so heartbeats flow.
 function physrep_slow_peer
 {
@@ -1734,6 +1860,10 @@ function physrep_slow_peer
 
     echo "== Slowing ${REPL_CLUS_DBNAME}@${victim}, leader ${master} ($mpid) =="
 
+    # The leader only waits for cluster acks with physrep_wait_cluster_acks on
+    $CDB2SQL_EXE ${CDB2_OPTIONS} ${REPL_CLUS_DBNAME} --host $master \
+        "put tunable 'physrep_wait_cluster_acks' 1" >/dev/null || cleanFailExit "could not set physrep_wait_cluster_acks"
+
     # Only count failed waits from here on: earlier tests can leave some behind.
     # The leader logs this once per run of failures, so it needs a prior successful wait to log again.
     before=$(egrep -c "bdb_wait_for_seqnum_from_all\(\) failed" $logf 2>/dev/null || true)
@@ -1782,6 +1912,7 @@ function physrep_slow_peer
         "exec procedure sys.cmd.send('slow_rep_process_txn_minms 0')" >/dev/null
     $CDB2SQL_EXE ${CDB2_OPTIONS} ${REPL_CLUS_DBNAME} --host $master \
         "exec procedure sys.cmd.send('bdb setattr REPTIMEOUT_MINMS $oldminms')"
+    $CDB2SQL_EXE ${CDB2_OPTIONS} ${REPL_CLUS_DBNAME} --host $master "put tunable 'physrep_wait_cluster_acks' 0" >/dev/null
 
     [[ $dead -eq 1 ]] && cleanFailExit "${REPL_CLUS_DBNAME} leader ${master} exited while a peer was slow"
     [[ "$saw" -gt 0 ]] || cleanFailExit "leader never logged a failed seqnum wait, so nothing was exercised"
@@ -4212,6 +4343,11 @@ function run_tests
     testcase="physrep_slow_peer"
     testcase_preamble $testcase
     physrep_slow_peer
+    testcase_finish $testcase
+
+    testcase="physrep_rebuild_speed"
+    testcase_preamble $testcase
+    physrep_rebuild_speed
     testcase_finish $testcase
 
     testcase="verify_fanout_myoverride"

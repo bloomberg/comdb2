@@ -22,7 +22,35 @@
 
 #include <assert.h>
 #include <bb_oscompat.h>
+#include <stdint.h>
+#include <sys/time.h>
+#include <sys/poll.h>
+#include <sys/socket.h>
+#include <sys/select.h>
+#include <netdb.h>
+#include <openssl/ssl.h>
+
+/* Compile cdb2api.c with a 32-bit struct timeval and a settable clock, so the
+ * deadline math runs as it does in a 32-bit client. */
+struct cdb2_unit_timeval32 {
+    int32_t tv_sec;
+    int32_t tv_usec;
+};
+static int32_t fake_now_sec; /* 0: use the real clock */
+static int cdb2_unit_gettimeofday32(struct cdb2_unit_timeval32 *tv, void *tz)
+{
+    struct timeval real;
+    gettimeofday(&real, tz);
+    tv->tv_sec = fake_now_sec ? fake_now_sec : (int32_t)real.tv_sec;
+    tv->tv_usec = (int32_t)real.tv_usec;
+    return 0;
+}
+#define timeval cdb2_unit_timeval32
+#define gettimeofday cdb2_unit_gettimeofday32
 #include <cdb2api.c>
+#undef gettimeofday
+#undef timeval
+
 #include <cdb2api_test.h>
 #include <cdb2api_int.h>
 
@@ -678,6 +706,38 @@ void test_cdb2_column_size_empty_values()
     free(hndl);
 }
 
+/* 32-bit clients computed tv_sec * 1000 in 32 bits: within api_call_timeout of
+ * 2^31 ms (mod 2^32) the deadline wrapped negative and every call timed out at once. */
+void test_api_call_timeout_32bit_wrap()
+{
+    const int32_t starts[] = {
+        1797443700, /* 2026-12-16 17:55:00 UTC, inside the window */
+        1801738667, /* 2027-02-04 10:57:47 UTC, next window */
+        1797443812, /* 2s before the wrap: the call spans it */
+        1797443814, /* just after the wrap */
+    };
+    cdb2_hndl_tp *hndl = calloc(1, sizeof(*hndl));
+    hndl->api_call_timeout = 120000;
+
+    for (size_t i = 0; i < sizeof(starts) / sizeof(starts[0]); i++) {
+        fake_now_sec = starts[i];
+        set_max_call_time(hndl);
+        long long start_ms = (long long)starts[i] * 1000;
+        assert(hndl->max_call_time >= start_ms + hndl->api_call_timeout);
+        assert(hndl->max_call_time < start_ms + hndl->api_call_timeout + 1000);
+        assert(!is_api_call_timedout(hndl));
+        assert(get_call_timeout(hndl, 60000) == 60000);
+
+        /* the deadline still expires once api_call_timeout has passed */
+        fake_now_sec = starts[i] + 121;
+        assert(is_api_call_timedout(hndl));
+        assert(get_call_timeout(hndl, 60000) == 1);
+    }
+
+    fake_now_sec = 0;
+    free(hndl);
+}
+
 int main(int argc, char *argv[])
 {
     int rc = 0;
@@ -713,6 +773,8 @@ int main(int argc, char *argv[])
 
     test_cdb2_column_value_terminates_tzname();
     test_cdb2_column_size_empty_values();
+
+    test_api_call_timeout_32bit_wrap();
 
     printf("finished succesfully\n");
     return rc;

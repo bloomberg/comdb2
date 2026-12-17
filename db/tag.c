@@ -3937,6 +3937,7 @@ static int default_cmp(int oldlen, const void *oldptr, int newlen,
  *   5. field deleted
  * SC_BAD_NEW_FIELD: New field missing dbstore or null
  * SC_BAD_DBPAD: Byte array size changed and missing dbpad
+ * SC_BAD_DECIMAL_LEN: Decimal size changed
  * SC_COLUMN_ADDED: If new column is added
  * SC_DBSTORE_CHANGE: Only change is dbstore of an existing field */
 int compare_tag_int(struct schema *old, struct schema *new, FILE *out, int strict, sc_tag_change_subtype *subtypep)
@@ -3946,6 +3947,27 @@ int compare_tag_int(struct schema *old, struct schema *new, FILE *out, int stric
     int change = SC_NO_CHANGE;
     int oidx, nidx;
     sc_tag_change_subtype subtype = SC_TAG_CHANGE_UNKNOWN;
+
+    /* Converting between decimal sizes is not supported.  Check every field
+     * up front, since the loop below returns at the first rebuild change. */
+    for (oidx = 0; oidx < old->nmembers; ++oidx) {
+        fold = &old->member[oidx];
+        if (fold->type != SERVER_DECIMAL)
+            continue;
+        for (nidx = 0; nidx < new->nmembers; ++nidx) {
+            fnew = &new->member[nidx];
+            if (strcasecmp(fnew->name, fold->name) != 0)
+                continue;
+            if (fnew->type == SERVER_DECIMAL && fnew->len != fold->len) {
+                if (out) {
+                    logmsg(LOGMSG_INFO, "tag %s field %s changed decimal size from %d to %d\n", old->tag, fold->name,
+                           fold->len, fnew->len);
+                }
+                return SC_BAD_DECIMAL_LEN;
+            }
+            break;
+        }
+    }
 
     /* Find changes to old fields */
     for (oidx = 0; oidx < old->nmembers; ++oidx) {

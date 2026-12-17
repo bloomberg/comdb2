@@ -1070,7 +1070,7 @@ static int is_api_call_timedout(cdb2_hndl_tp *hndl)
 {
     struct timeval tv;
     gettimeofday(&tv, NULL);
-    long long current_time = tv.tv_sec * 1000 + tv.tv_usec / 1000;
+    long long current_time = (long long)tv.tv_sec * 1000 + tv.tv_usec / 1000;
     if (hndl && hndl->max_call_time && (hndl->max_call_time < current_time)) {
         return 1;
     }
@@ -1083,7 +1083,7 @@ static long long get_call_timeout(const cdb2_hndl_tp *hndl, long long timeout)
         return timeout;
     struct timeval tv;
     gettimeofday(&tv, NULL);
-    long long current_time = tv.tv_sec * 1000 + tv.tv_usec / 1000;
+    long long current_time = (long long)tv.tv_sec * 1000 + tv.tv_usec / 1000;
     long long time_left = hndl->max_call_time - current_time;
     if (hndl->max_call_time && time_left <= 0)
         time_left = 1;
@@ -1097,7 +1097,7 @@ static void set_max_call_time(cdb2_hndl_tp *hndl)
     struct timeval tv;
     gettimeofday(&tv, NULL);
     if (hndl)
-        hndl->max_call_time = tv.tv_sec * 1000 + tv.tv_usec / 1000 + hndl->api_call_timeout;
+        hndl->max_call_time = (long long)tv.tv_sec * 1000 + tv.tv_usec / 1000 + hndl->api_call_timeout;
 }
 
 /* Cap a per-operation timeout to the time left in the api call, if enforce_api_call_timeout is on. */
@@ -3895,10 +3895,8 @@ static int cdb2_discard_unread_data(cdb2_hndl_tp *hndl)
         ;
     ;
     // Reset it in here only instead of relying on other functions
-#ifdef CDB2API_TEST
-    printf("Discarded socket %d Discarded %d Max %d type %d\n", (type != RESPONSE_TYPE__LAST_ROW), count,
-           cdb2_max_discard_records, type);
-#endif
+    debugprint("Discarded socket %d Discarded %d Max %d type %d\n", (type != RESPONSE_TYPE__LAST_ROW), count,
+               cdb2_max_discard_records, type);
     cdb2buf_setnowait(hndl->sb, 0);
 
     if (cdb2_alarm_unread_socket_data && publish_event_cb && publish_event_cb->publish_event &&
@@ -3984,9 +3982,6 @@ static int cdb2portmux_get(cdb2_hndl_tp *hndl, const char *type,
     int connect_timeout = hndl->connect_timeout;
 
     if (CDB2_ENFORCE_API_CALL_TIMEOUT) {
-#ifdef CDB2API_TEST
-        printf("RETRY with timeout %lld\n", get_call_timeout(hndl, connect_timeout));
-#endif
         if (is_api_call_timedout(hndl)) {
             snprintf(hndl->errstr, sizeof(hndl->errstr), "%s:%d Timed out connecting to db\n", __func__, __LINE__);
             port = -1;
@@ -4022,9 +4017,6 @@ static int cdb2portmux_get(cdb2_hndl_tp *hndl, const char *type,
         goto after_callback;
     }
     if (CDB2_ENFORCE_API_CALL_TIMEOUT) {
-#ifdef CDB2API_TEST
-        printf("RETRY with timeout %lld\n", get_call_timeout(hndl, connect_timeout));
-#endif
         if (is_api_call_timedout(hndl)) {
             snprintf(hndl->errstr, sizeof(hndl->errstr), "%s:%d Timed out connecting to db\n", __func__, __LINE__);
             port = -1;
@@ -4227,9 +4219,6 @@ static int cdb2_read_record(cdb2_hndl_tp *hndl, uint8_t **buf, int *len, int *ty
 retry:
     if (CDB2_ENFORCE_API_CALL_TIMEOUT) {
         int socket_timeout = get_call_timeout(hndl, hndl->socket_timeout);
-#ifdef CDB2API_TEST
-        printf("GOT HEARTBEAT || Set timeout to %d\n", socket_timeout);
-#endif
         if (is_api_call_timedout(hndl)) {
             snprintf(hndl->errstr, sizeof(hndl->errstr), "%s:%d Timed out reading response from the db\n", __func__,
                      __LINE__);
