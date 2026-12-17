@@ -22,6 +22,7 @@
 #include <errno.h>
 #include <ctype.h>
 #include <sys/time.h>
+#include <time.h>
 #include <sys/poll.h>
 #include <sys/socket.h>
 #include <stddef.h>
@@ -1066,11 +1067,17 @@ static int recv_fd_int(int sockfd, void *data, size_t nbytes, int *fd_recvd, int
     return PASSFD_SUCCESS;
 }
 
+/* Monotonic milliseconds for api call deadlines; immune to wall clock steps. */
+static long long monotonic_ms(void)
+{
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (long long)ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
+}
+
 static int is_api_call_timedout(cdb2_hndl_tp *hndl)
 {
-    struct timeval tv;
-    gettimeofday(&tv, NULL);
-    long long current_time = (long long)tv.tv_sec * 1000 + tv.tv_usec / 1000;
+    long long current_time = monotonic_ms();
     if (hndl && hndl->max_call_time && (hndl->max_call_time < current_time)) {
         return 1;
     }
@@ -1081,9 +1088,7 @@ static long long get_call_timeout(const cdb2_hndl_tp *hndl, long long timeout)
 {
     if (!hndl)
         return timeout;
-    struct timeval tv;
-    gettimeofday(&tv, NULL);
-    long long current_time = (long long)tv.tv_sec * 1000 + tv.tv_usec / 1000;
+    long long current_time = monotonic_ms();
     long long time_left = hndl->max_call_time - current_time;
     if (hndl->max_call_time && time_left <= 0)
         time_left = 1;
@@ -1094,10 +1099,8 @@ static long long get_call_timeout(const cdb2_hndl_tp *hndl, long long timeout)
 
 static void set_max_call_time(cdb2_hndl_tp *hndl)
 {
-    struct timeval tv;
-    gettimeofday(&tv, NULL);
     if (hndl)
-        hndl->max_call_time = (long long)tv.tv_sec * 1000 + tv.tv_usec / 1000 + hndl->api_call_timeout;
+        hndl->max_call_time = monotonic_ms() + hndl->api_call_timeout;
 }
 
 /* Cap a per-operation timeout to the time left in the api call, if enforce_api_call_timeout is on. */

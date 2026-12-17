@@ -24,32 +24,34 @@
 #include <bb_oscompat.h>
 #include <stdint.h>
 #include <sys/time.h>
+#include <time.h>
+#include <pthread.h>
 #include <sys/poll.h>
 #include <sys/socket.h>
 #include <sys/select.h>
 #include <netdb.h>
 #include <openssl/ssl.h>
 
-/* Compile cdb2api.c with a 32-bit struct timeval and a settable clock, so the
+/* Compile cdb2api.c with a 32-bit struct timespec and a settable clock, so the
  * deadline math runs as it does in a 32-bit client. */
-struct cdb2_unit_timeval32 {
+struct cdb2_unit_timespec32 {
     int32_t tv_sec;
-    int32_t tv_usec;
+    int32_t tv_nsec;
 };
 static int32_t fake_now_sec; /* 0: use the real clock */
-static int cdb2_unit_gettimeofday32(struct cdb2_unit_timeval32 *tv, void *tz)
+static int cdb2_unit_clock_gettime32(clockid_t clk, struct cdb2_unit_timespec32 *ts)
 {
-    struct timeval real;
-    gettimeofday(&real, tz);
-    tv->tv_sec = fake_now_sec ? fake_now_sec : (int32_t)real.tv_sec;
-    tv->tv_usec = (int32_t)real.tv_usec;
+    struct timespec real;
+    clock_gettime(clk, &real);
+    ts->tv_sec = fake_now_sec ? fake_now_sec : (int32_t)real.tv_sec;
+    ts->tv_nsec = (int32_t)real.tv_nsec;
     return 0;
 }
-#define timeval cdb2_unit_timeval32
-#define gettimeofday cdb2_unit_gettimeofday32
+#define timespec cdb2_unit_timespec32
+#define clock_gettime cdb2_unit_clock_gettime32
 #include <cdb2api.c>
-#undef gettimeofday
-#undef timeval
+#undef clock_gettime
+#undef timespec
 
 #include <cdb2api_test.h>
 #include <cdb2api_int.h>
