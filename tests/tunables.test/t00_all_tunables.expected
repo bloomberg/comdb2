@@ -1105,6 +1105,7 @@
 (name='systemsqlpool.mint', description='Minimum number of threads in the pool.', type='INTEGER', value='4', read_only='N')
 (name='systemsqlpool.stacksz', description='Thread stack size.', type='INTEGER', value='4194304', read_only='N')
 (name='tablescan_cache_utilization', description='Attempt to keep no more than this percentage of the buffer pool for table scans.', type='INTEGER', value='20', read_only='N')
+(name='tablesizes_include_timepartitions', description='Report time partitions in comdb2_tablesizes, sized as the sum of their shards (Default: ON)', type='BOOLEAN', value='ON', read_only='N')
 (name='temptable_cachesz', description='Cache size for temporary tables. Temp tables do not share the database's main buffer pool.', type='INTEGER', value='262144', read_only='N')
 (name='temptable_limit', description='Set the maximum number of temporary tables the database can create. (Default: 8192)', type='INTEGER', value='8192', read_only='Y')
 (name='temptable_mem_threshold', description='If in-memory temp tables contain more than this many entries, spill them to disk.', type='INTEGER', value='512', read_only='N')

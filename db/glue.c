@@ -6483,6 +6483,9 @@ void *get_bdb_env(void)
     return thedb->bdb_env;
 }
 
+/* include time partitions, sized as the sum of their shards, in comdb2_tablesizes */
+int gbl_tablesizes_include_timepartitions = 1;
+
 int timepart_systable_next_allowed(sqlite3_int64 *tabId);
 
 /* This function can be used as an iterator to jump to the next
