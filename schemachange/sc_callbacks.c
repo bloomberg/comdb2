@@ -641,16 +641,9 @@ void sc_del_unused_files_tran(struct dbtable *db, tran_type *tran)
     sc_del_unused_files_start_ms = comdb2_time_epochms();
     Pthread_mutex_unlock(&gbl_sc_lock);
 
-    if (bdb_attr_get(thedb->bdb_attr, BDB_ATTR_DELAYED_OLDFILE_CLEANUP)) {
-        if (bdb_list_unused_files_tran(
-                db->handle, tran, &bdberr,
-                "schemachange") || bdberr != BDBERR_NOERROR)
-            logmsg(LOGMSG_WARN, "%s: errors listing old files\n", __func__);
-    } else {
-        if (bdb_del_unused_files_tran(db->handle, tran, &bdberr) ||
-            bdberr != BDBERR_NOERROR)
-            logmsg(LOGMSG_WARN, "errors deleting files\n");
-    }
+    /* only queue them: the purge thread deletes them, as master */
+    if (bdb_list_unused_files_tran(db->handle, tran, &bdberr, "schemachange") || bdberr != BDBERR_NOERROR)
+        logmsg(LOGMSG_WARN, "%s: errors listing old files\n", __func__);
 
     Pthread_mutex_lock(&gbl_sc_lock);
     sc_del_unused_files_start_ms = 0;

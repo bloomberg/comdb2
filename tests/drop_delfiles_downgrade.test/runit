@@ -1,0 +1,94 @@
+#!/usr/bin/env bash
+bash -n "$0" || exit 1
+
+# A dropped table's files are handled by the drop's post-commit
+# (osql_scdone_commit_callback -> sc_del_unused_files_tran), after the drop
+# committed and released the bdb lock, so the node may no longer be master by
+# then.  The post-commit must only queue the files: the purge thread deletes
+# them, as master.  Downgrade the master while the drop sleeps between its
+# commit and its post-commit (test_sc_delay_after_unset_running): the old
+# master must not delete the files, or write any log record, as a replicant.
+
+#export debug=1
+[[ $debug == "1" ]] && set -x
+
+. ${TESTSROOTDIR}/tools/cluster_utils.sh
+
+function failexit
+{
+    echo "Failed: $1"
+    exit 1
+}
+
+if [[ -z "$CLUSTER" ]]; then
+    echo "drop_delfiles_downgrade needs a cluster"
+    exit 0
+fi
+
+SQL="$CDB2SQL_EXE $CDB2_OPTIONS $DBNAME default"
+
+master=$(get_master)
+[[ -z "$master" ]] && failexit "no master"
+log=${TESTDIR}/logs/${DBNAME}.${master}.db
+[[ -f $log ]] || failexit "no log $log"
+echo "master is $master"
+
+$SQL "create table t(a int)" || failexit "create table t failed"
+$SQL "insert into t values(1)" || failexit "insert failed"
+
+# the create also sleeps after clearing sc_running: start counting after it
+slept=$(grep -c "after clearing sc_running for t" $log)
+
+$SQL "drop table t" > drop.out 2>&1 &
+drop_pid=$!
+
+waited=0
+while (( $(grep -c "after clearing sc_running for t" $log) <= slept )); do
+    (( waited++ >= 60 )) && failexit "the drop did not sleep before its post-commit on $master"
+    sleep 1
+done
+echo "drop of t committed on $master and sleeps before its post-commit"
+
+# the sleep starts after the commit: from here the old master must not delete
+start_line=$(wc -l < $log)
+
+new=""
+for (( tries = 0; tries < 10; tries++ )); do
+    $CDB2SQL_EXE $CDB2_OPTIONS $DBNAME --host $master "exec procedure sys.cmd.send('downgrade')" >/dev/null 2>&1
+    sleep 2
+    new=$(get_master)
+    [[ -n "$new" && "$new" != "$master" ]] && break
+done
+[[ -z "$new" || "$new" == "$master" ]] && failexit "could not move mastership off $master"
+echo "master moved $master -> $new while the drop slept"
+
+wait $drop_pid
+echo "drop: rc $(cat drop.out)"
+
+# the post-commit runs once the 20s sleep ends
+waited=0
+while ! tail -n +$start_line $log | grep -q "unused_files\|deleting file\|delete file\|osql_scdone_commit_callback"; do
+    (( waited++ >= 60 )) && break
+    sleep 1
+done
+sleep 2
+
+echo "--- $master's log after the drop's commit:"
+tail -n +$start_line $log | grep -n "NEWMASTER\|I shouldn't be writing logs\|after clearing sc_running\|deleting file\|failed to delete file\|dbremove\|failed to begin trans\|failed to commit trans\|errors deleting files\|failed to start lock_trans\|old file"
+
+# the old master learns the new one (NEWMASTER naming another node) before
+# the drop's post-commit runs
+down=$(tail -n +$start_line $log | grep -n "DB_REP_NEWMASTER $new " | head -1 | cut -d: -f1)
+del=$(tail -n +$start_line $log | grep -n "bdb_process_unused_files: deleting file t_" | head -1 | cut -d: -f1)
+replicant_writes=$(tail -n +$start_line $log | grep -c "not master and not in recovery - I shouldn't be writing logs")
+
+if [[ -n "$down" && -n "$del" ]] && (( del > down )); then
+    failexit "$master learned new master $new (line $down) and then deleted the dropped table's files (line $del) as a replicant, writing $replicant_writes log records it should not"
+fi
+if (( replicant_writes > 0 )); then
+    failexit "$master wrote $replicant_writes log records as a replicant after the drop's commit"
+fi
+if [[ -z "$del" ]]; then
+    echo "$master did not delete the dropped table's files after its commit"
+fi
+echo "Success"

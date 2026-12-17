@@ -332,9 +332,6 @@ DEF_ATTR(MAX_VLOG_LSNS, max_vlog_lsns, QUANTITY, 10000000,
          "snapshot transaction.")
 DEF_ATTR(PAGE_EXTENT_SIZE, page_extent_size, QUANTITY, 0,
          "If set, allocate pages in blocks of this many (extents).")
-DEF_ATTR(DELAYED_OLDFILE_CLEANUP, delayed_oldfile_cleanup, BOOLEAN, 1,
-         "If set, don't delete unused data/index files in the critical path of "
-         "schema change; schedule them for deletion later.")
 DEF_ATTR(DISABLE_PAGEORDER_RECSZ_CHK, disable_pageorder_recsz_chk, BOOLEAN, 0,
          "If set, allow page-order table scans even for larger record sizes "
          "where they don't necessarily lead to improvement.")
