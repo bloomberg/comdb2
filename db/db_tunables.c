@@ -431,6 +431,7 @@ extern int gbl_snapshot_isolation;
 extern int gbl_log_cksum_prev;
 extern int gbl_log_cksum_prev_verify;
 extern int gbl_debug_corrupt_cksum_prev;
+extern int gbl_debug_corrupt_cksum_prev_queued;
 extern int gbl_ufid_add_on_collect;
 extern int gbl_collect_before_locking;
 extern int gbl_rep_retry_keep_collected;
