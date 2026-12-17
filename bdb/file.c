@@ -8609,15 +8609,10 @@ static int bdb_process_unused_files(bdb_state_type *bdb_state, tran_type *tran,
     return 0;
 }
 
-int bdb_del_unused_files_tran(bdb_state_type *bdb_state, tran_type *tran,
-                              int *bdberr)
-{
-    return bdb_process_unused_files(bdb_state, tran, bdberr, "del_unused", 0);
-}
-
+/* delete now: for the delfiles command, which runs only on the master */
 int bdb_del_unused_files(bdb_state_type *bdb_state, int *bdberr)
 {
-    return bdb_del_unused_files_tran(bdb_state, NULL, bdberr);
+    return bdb_process_unused_files(bdb_state, NULL, bdberr, "del_unused", 0);
 }
 
 int bdb_list_unused_files_tran(bdb_state_type *bdb_state, tran_type *tran,

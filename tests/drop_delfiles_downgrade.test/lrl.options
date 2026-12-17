@@ -1,0 +1,5 @@
+logmsg level info
+delete_old_file_debug 1
+# the drop commits, clears sc_running, then sleeps before its post-commit
+# (osql_postcommit_handle) handles the dropped table's files
+test_sc_delay_after_unset_running 20

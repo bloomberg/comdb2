@@ -1163,8 +1163,6 @@ int bdb_del_ix(bdb_state_type *bdb_state, tran_type *tran, int ixnum,
                int *bdberr);
 
 int bdb_del_unused_files(bdb_state_type *bdb_state, int *bdberr);
-int bdb_del_unused_files_tran(bdb_state_type *bdb_state, tran_type *tran,
-                              int *bdberr);
 int bdb_list_unused_files(bdb_state_type *bdb_state, int *bdberr, char *powner);
 int bdb_list_unused_files_tran(bdb_state_type *bdb_state, tran_type *tran,
                                int *bdberr, char *powner);

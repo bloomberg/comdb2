@@ -509,7 +509,6 @@ next word determines which option to set, and the following word determines its 
 |DEADLOCK_WRITERS_WITH_LEAST_WRITES|1 (BOOLEAN) | If AUTODEADLOCKDETECT is off, prefer transaction with least write as deadlock victim
 |DEADLOCK_YOUNGEST_EVER|0 (BOOLEAN) | If AUTODEADLOCKDETECT is off, prefer youngest transaction as deadlock victim
 |DEF_MIN_KEEP_LOGS|5 (QUANTITY) | Keep at least this many logs around, even if they are eligible for deletion (unless disk space is very low)
-|DELAYED_OLDFILE_CLEANUP|1 (BOOLEAN) | If set, don't delete unused data/index files in the critical path of schema change - schedule them for deletion later.
 |DISABLE_PAGEORDER_RECSZ_CHK|0 (BOOLEAN) | If set, allow page-order table scans even for larger record sizes where they don't necessarily lead to improvement.
 |DISABLE_PGORDER_MIN_NEXTS|1000 (QUANTITY) | Don't disable page order table scans for tables less than this many pages.
 |DISABLE_PGORDER_THRESHOLD|60 (PERCENT) | Disable page order table scans if skipping this percentage of pages on a scan
