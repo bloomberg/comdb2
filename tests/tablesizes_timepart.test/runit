@@ -1,0 +1,101 @@
+#!/usr/bin/env bash
+bash -n "$0" || exit 1
+source ${TESTSROOTDIR}/tools/runit_common.sh
+
+# comdb2_tablesizes reports a time partition as one row, sized as the sum of
+# its shards, for every way a partition can be created; the shards are not
+# reported individually. A legacy (non truncate) partition also accounts for
+# its pre-created next shard, if any, which is not listed in
+# comdb2_timepartshards.
+# With tablesizes_include_timepartitions off, only regular tables are reported.
+
+DBN=$1
+C="cdb2sql ${CDB2_OPTIONS} ${DBN} default"
+CT="cdb2sql --tabs ${CDB2_OPTIONS} ${DBN} default"
+
+failexit()
+{
+    echo "FAILED: $1"
+    exit 1
+}
+
+run()
+{
+    echo "$C \"$1\""
+    $C "$1" || failexit "$1"
+}
+
+# start recently, so only a few rollouts are needed to catch up; every legacy
+# rollout is a create and a drop table
+START=$(date -u -d '-2 days' +%Y-%m-%d)
+
+# one step
+run "create table one(a int, b blob) partitioned by time period 'daily' retention 3 start '${START}T UTC'"
+# two steps
+run "create table two(a int, b blob)"
+run "alter table two partitioned by time period 'daily' retention 3 start '${START}T UTC'"
+# legacy
+run "create table legacy(a int, b blob)"
+run "create time partition on legacy as three period 'daily' retention 3 start '${START}T UTC'"
+run "create table plain(a int, b blob)"
+
+for t in one two three plain; do
+    run "insert into $t select value, randomblob(1024) from generate_series(1, 200)"
+done
+
+run "select name, shardname, size from comdb2_timepartshards order by 1, 2"
+
+MISMATCH="select t.tablename, t.bytes, s.total from comdb2_tablesizes t
+          join (select name, sum(size) as total from comdb2_timepartshards group by name) s
+          on t.tablename = s.name
+          where (t.tablename in ('one', 'two') and t.bytes != s.total)
+             or (t.tablename = 'three' and t.bytes < s.total)"
+
+# partition rows must add up their shards (plus the next shard, if already
+# created, for the legacy partition); poll to ride out the initial rollouts
+ok=0
+for i in $(seq 1 60); do
+    out=$($CT "$MISMATCH") || failexit "$MISMATCH"
+    if [[ -z "$out" ]]; then
+        ok=1
+        break
+    fi
+    echo "mismatch: $out"
+    sleep 1
+done
+if [[ $ok -ne 1 ]]; then
+    $C "exec procedure sys.cmd.send('stat size')"
+    $C "select name, shardname, size from comdb2_timepartshards order by 1, 2"
+    $C "select * from comdb2_tables order by 1"
+    failexit "partition sizes do not match the sum of their shards"
+fi
+
+run "select * from comdb2_tablesizes order by tablename"
+
+for p in one two three; do
+    n=$($CT "select count(*) from comdb2_tablesizes where tablename = '$p' and bytes > 0") || failexit "count $p"
+    [[ "$n" == "1" ]] || failexit "partition $p reported $n times"
+done
+
+# same set of names as comdb2_tables: regular tables and partitions, no shards
+diff=$($CT "select tablename from comdb2_tables except select tablename from comdb2_tablesizes") || failexit "tables except tablesizes"
+[[ -z "$diff" ]] || failexit "missing from comdb2_tablesizes: $diff"
+diff=$($CT "select tablename from comdb2_tablesizes except select tablename from comdb2_tables") || failexit "tablesizes except tables"
+[[ -z "$diff" ]] || failexit "unexpected in comdb2_tablesizes: $diff"
+
+# tunable off: only regular tables, on the node where it is turned off
+node=$($CT "select host from comdb2_cluster where is_master='Y'")
+[[ -n "$node" ]] || node=$($CT "select comdb2_host()")
+H="cdb2sql --tabs ${CDB2_OPTIONS} --host $node ${DBN} default"
+
+$H "put tunable tablesizes_include_timepartitions = '0'" || failexit "tunable off"
+n=$($H "select count(*) from comdb2_tablesizes where tablename in ('one', 'two', 'three')") || failexit "count off"
+[[ "$n" == "0" ]] || failexit "tunable off still reports $n partitions"
+n=$($H "select count(*) from comdb2_tablesizes where tablename in (select shardname from comdb2_timepartshards)") || failexit "shards off"
+[[ "$n" == "0" ]] || failexit "tunable off reports $n shards"
+n=$($H "select count(*) from comdb2_tablesizes where tablename = 'plain'") || failexit "plain off"
+[[ "$n" == "1" ]] || failexit "tunable off lost the regular table"
+$H "put tunable tablesizes_include_timepartitions = '1'" || failexit "tunable on"
+
+echo "Success"
+exit 0
