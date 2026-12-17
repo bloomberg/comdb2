@@ -2545,6 +2545,10 @@ REGISTER_TUNABLE("debug_corrupt_cksum_prev",
                  "Treat the next N received chained log records as not chaining to the log (testing only). "
                  "(Default: 0)",
                  TUNABLE_INTEGER, &gbl_debug_corrupt_cksum_prev, INTERNAL, NULL, NULL, NULL, NULL);
+REGISTER_TUNABLE("debug_corrupt_cksum_prev_queued",
+                 "Like debug_corrupt_cksum_prev, for the next N records written from the gap queue (testing only). "
+                 "(Default: 0)",
+                 TUNABLE_INTEGER, &gbl_debug_corrupt_cksum_prev_queued, INTERNAL, NULL, NULL, NULL, NULL);
 
 REGISTER_TUNABLE("ufid_add_on_collect", "Add to ufid-hash on collect.  (Default: off)", TUNABLE_BOOLEAN, 
                  &gbl_ufid_add_on_collect, EXPERIMENTAL | INTERNAL | READONLY, NULL, NULL, NULL, NULL);

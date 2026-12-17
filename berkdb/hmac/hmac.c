@@ -62,18 +62,19 @@ __db_chksum_int(data, data_len, mac_key, store)
 }
 
 /*
- * __db_chksum_other --
- *	The un-keyed checksum under the algorithm the crc32c setting does not select.
+ * __db_chksum_both --
+ *	The un-keyed checksum under both algorithms (crc32c and hash4).
  *
- * PUBLIC: u_int32_t __db_chksum_other __P((u_int8_t *, size_t));
+ * PUBLIC: void __db_chksum_both __P((u_int8_t *, size_t, u_int32_t *, u_int32_t *));
  */
-u_int32_t
-__db_chksum_other(data, data_len)
+void
+__db_chksum_both(data, data_len, crc, hash4)
 	u_int8_t *data;
 	size_t data_len;
+	u_int32_t *crc, *hash4;
 {
-	return (gbl_crc32c ? __ham_func4(NULL, data, (u_int32_t)data_len) :
-	    crc32c(data, (uint32_t)data_len));
+	*crc = crc32c(data, (uint32_t)data_len);
+	*hash4 = __ham_func4(NULL, data, (u_int32_t)data_len);
 }
 
 /*

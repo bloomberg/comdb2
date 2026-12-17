@@ -3415,6 +3415,7 @@ __thread int physrep_out_of_order = 0;
 __thread DB_LSN commit_lsn = {0};
 
 extern int gbl_always_request_log_req;
+extern int gbl_debug_corrupt_cksum_prev, gbl_debug_corrupt_cksum_prev_queued;
 
 __thread char *rep_apply_caller;
 
@@ -3449,6 +3450,7 @@ __rep_apply_int(dbenv, rp, rec, ret_lsnp, commit_gen, rep_gen, decoupled)
 	DB_LOG *dblp;
 	DB_LSN max_lsn, next_lsn, tmp_lsn = {0};
 	int use_range = 0;
+	int refused = 0;
 	LOG *lp;
 	REP *rep;
 	REP_CONTROL *grp;
@@ -3700,19 +3702,29 @@ gap_check:		use_range = 0;
 				 * the checkpoint record to this replicant's logfile.
 				 */
 
-				/* Already dequeued: refusing it here would desync the gap queue */
-				ret = __log_rep_put_noverify(dbenv, &rp->lsn, rec);
-				/*
-				 * We may miscount if we race, since we
-				 * don't currently hold the rep mutex.
-				 */
-				if (ret == 0) {
+				if (gbl_debug_corrupt_cksum_prev_queued > 0) {
+					gbl_debug_corrupt_cksum_prev_queued--;
+					gbl_debug_corrupt_cksum_prev++;
+				}
+				ret = __log_rep_put(dbenv, &rp->lsn, rec);
+				/* Refused: drop it from the queue unapplied and re-request its LSN below */
+				if (ret == DB_LOG_CHAIN_MISMATCH) {
+					logmsg(LOGMSG_WARN, "%s: refused queued log record %u:%u, re-requesting it\n", __func__,
+					    rp->lsn.file, rp->lsn.offset);
+					refused = 1;
+					rectype = 0;
+					ret = 0;
+				} else if (ret == 0) {
+					/*
+					 * We may miscount if we race, since we
+					 * don't currently hold the rep mutex.
+					 */
 					rep->stat.st_log_records++;
 					if (!is_commit(rectype))
 						__rep_set_last_locked(dbenv, &(rp->lsn));
 				}
 
-				if (dbenv->attr.cache_lc)
+				if (!refused && dbenv->attr.cache_lc)
 					__lc_cache_feed(dbenv, rp->lsn, *rec);
 
 			} else {
@@ -3743,7 +3755,7 @@ gap_check:		use_range = 0;
 			 * sure that we note that we've done so and that we
 			 * save its LSN.
 			 */
-			if (F_ISSET(rp, DB_LOG_PERM) || F_ISSET(rp, DB_REP_SENDACK)) {
+			if (!refused && (F_ISSET(rp, DB_LOG_PERM) || F_ISSET(rp, DB_REP_SENDACK))) {
 				gap = 1;
 				max_lsn = rp->lsn;
 			}
@@ -3829,7 +3841,7 @@ gap_check:		use_range = 0;
 			 * If this record isn't simple, then we need to
 			 * process it before continuing.
 			 */
-			if (!IS_SIMPLE(rectype))
+			if (!IS_SIMPLE(rectype) || refused)
 				break;
 		}
 
@@ -3872,6 +3884,12 @@ gap_check:		use_range = 0;
 		} else {
 			lp->wait_recs = 0;
 			ZERO_LSN(lp->max_wait_lsn);
+		}
+
+		if (refused) {
+			next_lsn = lp->ready_lsn;
+			use_range = 0;
+			do_req = 1;
 		}
 
 		if (dbc != NULL) {

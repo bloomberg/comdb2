@@ -142,6 +142,29 @@ if [[ -n "$CLUSTER" ]]; then
     done
     after=$(grep -c "$REFUSED" $rlog)
     (( after > before )) || failexit "replicant $rep did not refuse the corrupted record"
+
+    echo "=== a replicant refuses a bad record from its gap queue and re-requests it"
+    rsql() { $CDB2SQL_EXE --tabs $CDB2_OPTIONS $DBNAME --host $rep "$1"; }
+    # Admin connections work while the dropped messages keep the replicant incoherent
+    radmin() { $CDB2SQL_EXE --admin --tabs $CDB2_OPTIONS $DBNAME --host $rep "$1"; }
+    before=$(grep -c "refused queued log record" $rlog)
+    radmin "put tunable 'debug_corrupt_cksum_prev_queued' 1" >/dev/null
+    radmin "put tunable 'debug_drop_nth_rep_message' 7" >/dev/null
+    for k in $(seq 0 19); do
+        src_sql "insert into t select value from generate_series($((3001 + k * 50)), $((3050 + k * 50)))" >/dev/null ||
+            failexit "insert queued $k"
+    done
+    radmin "put tunable 'debug_drop_nth_rep_message' 0" >/dev/null || failexit "could not stop dropping messages on $rep"
+    exp=$(src_sql "select count(*), sum(i) from t")
+    j=0
+    while [[ "$(rsql "select count(*), sum(i) from t" 2>/dev/null)" != "$exp" ]]; do
+        [[ $j -gt 120 ]] && failexit "replicant $rep never caught up after refusing a queued record"
+        sleep 1
+        let j=j+1
+    done
+    (( $(grep -c "refused queued log record" $rlog) > before )) ||
+        failexit "replicant $rep never refused a record from its gap queue"
+    radmin "put tunable 'debug_corrupt_cksum_prev_queued' 0" >/dev/null
 fi
 
 echo "=== with log_cksum_prev_verify off nothing is refused"
