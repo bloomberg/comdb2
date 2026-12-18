@@ -2595,6 +2595,11 @@ int timepart_foreach_shard(int func(const char*, timepart_view_t**, timepart_sc_
             logmsg(LOGMSG_INFO, "%s Applying %p to %s (next shard)\n", __func__,
                    func, next_shard);
             rc = func(next_shard, &view, arg);
+            if (!view) {
+                logmsg(LOGMSG_ERROR, "%s view %s dropped while processing next shard %s\n", __func__, arg->part_name,
+                       next_shard);
+                goto done;
+            }
         }
     }
 
