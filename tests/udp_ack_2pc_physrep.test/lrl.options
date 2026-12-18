@@ -1,0 +1,40 @@
+foreign_db_push_remote_writes 1
+enable_2pc
+enable_2pc_ddl
+
+# 2pc requires utxnid & ufid log
+utxnid_log on
+ufid_log on
+
+# Required for 2PC consistency
+flush_on_prepare 1
+flush_replicant_on_prepare 1
+wait_for_prepare_seqnum 1
+coordinator_sync_on_commit 1
+
+# Async messages for 2PC
+disttxn_async_messages 1
+
+# Disable decoupled-logputs
+decoupled_logputs off
+
+# Single data stripe for predictable prepare behavior
+dtastripe 1
+
+# Disable parallel rep for predictable behavior
+setattr REP_WORKERS 0
+setattr REP_PROCESSORS 0
+
+# The fdb watchdog pings the coordinator, which unsetup stops first; a ping
+# still retrying it stalls the shard's clean exit past exitalarmsec
+fdb_watchdog_sec 0
+
+udp
+
+# Warn soon about missed udp acks, so a false count shows up within the test
+setattr UDP_DROP_WARN_TIME 5
+setattr UDP_DROP_DELTA_THRESHOLD 2
+
+# The coordinator asserts in bdb_block_durable when it waits for its ddl commit
+# to become durable (db/toblock.c); skip that wait
+coordinator_block_until_durable 0
