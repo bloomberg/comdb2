@@ -778,9 +778,17 @@ static int is_sqlite_db_init(BtCursor *pCur)
     return 0;
 }
 
+/* A statement replayed by a verify retry runs to its end, whatever cancel reaches it and even
+   if its client left: one that stopped early would let the replay commit without the rest of
+   its writes.  srs_tran_replay ends the retries instead. */
+int clnt_can_stop_statement(struct sqlclntstate *clnt)
+{
+    return clnt->osql.replay == OSQL_RETRY_NONE;
+}
+
 int check_sql_client_disconnect(struct sqlclntstate *clnt, char *file, int line)
 {
-    if (gbl_watchdog_disable_at_start)
+    if (gbl_watchdog_disable_at_start || !clnt_can_stop_statement(clnt))
         return 0;
     if (gbl_epoch_time && (gbl_epoch_time - clnt->last_check_time > 5)) {
         clnt->last_check_time = gbl_epoch_time;
@@ -827,10 +835,10 @@ static int sql_tick(struct sql_thread *thd, int no_recover_deadlock)
         sleep(1);
 
     /* statement cancelled? done */
-    if (thd->stop_this_statement) {
+    if (thd->stop_this_statement && clnt_can_stop_statement(clnt)) {
         rc = SQLITE_ABORT;
         goto done;
-    } else if (clnt->discard_this) {
+    } else if (clnt->discard_this && clnt_can_stop_statement(clnt)) {
         rc = SQLITE_ABORT;
         clnt->discard_this = 0;
         goto done;
