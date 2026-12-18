@@ -1334,6 +1334,13 @@ REGISTER_TUNABLE("test_sc_delay_after_unset_running",
                  "Delay in seconds after sc_set_running(0) before commit, to "
                  "reproduce sc_set_running/trans_commit race",
                  TUNABLE_INTEGER, &gbl_test_sc_delay_after_unset_running, READONLY, NULL, NULL, NULL, NULL);
+REGISTER_TUNABLE("views_cron_restart_wait_secs",
+                 "Seconds a new master waits for views_lk before aborting the running time partition schema "
+                 "changes. (Default: 300)",
+                 TUNABLE_INTEGER, &gbl_views_cron_restart_wait_secs, 0, NULL, NULL, NULL, NULL);
+REGISTER_TUNABLE("test_views_lk_hold_ms",
+                 "On becoming master, hold views_lk as a reader for this many ms. Testing only. (Default: 0)",
+                 TUNABLE_INTEGER, &gbl_test_views_lk_hold_ms, INTERNAL, NULL, NULL, NULL, NULL);
 REGISTER_TUNABLE("throttlesqloverlog",
                  "On a full queue of SQL requests, dump the current thread "
                  "pool this often (in secs). (Default: 5sec)",

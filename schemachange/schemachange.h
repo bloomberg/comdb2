@@ -276,6 +276,8 @@ struct schema_change_type {
     int sc_rc;
     struct sc_tran_ctx *ctx; /* shared with the other schema changes of the
                                 same transaction */
+    int is_timepart;         /* set by sc_set_running */
+    int timepart_abort_gen;  /* gbl_timepart_sc_abort_gen at sc_set_running */
 
     struct ireq *iq;
     void *tran; /* transactional schemachange */
@@ -615,8 +617,14 @@ void sc_set_errstat(struct schema_change_type *s, int rc, const char *fmt, ...);
 void sc_add_effects(struct schema_change_type *s, const struct query_effects *e);
 void sc_set_should_abort(struct schema_change_type *s);
 
+extern int gbl_timepart_sc_abort_gen;
+
 static inline int sc_is_aborting(struct schema_change_type *s)
 {
+    /* sc_abort_timepart() can't reach s safely, so each time partition
+     * schema change notices the bump here and sets its own abort flag */
+    if (s->is_timepart && s->timepart_abort_gen != ATOMIC_LOAD32(gbl_timepart_sc_abort_gen))
+        sc_set_should_abort(s);
     return s->ctx && ATOMIC_LOAD32_ACQ(s->ctx->aborted);
 }
 

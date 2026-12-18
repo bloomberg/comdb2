@@ -1,0 +1,141 @@
+#!/usr/bin/env bash
+bash -n "$0" || exit 1
+
+# A new master restarts the time partition crons while a reader holds views_lk.
+# A short holder must be waited out: resumed schema changes on a plain table and
+# on a time partition both finish.  A holder past views_cron_restart_wait_secs
+# aborts only the time partition schema change, not a plain table merge (also a
+# PARTITION_MERGE schema change), and the wait never stalls the watchdog thread.
+
+source ${TESTSROOTDIR}/tools/runit_common.sh
+source ${TESTSROOTDIR}/tools/cluster_utils.sh
+
+set -x
+
+[ -z "${CLUSTER}" ] && { echo "Test requires a cluster"; exit 0; }
+
+dbnm=$1
+NROWS=4000
+
+sql() { cdb2sql --tabs ${CDB2_OPTIONS} $dbnm default "$@"; }
+node_sql() { local n=$1; shift; cdb2sql --tabs ${CDB2_OPTIONS} --host $n $dbnm "$@"; }
+
+all_nodes() {
+    for n in $CLUSTER; do
+        node_sql $n "$1" > /dev/null || failexit "$1 on $n"
+    done
+}
+
+sc_status() {
+    local master=$(get_master)
+    node_sql $master "select status from comdb2_sc_status where name='$1'"
+}
+
+shard() { sql "select shardname from comdb2_timepartshards where name='tp' limit 1"; }
+
+wait_sc_done() {
+    local tbl=$1 st
+    for i in $(seq 1 300); do
+        st=$(sc_status $tbl)
+        [[ -n "$st" && "$st" != "RUNNING" && "$st" != "COMMIT PENDING" ]] && { echo "$st"; return; }
+        sleep 1
+    done
+    echo "TIMEOUT"
+}
+
+setup() {
+    sql "drop table if exists t1"
+    sql "drop table if exists tp"
+    sql "drop table if exists mt"
+    sql "drop table if exists ms"
+    sql "create table t1(a int, b blob)"
+    sql "create table tp(a int, b blob) partitioned by time period 'daily' retention 2 start '$(get_timestamp 86400)'"
+    sql "insert into t1 select value, randomblob(64) from generate_series(1, $NROWS)"
+    sql "insert into tp select value, randomblob(64) from generate_series(1, $NROWS)"
+    # small target, big source: the source's PARTITION_MERGE schema change runs long
+    sql "create table mt(a int, b blob)"
+    sql "create table ms(a int, b blob)"
+    sql "insert into mt select value, randomblob(64) from generate_series(1, 10)"
+    sql "insert into ms select value, randomblob(64) from generate_series(1, $NROWS)"
+}
+
+# hold_ms: how long the new master's reader holds views_lk
+# expect_tp: final status of the time partition schema change
+run_case() {
+    local name=$1 hold_ms=$2 wait_secs=$3 expect_tp=$4 merge=${5:-0}
+
+    echo "=== $name: hold views_lk ${hold_ms}ms, wait limit ${wait_secs}s"
+    setup
+    local sh=$(shard)
+    [ -n "$sh" ] || failexit "no shard for tp"
+
+    all_nodes "exec procedure sys.cmd.send('bdb setattr SC_FORCE_DELAY 1')"
+    all_nodes "exec procedure sys.cmd.send('scdelay 50')"
+    all_nodes "put tunable test_views_lk_hold_ms $hold_ms"
+    all_nodes "put tunable views_cron_restart_wait_secs $wait_secs"
+
+    (sql "rebuild t1" &> rebuild_t1_$name.out) &
+    (sql "rebuild tp" &> rebuild_tp_$name.out) &
+    sleep 5
+
+    [[ "$(sc_status t1)" == "RUNNING" ]] || failexit "$name: t1 rebuild not running before the swing"
+    [[ "$(sc_status $sh)" == "RUNNING" ]] || failexit "$name: tp rebuild not running before the swing"
+
+    downgrade_master || failexit "$name: downgrade failed"
+    local t_swing=$(date +%s)
+    local newmaster=$(get_master)
+
+    all_nodes "put tunable test_views_lk_hold_ms 0"
+
+    # a plain table merge started on the new master while views_lk is held; its
+    # source must be converting before the last abort, which fires every wait_secs
+    local merge_pid=
+    if [[ $merge == 1 ]]; then
+        (sql "alter table mt add column c int null, merge ms" &> merge_$name.out) &
+        merge_pid=$!
+        local up=0
+        for i in $(seq 1 100); do
+            [[ "$(sc_status ms)" == "RUNNING" ]] && { up=1; break; }
+            sleep 0.1
+        done
+        (( up )) || failexit "$name: merge source not running"
+        (( $(date +%s) - t_swing + wait_secs < hold_ms / 1000 )) || failexit "$name: merge started too late to see an abort"
+    fi
+
+    local st_t1=$(wait_sc_done t1)
+    local st_tp=$(wait_sc_done $sh)
+    local merge_rc=0
+    [[ -n "$merge_pid" ]] && { wait $merge_pid; merge_rc=$?; }
+    wait
+
+    echo "$name: t1=$st_t1 tp=$st_tp merge_rc=$merge_rc"
+    [[ "$st_t1" == "COMMITTED" ]] || failexit "$name: plain table rebuild ended $st_t1, expected COMMITTED"
+    [[ "$st_tp" == "$expect_tp" ]] || failexit "$name: time partition rebuild ended $st_tp, expected $expect_tp"
+    [[ $(sql "select count(*) from t1") == $NROWS ]] || failexit "$name: t1 lost rows"
+    if [[ $merge == 1 ]]; then
+        (( merge_rc == 0 )) || failexit "$name: plain table merge failed: $(cat merge_$name.out)"
+        [[ $(sql "select count(*) from mt") == $((NROWS + 10)) ]] || failexit "$name: merge lost rows"
+    fi
+
+    # the wait must not stall the watchdog: the new master outlives the holder
+    local left=$(( hold_ms / 1000 + 15 - ($(date +%s) - t_swing) ))
+    (( left > 0 )) && sleep $left
+    node_sql $newmaster "select 1" > /dev/null || failexit "$name: new master $newmaster died during the wait"
+    [[ "$(get_master)" == "$newmaster" ]] || failexit "$name: master changed from $newmaster during the wait"
+}
+
+# a short reader is waited out: both resume and finish
+run_case short 3000 300 COMMITTED
+
+# a reader past the wait limit: only the time partition schema change aborts,
+# a plain table merge running during the aborts commits
+run_case long 20000 3 ABORTED 1
+
+# a reader past the watchdog threshold (watchdog_watch_threshold, 60s) but within
+# the wait limit: the master keeps running and both finish
+run_case past_watchdog 90000 300 COMMITTED
+
+all_nodes "put tunable views_cron_restart_wait_secs 300"
+all_nodes "exec procedure sys.cmd.send('scdelay 0')"
+all_nodes "exec procedure sys.cmd.send('bdb setattr SC_FORCE_DELAY 0')"
+echo "Success"
