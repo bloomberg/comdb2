@@ -1268,8 +1268,8 @@ int upd_record(struct ireq *iq, void *trans, void *primkey, int rrn,
         }
     }
 
-    if (iq->usedb->ix_blob ||
-        (iq->usedb->sc_from == iq->usedb && iq->usedb->sc_to->ix_blob)) {
+    if (dbtable_ix_needs_blobs(iq->usedb) ||
+        (iq->usedb->sc_from == iq->usedb && dbtable_ix_needs_blobs(iq->usedb->sc_to))) {
         if (!got_oldblobs) {
             rc = save_old_blobs(iq, trans, ".ONDISK", old_dta, rrn, vgenid,
                                 &oldblobs);
@@ -1925,8 +1925,8 @@ int del_record(struct ireq *iq, void *trans, void *primkey, int rrn,
         goto err;
     }
 
-    if (iq->usedb->ix_blob ||
-        (iq->usedb->sc_from == iq->usedb && iq->usedb->sc_to->ix_blob)) {
+    if (dbtable_ix_needs_blobs(iq->usedb) ||
+        (iq->usedb->sc_from == iq->usedb && dbtable_ix_needs_blobs(iq->usedb->sc_to))) {
         if (!got_oldblobs) {
             rc = save_old_blobs(iq, trans, ".ONDISK", od_dta, rrn, genid,
                                 &oldblobs);

@@ -43,8 +43,30 @@ void comdb2_create_view(Parse *pParse, const char *view_name,
                         int view_name_len, const char *zStmt, int temp);
 void comdb2_drop_view(Parse *pParse, SrcList *pName);
 int timepart_allow_drop(const char *zPartitionName);
+int is_comdb2_index_blob(const char *dbname, int icol, int datacopy);
 
 extern int gbl_fdb_track;
+
+/* Report each column an index expression or partial index WHERE reads, and each
+** plain index column, so the table gets ix_blob if one is a blob.  datacopy=1
+** marks a datacopy column: it counts only for a schema change, which needs its
+** value to build the new datacopy if it moves into or out of the row.  A
+** comdb2 expression key that is only a column name also reaches sqlite as a
+** plain column, and does need the blob. */
+static int comdb2IdxBlobColumn(Walker *pWalker, Expr *pExpr){
+  if( pExpr->op==TK_COLUMN && pExpr->y.pTab && pExpr->iColumn>=0 ){
+    is_comdb2_index_blob(pExpr->y.pTab->zName, pExpr->iColumn, pWalker->eCode);
+  }
+  return WRC_Continue;
+}
+static void comdb2IdxBlobCheck(int iDb, Expr *pExpr, int datacopy){
+  Walker w;
+  if( iDb!=0 ) return; /* a remote table: ix_blob is for local tables */
+  memset(&w, 0, sizeof(w));
+  w.xExprCallback = comdb2IdxBlobColumn;
+  w.eCode = datacopy;
+  sqlite3WalkExpr(&w, pExpr);
+}
 #endif /* defined(SQLITE_BUILDING_FOR_COMDB2) */
 
 #ifndef SQLITE_OMIT_SHARED_CACHE
@@ -3962,6 +3984,7 @@ void sqlite3CreateIndex(
     sqlite3ResolveSelfReference(pParse, pTab, NC_PartIdx, pPIWhere, 0);
     pIndex->pPartIdxWhere = pPIWhere;
 #if defined(SQLITE_BUILDING_FOR_COMDB2)
+    if( pParse->nErr==0 ) comdb2IdxBlobCheck(iDb, pPIWhere, 0);
     pIndex->pTable->hasPartIdx = 1;
 #endif /* defined(SQLITE_BUILDING_FOR_COMDB2) */
     pPIWhere = 0;
@@ -3990,11 +4013,20 @@ void sqlite3CreateIndex(
     pIndex->aColExpr = pList;
     pList = 0;
   }
+#if defined(SQLITE_BUILDING_FOR_COMDB2)
+  int comdb2Datacopy = 0;          /* columns from the first DATACOPY one on */
+#endif /* defined(SQLITE_BUILDING_FOR_COMDB2) */
   for(i=0; i<pIndex->nKeyCol; i++, pListItem++){
     Expr *pCExpr;                  /* The i-th index expression */
     int requestedSortOrder;        /* ASC or DESC on the i-th expression */
     const char *zColl;             /* Collation sequence name */
 
+#if defined(SQLITE_BUILDING_FOR_COMDB2)
+    if( pListItem->pExpr->op==TK_COLLATE
+     && sqlite3StrICmp(pListItem->pExpr->u.zToken, "DATACOPY")==0 ){
+      comdb2Datacopy = 1;
+    }
+#endif /* defined(SQLITE_BUILDING_FOR_COMDB2) */
     sqlite3StringToId(pListItem->pExpr);
     sqlite3ResolveSelfReference(pParse, pTab, NC_IdxExpr, pListItem->pExpr, 0);
     if( pParse->nErr ) goto exit_create_index;
@@ -4014,6 +4046,7 @@ void sqlite3CreateIndex(
       pIndex->uniqNotNull = 0;
 #if defined(SQLITE_BUILDING_FOR_COMDB2)
       pTab->hasExprIdx = 1;
+      comdb2IdxBlobCheck(iDb, pCExpr, 0);
 #endif /* defined(SQLITE_BUILDING_FOR_COMDB2) */
       pIndex->bHasExpr = 1;
     }else{
@@ -4025,6 +4058,9 @@ void sqlite3CreateIndex(
         pIndex->uniqNotNull = 0;
       }
       pIndex->aiColumn[i] = (i16)j;
+#if defined(SQLITE_BUILDING_FOR_COMDB2)
+      comdb2IdxBlobCheck(iDb, pCExpr, comdb2Datacopy);
+#endif /* defined(SQLITE_BUILDING_FOR_COMDB2) */
     }
     zColl = 0;
     if( pListItem->pExpr->op==TK_COLLATE ){

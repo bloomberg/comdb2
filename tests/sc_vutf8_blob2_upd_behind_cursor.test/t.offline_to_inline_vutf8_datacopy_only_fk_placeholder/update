@@ -1,0 +1,6 @@
+UPDATE t1 SET deleted = x'01'
+set transaction read committed
+BEGIN
+UPDATE t1 SET deleted = x'00' WHERE b < 3
+UPDATE t1 SET s = 'z' WHERE b < 3
+COMMIT

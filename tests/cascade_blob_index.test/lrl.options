@@ -1,0 +1,2 @@
+# a new master re-reads its schema late: the cascades right after the swing must not need it
+debug_new_master_reparse_delay_ms 60000

@@ -1,0 +1,4 @@
+(a=1, b=1, s='z', deleted=x'00', txt='Model,BAM12')
+(a=1, b=2, s='z', deleted=x'00', txt=NULL)
+(a=1, b=3, s='s1', deleted=x'01', txt='')
+(a=1, b=4, s='s2', deleted=x'01', txt='xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx')

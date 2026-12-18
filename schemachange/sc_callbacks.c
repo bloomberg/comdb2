@@ -295,7 +295,7 @@ int live_sc_post_update_delayed_key_adds(struct ireq *iq, void *trans, unsigned 
 
     blob_status_t oldblobs[MAXBLOBS] = {{0}};
     blob_buffer_t add_blobs_buf[MAXBLOBS] = {{0}};
-    if (iq->usedb->sc_to->ix_blob) {
+    if (dbtable_ix_needs_blobs(iq->usedb->sc_to)) {
         rc =
             save_old_blobs(iq, trans, ".ONDISK", od_dta, 2, newgenid, oldblobs);
         if (rc) {

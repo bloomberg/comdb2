@@ -1,0 +1,3 @@
+Same as t.offline_to_inline_vutf8_datacopy_fk_placeholder without the partial
+index, so the schema change skips its sqlite syntax check.  Converting the rows
+still needs the vutf8 value to build the new datacopy.

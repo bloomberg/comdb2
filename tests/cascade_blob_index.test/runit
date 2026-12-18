@@ -1,0 +1,132 @@
+#!/usr/bin/env bash
+bash -n "$0" || exit 1
+source ${TESTSROOTDIR}/tools/runit_common.sh
+source ${TESTSROOTDIR}/tools/cluster_utils.sh
+
+# A cascaded delete forms the child's index keys on the master.  When an index reads a vutf8 column whose
+# value is stored outside the row, the master must load it first, also after a restart or a master swing.
+
+dbnm=$1
+# All sql goes to the first master, so in a cluster the node that takes over from it never runs any
+master=$(get_master)
+master=${master:-$(hostname)}
+sql() { cdb2sql --tabs ${CDB2_OPTIONS} --host $master $dbnm "$1"; }
+
+sql 'create table p {schema{int id} keys{"PK" = id}}' > /dev/null || failexit "create p"
+sql 'create table c {
+    schema{int id int pid vutf8 j[20]}
+    keys{
+        "CK" = id
+        dup "FK" = pid
+        dup "EX" = <DESCEND>(cstring[10])"json_extract(j, '"'"'$.t'"'"')"
+        dup "PART" = id {where json_extract(j, '"'"'$.t'"'"') = '"'"'b'"'"'}
+    }
+    constraints{"FK" -> <"p":"PK"> on delete cascade}}' > /dev/null || failexit "create c"
+# Only a partial index: a wrong key here leaves a stale index entry instead of failing the delete
+sql 'create table c2 {
+    schema{int id int pid vutf8 j[20]}
+    keys{
+        "CK" = id
+        dup "FK" = pid
+        dup "PART" = id {where json_extract(j, '"'"'$.t'"'"') = '"'"'b'"'"'}
+    }
+    constraints{"FK" -> <"p":"PK"> on delete cascade}}' > /dev/null || failexit "create c2"
+# An expression key that is only a column name: sqlite sees a plain column, but the key reads the blob
+sql 'create table c3 {
+    schema{int id int pid vutf8 j[20]}
+    keys{
+        "CK" = id
+        dup "FK" = pid
+        dup "PFX" = (cstring[64])"j"
+    }
+    constraints{"FK" -> <"p":"PK"> on delete cascade}}' > /dev/null || failexit "create c3"
+
+# Short values sit in the row; long ones (over 19 bytes) are stored outside it
+pad='"pad":"xxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"'
+sql "insert into p select value from generate_series(1, 4) union values(6)" > /dev/null || failexit "insert p"
+sql "insert into c values(1, 1, '{\"t\":\"a\"}'), (2, 2, '{\"t\":\"b\",$pad}'), (3, 3, '{\"t\":\"b\",$pad}'), (4, 4, '{\"t\":\"a\",$pad}')" > /dev/null || failexit "insert c"
+sql "insert into c2 values(6, 6, '{\"t\":\"b\",$pad}')" > /dev/null || failexit "insert c2"
+sql "insert into p values(8)" > /dev/null || failexit "insert p 8"
+sql "insert into c3 values(8, 8, '{\"t\":\"b\",$pad}')" > /dev/null || failexit "insert c3"
+
+sql "delete from p where id = 1" || failexit "cascade of an inline value failed before the restart"
+sql "delete from p where id = 2" || failexit "cascade of a long value failed before the restart"
+
+# The master that ran the CREATE has the right flags in memory.  A restarted master must rebuild them; in a
+# cluster a replicant takes over that applied the CREATE but has run no sql since, and re-reads its schema
+# only after these deletes (lrl.options)
+sql 'exec procedure sys.cmd.send("bdb checkpoint")' > /dev/null # a single node must not lose these writes
+kill_restart_node $master 1
+for i in $(seq 1 60); do
+    sql 'exec procedure sys.cmd.send("bdb cluster")' 2> /dev/null | grep -q MASTER && break
+    sleep 1
+done
+echo "master was $master, now $(sql 'exec procedure sys.cmd.send("bdb cluster")' | grep MASTER | cut -f1 -d:)"
+
+SECONDS=0
+sql "delete from p where id = 6" || failexit "cascade into a partial index failed after the restart"
+(( SECONDS < 5 )) || failexit "the first delete after the restart took ${SECONDS}s"
+# Let the current master parse c3 now, instead of loading blobs for every table until its delayed reparse
+cdb2sql ${CDB2_OPTIONS} --host $(m=$(get_master); echo ${m:-$master}) $dbnm "select count(*) from c3" > /dev/null || failexit "select c3"
+sql "delete from p where id = 8" || failexit "cascade through a column-only expression key failed after the restart"
+sql "delete from p where id = 3" || failexit "cascade of a long value failed after the restart"
+sql "delete from p where id = 4" || failexit "cascade of a long value failed after the restart"
+
+n=$(sql "select (select count(*) from c) + (select count(*) from c2)")
+[[ "$n" == "0" ]] || failexit "expected the cascades to empty c and c2, got $n rows"
+do_verify c
+do_verify c2
+do_verify c3
+
+# A TRUNCATE rebuilds c on the master, which must keep the flag.  In a cluster send it all to a replicant, so
+# no client sql re-reads the schema on the master
+rep=$(get_master)
+rep=${rep:-$master}
+for n in $CLUSTER; do [[ "$n" != "$rep" ]] && rep=$n && break; done
+rsql() { cdb2sql --tabs ${CDB2_OPTIONS} --host $rep $dbnm "$1"; }
+rsql "truncate table c" > /dev/null || failexit "truncate c"
+rsql "insert into p values(5)" > /dev/null || failexit "insert p after truncate"
+rsql "insert into c values(5, 5, '{\"t\":\"b\",$pad}')" > /dev/null || failexit "insert c after truncate"
+rsql "delete from p where id = 5" || failexit "cascade of a long value failed after a truncate"
+n=$(rsql "select count(*) from c")
+[[ "$n" == "0" ]] || failexit "expected the cascade after the truncate to empty c, got $n rows"
+do_verify c
+
+# Smoke check: TRUNCATEs whose syntax check fails (forced cursor failures on the current master) back out
+# cleanly, and cascades still work afterwards
+m=$(get_master)
+m=${m:-$master}
+msql() { cdb2sql --tabs ${CDB2_OPTIONS} --host $m $dbnm "$1"; }
+msql "put tunable random_get_curtran_failures '2'" > /dev/null
+for i in $(seq 1 20); do msql "truncate table c" > /dev/null 2>&1; done
+for i in $(seq 1 20); do msql "put tunable random_get_curtran_failures '0'" > /dev/null 2>&1 && break; done
+msql "insert into p values(7)" > /dev/null || failexit "insert p after failed truncates"
+msql "insert into c values(7, 7, '{\"t\":\"b\",$pad}')" > /dev/null || failexit "insert c after failed truncates"
+msql "delete from p where id = 7" || failexit "cascade failed after failed truncates"
+n=$(msql "select count(*) from c")
+[[ "$n" == "0" ]] || failexit "expected the cascade after failed truncates to empty c, got $n rows"
+do_verify c
+
+# A datacopy index copies the row, never a blob, so writes to a table whose only such index is datacopy must not
+# read old blobs on the master
+msql 'create table d {schema{int id vutf8 j[20]} keys{datacopy "DK" = id}}' > /dev/null || failexit "create d"
+msql "insert into d values(1, '{$pad}'), (2, '{$pad}')" > /dev/null || failexit "insert d"
+msql "select count(*) from d" > /dev/null # the master parses d's indexes
+if [[ -n "$CLUSTER" ]]; then mlog=${TESTDIR}/logs/${dbnm}.${m}.db; else mlog=${TESTDIR}/logs/${dbnm}.db; fi
+[[ -f $mlog ]] || failexit "no master log $mlog"
+before=$(grep -c "FIND OLD BLOBS" $mlog)
+msql 'exec procedure sys.cmd.send("debg 30")' > /dev/null
+msql "update d set id = 3 where id = 1" > /dev/null || failexit "update d"
+msql "delete from d where id = 2" > /dev/null || failexit "delete d"
+sleep 1
+mid=$(grep -c "FIND OLD BLOBS" $mlog)
+# Control: c's expression index reads j, so this update must read old blobs and print the trace
+msql "insert into p values(9)" > /dev/null || failexit "insert p 9"
+msql "insert into c values(9, 9, '{\"t\":\"a\",$pad}')" > /dev/null || failexit "insert c 9"
+msql "update c set id = 10 where id = 9" > /dev/null || failexit "update c"
+msql 'exec procedure sys.cmd.send("debg 0")' > /dev/null
+sleep 1
+after=$(grep -c "FIND OLD BLOBS" $mlog)
+(( after > mid )) || failexit "no FIND OLD BLOBS trace in $mlog for the control update: this check sees nothing"
+(( mid == before )) || failexit "a write to a datacopy-only table read old blobs on the master ($before -> $mid)"
+echo "Success"

@@ -20,7 +20,6 @@
 extern int gbl_strict_dbl_quotes;
 int sqlite3IsComdb2Rowid(Table *pTab, const char *);
 int sqlite3IsComdb2RowTimestamp(Table *pTab, const char *);
-int is_comdb2_index_blob(const char *dbname, int icol);
 #endif /* defined(SQLITE_BUILDING_FOR_COMDB2) */
 
 /*
@@ -424,14 +423,6 @@ static int lookupName(
        cnt = 1;
        pExpr->iColumn = -3;
        pExpr->affinity = SQLITE_AFF_TEXT;
-    }
-
-    /* Check if a partial index or an expression index contains blob fields. */
-    if( (pNC->ncFlags & (NC_PartIdx|NC_IdxExpr))!=0
-     && pExpr->y.pTab
-     && pExpr->iColumn>=0
-    ){
-      is_comdb2_index_blob(pExpr->y.pTab->zName, pExpr->iColumn);
     }
 #endif /* defined(SQLITE_BUILDING_FOR_COMDB2) */
 

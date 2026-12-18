@@ -365,7 +365,7 @@ retry:
         goto done;
     }
 
-    if (db->ix_blob) {
+    if (dbtable_ix_needs_blobs(db)) {
         rc = save_old_blobs(&iq, tran, ".ONDISK", od_dta, 2, genid, &oldblobs);
         if (rc == RC_INTERNAL_RETRY)
             goto deadlock;
