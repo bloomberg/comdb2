@@ -1,0 +1,15 @@
+Autoanalyze of a table partitioned with ALTER TABLE ... PARTITIONED BY MANUAL.
+
+The original table stays on as shard 0 under its own name (the partition's
+name) with a "$0_..." sql alias, and analyze writes its sqlite_stat1 rows under
+the alias.  Autoanalyze used to look the row count up under the real name, find
+nothing, treat the table as having 1 row, and analyze the whole partition on
+every chk_aa_time check for as long as shard 0 took writes.
+
+Checks that a steady trickle of inserts well below aa_min_percent does not
+trigger autoanalyze, and that crossing aa_min_percent triggers exactly one
+autoanalyze, of the shard (by its alias) rather than the whole partition.
+
+It then restarts the db and checks that shard 0 comes back with the counter
+that analyze reset: the reset used to be saved to llmeta under the alias,
+while the counters are loaded and saved under the real table name.

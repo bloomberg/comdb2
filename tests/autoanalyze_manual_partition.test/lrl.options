@@ -1,0 +1,11 @@
+setattr autoanalyze 1
+setattr chk_aa_time 3
+# keep the ops/time trigger out of the way; only the percent trigger can fire
+setattr min_aa_ops 1000000
+setattr min_aa_time 3600
+setattr aa_min_percent 20
+setattr aa_min_percent_jitter 300
+setattr aa_count_upd 0
+setattr aa_llmeta_save_freq 1
+# fold write counts into the autoanalyze counters every second
+do reql diffstat 1

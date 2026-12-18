@@ -70,14 +70,16 @@ void reset_aa_counter(char *tblname)
     XCHANGE64(tbl->aa_needs_analyze_time, 0);
 
     if (save_freq > 0 && thedb->master == gbl_myhostname) {
-        // save updated counter
+        /* save updated counter; tblname may be the sql alias of a partition
+         * shard, but the counters are loaded and saved under the real table
+         * name */
         const char *str = "0";
-        bdb_set_table_parameter(NULL, tblname, aa_counter_str, str);
+        bdb_set_table_parameter(NULL, tbl->tablename, aa_counter_str, str);
 
         char epoch[30] = {0};
         sprintf(epoch, "%lld", (long long)tbl->aa_lastepoch);
-        bdb_set_table_parameter(NULL, tblname, aa_lastepoch_str, epoch);
-        bdb_set_table_parameter(NULL, tblname, aa_needs_analyze_time_str, str);
+        bdb_set_table_parameter(NULL, tbl->tablename, aa_lastepoch_str, epoch);
+        bdb_set_table_parameter(NULL, tbl->tablename, aa_needs_analyze_time_str, str);
     }
 
     BDB_RELLOCK();
@@ -242,8 +244,11 @@ static long long get_num_rows_from_stat1(struct dbtable *tbldb)
     /* Get the name for this index. */
     strcpy(ix_txt, s->sqlitetag);
 
-    /* create a stat1 record */
-    rc = stat1_ondisk_record(&iq, tbldb->tablename, ix_txt, NULL, (void **)&rec);
+    /* create a stat1 record; sqlite (and thus analyze) knows a time
+     * partition shard by its alias, so its stat1 rows are keyed on the
+     * alias, not on the real table name (see create_sqlmaster_record) */
+    char *stat1_tblname = tbldb->sqlaliasname ? tbldb->sqlaliasname : tbldb->tablename;
+    rc = stat1_ondisk_record(&iq, stat1_tblname, ix_txt, NULL, (void **)&rec);
     if (rc != 0) {
         logmsg(LOGMSG_ERROR,
                "%s: couldn't create ondisk record for sqlite_stat1\n",
@@ -470,8 +475,12 @@ void *auto_analyze_main(void *unused)
                 auto_analyze_running = 1; // will be reset by
                                              // auto_analyze_table()
                 pthread_t analyze;
-                // will be freed in auto_analyze_table()
-                char *tblname = strdup(tbl->tablename);
+                /* Analyze just this shard: a truncate-rollout partition keeps
+                 * the original table as a shard under the partition's name,
+                 * and analyze resolves that name to the whole partition.
+                 * The alias resolves back to this table in reset_aa_counter().
+                 * Will be freed in auto_analyze_table(). */
+                char *tblname = strdup(tbl->sqlaliasname ? tbl->sqlaliasname : tbl->tablename);
                 Pthread_create(&analyze, &gbl_pthread_attr_detached, auto_analyze_table, tblname);
             }
         } else if (save_freq > 0 && (call_counter % save_freq) == 0) {
