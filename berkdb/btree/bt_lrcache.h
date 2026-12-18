@@ -38,6 +38,7 @@ enum {
 	LRC_MERGE,	/* parent pages copied in */
 	LRC_EVICT,	/* cached parents evicted to make room */
 	LRC_NOBUDGET,	/* a file wanted more than the budget had left */
+	LRC_LOWMEM,	/* no new block: the process was near its memory limit */
 	LRC_NCOUNTERS
 };
 

@@ -10,15 +10,20 @@
 #include "dbinc/mp.h"
 #include <btree/bt_lrcache.h>
 
+#include <fcntl.h>
 #include <pthread.h>
 #include <stdint.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/resource.h>
+#include <time.h>
+#include <unistd.h>
 
 #include <comdb2_atomic.h>
 #include <logmsg.h>
 
-int gbl_leaf_range_cache = 0;
+int gbl_leaf_range_cache = 1;
 int gbl_leaf_range_cache_slots = 0;
 int gbl_leaf_range_cache_mb = 0;
 int gbl_leaf_range_cache_test_delay_us = 0;
@@ -28,6 +33,9 @@ __thread uint64_t lrc_cnt[LRC_NCOUNTERS];	/* this thread's counts */
 static uint64_t lrc_total[LRC_NCOUNTERS];	/* all threads', see lrc_flush */
 static uint64_t lrc_used;	/* budget units reserved by all files */
 static uint64_t lrc_pool_bytes;	/* the buffer pool's configured size */
+static uint64_t lrc_as_limit;	/* RLIMIT_AS in bytes, 0 if none */
+static uint64_t lrc_vm_bytes;	/* VmSize when last read */
+static uint64_t lrc_vm_time;	/* when lrc_vm_bytes was read */
 static uint64_t lrc_nblk[2];	/* blocks of all files, by encoding */
 static __thread uint32_t lrc_rnd = 2463534242u;	/* lrc_random's state */
 
@@ -69,12 +77,18 @@ static __thread uint32_t lrc_rnd = 2463534242u;	/* lrc_random's state */
  *
  * All files together hold at most leaf_range_cache_mb of memory, counted in
  * 12-byte units (lrc_units: each allocation's size and the allocator's cost
- * for it), or by default one unit per 256 bytes of buffer pool, that is about
- * 5% of the pool's size. It is allocated on top of the pool: an entry is
- * worth having even when its leaf is not in the pool, as it saves the walk
- * through the internal pages. To cache every leaf of a table, the budget
- * needs about 8.5 bytes per 4 KB data page of all its stripes, about 0.21% of
- * their size.
+ * for it). It is allocated on top of the buffer pool: an entry is worth
+ * having even when its leaf is not in the pool, as it saves the walk through
+ * the internal pages. To cache every leaf of a table, the budget needs about
+ * 8.5 bytes per 4 KB data page of all its stripes, about 0.21% of their size.
+ *
+ * By default (leaf_range_cache_mb 0) the budget is 1/64 of the pool, enough
+ * to cache every leaf the pool can hold when a few dozen of each parent's
+ * children are in it, but at most 1/8 of the address space the process may
+ * use beyond the pool (RLIMIT_AS).
+ * Also, no file takes a new block while the process is within a quarter of
+ * that space, at least 1 GB, of its limit (lrc_lowmem); files then reuse
+ * their blocks.
  */
 #define LRC_NONE 0		/* top entry: no block, not cached */
 
@@ -263,16 +277,29 @@ lrc_random(void)
 	return (lrc_rnd);
 }
 
+/* Address space the process may use beyond the pool; 0 if not limited. */
+static uint64_t
+lrc_as_room(void)
+{
+	uint64_t as = ATOMIC_LOAD64(lrc_as_limit);
+	uint64_t pool = ATOMIC_LOAD64(lrc_pool_bytes);
+
+	if (as == 0)
+		return (0);
+	return (as > pool ? as - pool : 1);
+}
+
 /*
- * Budget units all files may reserve together: leaf_range_cache_mb, or by
- * default one unit (12 bytes) per 256 bytes of buffer pool. Computed on each
- * use, as the setting can change at run time. *src, if not NULL, says which
- * applied.
+ * Budget units all files may reserve together: leaf_range_cache_mb if above
+ * 0; if 0, 1/64 of the buffer pool, but at most 1/8 of the address space
+ * beyond it; below 0, no limit. Computed on each use, as the setting can
+ * change at run time. *src, if not NULL, says which applied.
  */
 static uint64_t
 lrc_budget_src(const char **src)
 {
 	int mb = gbl_leaf_range_cache_mb;
+	uint64_t b, room;
 
 	if (mb > 0) {
 		if (src)
@@ -280,9 +307,67 @@ lrc_budget_src(const char **src)
 		return ((uint64_t)mb * 1048576 /
 		    (sizeof(uint64_t) + sizeof(uint32_t)));
 	}
+	if (mb < 0) {
+		if (src)
+			*src = "unlimited";
+		return (UINT64_MAX);
+	}
 	if (src)
-		*src = "pool";
-	return (ATOMIC_LOAD64(lrc_pool_bytes) / 256);
+		*src = "auto";
+	b = ATOMIC_LOAD64(lrc_pool_bytes) / 64;
+	if ((room = lrc_as_room()) != 0 && room / 8 < b)
+		b = room / 8;
+	return (b / (sizeof(uint64_t) + sizeof(uint32_t)));
+}
+
+/*
+ * The process's virtual size (what RLIMIT_AS limits), read from /proc by one
+ * thread at most once a second; others meanwhile get the last value read. 0
+ * if it can't be read.
+ */
+static uint64_t
+lrc_vm_size(void)
+{
+	uint64_t now = (uint64_t)time(NULL);
+	uint64_t vm = ATOMIC_LOAD64(lrc_vm_bytes);
+#ifdef __linux__
+	uint64_t last = ATOMIC_LOAD64(lrc_vm_time);
+	char buf[64];
+	unsigned long long pages;
+	ssize_t len;
+	int fd;
+
+	if (last == now || !CAS64(lrc_vm_time, last, now))
+		return (vm);
+	vm = 0;
+	if ((fd = open("/proc/self/statm", O_RDONLY | O_CLOEXEC)) >= 0) {
+		if ((len = read(fd, buf, sizeof(buf) - 1)) > 0) {
+			buf[len] = '\0';
+			if (sscanf(buf, "%llu", &pages) == 1)
+				vm = (uint64_t)pages * (uint64_t)sysconf(_SC_PAGESIZE);
+		}
+		close(fd);
+	}
+	ATOMIC_STORE64_REL(lrc_vm_bytes, vm);
+#endif
+	(void)now;
+	return (vm);
+}
+
+/*
+ * Whether the process is within a quarter of the address space beyond the
+ * pool, at least 1 GB, of RLIMIT_AS: then no file takes a new block. Not
+ * without a limit, or where the virtual size can't be read.
+ */
+static int
+lrc_lowmem(void)
+{
+	uint64_t as = ATOMIC_LOAD64(lrc_as_limit), room, keep, vm;
+
+	if ((room = lrc_as_room()) == 0 || (vm = lrc_vm_size()) == 0)
+		return (0);
+	keep = room / 4 > 1073741824 ? room / 4 : 1073741824;
+	return (vm >= as || as - vm < keep);
 }
 
 static uint64_t
@@ -376,10 +461,20 @@ lrc_file_get(DB *dbp)
 
 	if ((f = lrc_file(dbp)) != NULL)
 		return (f);
-	if (ATOMIC_LOAD64(lrc_pool_bytes) == 0)
+	if (ATOMIC_LOAD64(lrc_pool_bytes) == 0) {
+		struct rlimit rl;
+
+		if (getrlimit(RLIMIT_AS, &rl) == 0 &&
+		    rl.rlim_cur != RLIM_INFINITY)
+			ATOMIC_STORE64_REL(lrc_as_limit, (uint64_t)rl.rlim_cur);
 		ATOMIC_STORE64_REL(lrc_pool_bytes,
 		    (uint64_t)dbp->dbenv->mp_gbytes * 1073741824 +
 		    dbp->dbenv->mp_bytes);
+	}
+	if (lrc_lowmem()) {
+		lrc_count(LRC_LOWMEM);
+		return (NULL);
+	}
 	units = lrc_top_units(cap) + lrc_units(sizeof(*f));
 	if (!lrc_reserve(dbp, NULL, units)) {
 		lrc_count(LRC_NOBUDGET);
@@ -768,7 +863,8 @@ lrc_compact(struct lrc_top *t, uint32_t n)
  * LRC_NONE entry each (at most one between two cached parents once
  * compacted), so compacting always makes room. t holds n entries. A replaced
  * top array stays allocated, so the new one is reserved whole. Returns 1 with
- * the block in *bp, 0 if it doesn't fit, -1 if allocating failed.
+ * the block in *bp, 0 if it doesn't fit, -1 if allocating failed or the
+ * process is near its memory limit (try again on the next new parent).
  */
 static int
 lrc_blk_new(DB *dbp, struct lrc_file *f, struct lrc_top *t, uint32_t n,
@@ -781,6 +877,10 @@ lrc_blk_new(DB *dbp, struct lrc_file *f, struct lrc_top *t, uint32_t n,
 	if (gbl_leaf_range_cache_slots > 0 &&
 	    f->nslots + f->cap[cls] > (uint64_t)gbl_leaf_range_cache_slots)
 		return (0);
+	if (lrc_lowmem()) {
+		lrc_count(LRC_LOWMEM);
+		return (-1);
+	}
 	for (tcap = t->cap; tcap < 2 * ((uint64_t)f->nblk + 1) + 4;)
 		tcap *= 2;
 	if (tcap > UINT32_MAX)
@@ -1002,8 +1102,8 @@ out:
 }
 
 /*
- * 'stat lrcache': memory in use and the budget (in 12-byte units), blocks by
- * encoding, counters.
+ * 'stat lrcache': memory in use and the budget (in 12-byte units, 0 for no
+ * limit), the pool and the address space limit, blocks by encoding, counters.
  */
 void
 lrc_print_stats(void)
@@ -1020,12 +1120,22 @@ lrc_print_stats(void)
 	logmsg(LOGMSG_USER, "leaf_range_cache: %s, %llu units (%llu KB) "
 	    "allocated\n", gbl_leaf_range_cache ? "on" : "off",
 	    (unsigned long long)used, (unsigned long long)used * esz / 1024);
-	/* The pool's share is 0 before the first file is cached. */
-	logmsg(LOGMSG_USER, "  %-10s %llu units (%llu KB, %s)\n", "budget",
-	    (unsigned long long)budget, (unsigned long long)budget * esz / 1024,
-	    src);
+	/* The automatic budget is 0 before the first file is cached. */
+	if (budget == UINT64_MAX)
+		logmsg(LOGMSG_USER, "  %-10s 0 (no limit)\n", "budget");
+	else
+		logmsg(LOGMSG_USER, "  %-10s %llu units (%llu KB, %s)\n",
+		    "budget", (unsigned long long)budget,
+		    (unsigned long long)budget * esz / 1024, src);
+	logmsg(LOGMSG_USER, "  %-10s %llu MB\n", "pool",
+	    (unsigned long long)(ATOMIC_LOAD64(lrc_pool_bytes) >> 20));
+	logmsg(LOGMSG_USER, "  %-10s %llu MB (0: none), virtual size %llu MB\n",
+	    "aslimit", (unsigned long long)(ATOMIC_LOAD64(lrc_as_limit) >> 20),
+	    (unsigned long long)(lrc_vm_size() >> 20));
 	logmsg(LOGMSG_USER, "  %-10s %llu\n", "nobudget",
 	    (unsigned long long)ATOMIC_LOAD64(lrc_total[LRC_NOBUDGET]));
+	logmsg(LOGMSG_USER, "  %-10s %llu\n", "lowmem",
+	    (unsigned long long)ATOMIC_LOAD64(lrc_total[LRC_LOWMEM]));
 	logmsg(LOGMSG_USER, "  %-10s %llu (%llu with 32-bit offsets)\n",
 	    "blocks", (unsigned long long)(ATOMIC_LOAD64(lrc_nblk[LRC_FULL64]) +
 	    ATOMIC_LOAD64(lrc_nblk[LRC_D32])),

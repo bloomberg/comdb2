@@ -319,6 +319,31 @@ slots=$(query "select value from comdb2_tunables where name = 'leaf_range_cache_
 evictions=$(( $(count evictions) - evictions0 ))
 count budget >/dev/null
 count nobudget >/dev/null
+count lowmem >/dev/null
+
+# leaf_range_cache_mb 0 sizes the budget from the pool (and the address space
+# limit, if any); below 0 lifts the limit. Checked and restored on each node.
+budget_line()
+{
+    node_stat "$1" | awk '$1 == "budget" {$1 = ""; print; exit}'
+}
+nodes=("")
+[[ -n ${CLUSTER:-} ]] && read -r -a nodes <<< "$CLUSTER"
+for node in "${nodes[@]}"; do
+    host=()
+    [[ -n $node ]] && host=(--host "$node")
+    # 0 until a file is cached: the pool's size is read then.
+    b=$(budget_line "$node")
+    [[ $b =~ ^\ ([0-9]+)\ units\ .*,\ auto\)$ ]] || fail "node '$node': leaf_range_cache_mb 0 but budget '$b'"
+    [[ $enabled == off ]] || (( BASH_REMATCH[1] > 0 )) || fail "node '$node': cache on but budget '$b'"
+    "$sql" "${sql_options[@]}" "$dbname" "${host[@]:-default}" "put tunable leaf_range_cache_mb -1" >/dev/null
+    b=$(budget_line "$node")
+    [[ $b == " 0 (no limit)" ]] || fail "node '$node': leaf_range_cache_mb -1 but budget '$b'"
+    "$sql" "${sql_options[@]}" "$dbname" "${host[@]:-default}" "put tunable leaf_range_cache_mb 0" >/dev/null
+    b=$(budget_line "$node")
+    [[ $b =~ ,\ auto\)$ ]] || fail "node '$node': leaf_range_cache_mb back to 0 but budget '$b'"
+done
+
 if [[ $enabled == on ]]; then
     (( direct > 0 )) || fail "cache on but no direct leaf hits"
     (( merges > 0 )) || fail "cache on but no parent pages copied"

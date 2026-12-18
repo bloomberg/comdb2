@@ -710,7 +710,7 @@ REGISTER_TUNABLE("init_with_bthash", NULL, TUNABLE_INTEGER,
                  NULL);
 REGISTER_TUNABLE("leaf_range_cache",
                  "Cache of data B-tree leaf pages by genid range, for exact "
-                 "genid reads. (Default: off)",
+                 "genid reads. (Default: on)",
                  TUNABLE_BOOLEAN, &gbl_leaf_range_cache, EXPERIMENTAL, NULL, NULL, NULL, NULL);
 REGISTER_TUNABLE("leaf_range_cache_slots",
                  "Most leaf slots one data file's leaf range cache may "
@@ -720,10 +720,11 @@ REGISTER_TUNABLE("leaf_range_cache_slots",
                  TUNABLE_INTEGER, &gbl_leaf_range_cache_slots, READONLY | EXPERIMENTAL, NULL, NULL, NULL, NULL);
 REGISTER_TUNABLE("leaf_range_cache_mb",
                  "Most memory, in MB, all data files' leaf range caches may "
-                 "allocate together; caching every leaf takes about 0.21% of "
-                 "the data files' size. 0: 12 bytes per 256 bytes of buffer "
-                 "pool. (Default: 0)",
-                 TUNABLE_INTEGER, &gbl_leaf_range_cache_mb, EXPERIMENTAL, NULL, NULL, NULL, NULL);
+                 "allocate together; 0: 1/64 of the buffer pool, at most 1/8 of "
+                 "the address space limit beyond the pool; below 0: no limit. "
+                 "Caching every leaf takes about 0.21% of the data files' size. "
+                 "(Default: 0)",
+                 TUNABLE_INTEGER, &gbl_leaf_range_cache_mb, EXPERIMENTAL | SIGNED, NULL, NULL, NULL, NULL);
 REGISTER_TUNABLE("leaf_range_cache_test_delay_us",
                  "Pause between finding a cached leaf and locking it. Testing "
                  "only. (Default: 0)",
