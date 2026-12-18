@@ -684,29 +684,357 @@ static int prepare_and_verify_newdb_record(struct convert_record_data *data,
 int gbl_sc_logbytes_per_second = 4 * (40 * 1024 * 1024); // 4 logs/sec
 
 static pthread_mutex_t sc_bps_lk = PTHREAD_MUTEX_INITIALIZER;
-static pthread_cond_t sc_bps_cd = PTHREAD_COND_INITIALIZER;
+static pthread_cond_t sc_bps_cd;
+static pthread_once_t sc_bps_once = PTHREAD_ONCE_INIT;
 static int64_t sc_bytes_this_second;
-static int sc_current_millisecond;
+static unsigned sc_current_millisecond;
+
+/* Call with sc_bps_lk held. Bytes written past the limit carry into the next
+ * seconds; resetting to 0 let a row bigger than the limit through every second. */
+static void roll_sc_logbytes_window(void)
+{
+    /* comdb2_time_epochms() wraps after ~24.8 days of uptime; unsigned math stays correct across it */
+    unsigned now = comdb2_time_epochms();
+    unsigned secs = (now - sc_current_millisecond) / 1000;
+    if (secs == 0)
+        return;
+    sc_current_millisecond += secs * 1000;
+    if (gbl_sc_logbytes_per_second <= 0) {
+        sc_bytes_this_second = 0;
+        return;
+    }
+    sc_bytes_this_second -= (int64_t)secs * gbl_sc_logbytes_per_second;
+    if (sc_bytes_this_second < 0)
+        sc_bytes_this_second = 0;
+}
+
+static void sc_bps_wake(void)
+{
+    pthread_cond_broadcast(&sc_bps_cd);
+}
+
+static void sc_bps_init(void)
+{
+    pthread_condattr_t attr;
+    pthread_condattr_init(&attr);
+#ifndef __APPLE__
+    pthread_condattr_setclock(&attr, CLOCK_MONOTONIC);
+#endif
+    pthread_cond_init(&sc_bps_cd, &attr);
+    pthread_condattr_destroy(&attr);
+    net_set_wr_relief_hook(sc_bps_wake);
+}
+
+/* Call with sc_bps_lk held */
+static void sc_bps_timedwait(int ms)
+{
+    struct timespec ts;
+#ifdef __APPLE__
+    clock_gettime(CLOCK_REALTIME, &ts);
+#else
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+#endif
+    ts.tv_sec += ms / 1000;
+    ts.tv_nsec += (ms % 1000) * 1000000L;
+    if (ts.tv_nsec >= 1000000000) {
+        ts.tv_sec++;
+        ts.tv_nsec -= 1000000000;
+    }
+    pthread_cond_timedwait(&sc_bps_cd, &sc_bps_lk, &ts);
+}
+
+int gbl_sc_net_backpressure = 0;
+int gbl_sc_net_backpressure_lag_mb = 64;
+int gbl_sc_net_backpressure_cooldown_secs = 10;
+int64_t gbl_sc_bp_reserved_bytes;
+static int64_t sc_inflight_bytes;
+int64_t gbl_sc_bp_waits;
+int64_t gbl_sc_bp_wait_ms;
+int64_t gbl_sc_bp_bypasses;
+int64_t gbl_sc_bp_armed;
+int64_t gbl_sc_bp_arms;
+int64_t gbl_sc_bp_armed_ms;
+
+static struct sc_bp_peer {
+    struct interned_string *host;
+    int64_t last_sent;
+    int last_progress;
+    int last_check;
+    int bypassed;
+    int drops_seen;
+    unsigned last_drops;
+} sc_bp_peers[REPMAX];
+static size_t sc_bp_wr_max;
+static int sc_bp_any_bypassed;
+static int sc_bp_last_eval;
+static int sc_bp_last_signal;
+static int sc_bp_armed_at; /* last time armed time was added to gbl_sc_bp_armed_ms */
+static int sc_bp_armed_since;
+
+static struct sc_bp_peer *sc_bp_peer(struct interned_string *host)
+{
+    for (int i = 0; i < REPMAX; ++i) {
+        if (sc_bp_peers[i].host == host)
+            return &sc_bp_peers[i];
+        if (sc_bp_peers[i].host == NULL) {
+            sc_bp_peers[i].host = host;
+            return &sc_bp_peers[i];
+        }
+    }
+    return NULL;
+}
+
+/* Call with sc_bps_lk held */
+static int sc_bp_unbypass(struct sc_bp_peer *p, int64_t pending)
+{
+    if (!p->bypassed || pending > (int64_t)(sc_bp_wr_max / 4))
+        return 0;
+    p->bypassed = 0;
+    logmsg(LOGMSG_WARN, "schema change back-pressure: %s write buffer drained, waiting on it again\n", p->host->str);
+    return 1;
+}
+
+/* Call with sc_bps_lk held */
+static void sc_bp_set_armed(int armed, const char *host, const char *why)
+{
+    int now = comdb2_time_epochms();
+    if (armed == gbl_sc_bp_armed)
+        return;
+    if (armed) {
+        gbl_sc_bp_arms++;
+        sc_bp_armed_at = sc_bp_armed_since = now;
+        logmsg(LOGMSG_USER, "schema change back-pressure: armed (%s%s%s)\n", host ? host : "", host ? ": " : "", why);
+    } else {
+        gbl_sc_bp_armed_ms += now - sc_bp_armed_at;
+        logmsg(LOGMSG_USER, "schema change back-pressure: disarmed (%s), armed for %d ms\n", why,
+               now - sc_bp_armed_since);
+    }
+    gbl_sc_bp_armed = armed;
+}
+
+/* Call with sc_bps_lk held. The gate only runs while some replicant is behind:
+ * on a healthy cluster the in-flight cap and oversized-row rule cost SC time
+ * for nothing. A row bigger than half a buffer arms it up front, because it
+ * can overflow a buffer before any lag shows. */
+static int sc_bp_update_armed(int64_t estimate)
+{
+    int now = comdb2_time_epochms();
+    int oversized = sc_bp_wr_max > 0 && estimate > (int64_t)(sc_bp_wr_max / 2);
+    if (!oversized && sc_bp_last_eval != 0 && now - sc_bp_last_eval < 100)
+        return gbl_sc_bp_armed;
+    sc_bp_last_eval = now;
+
+    struct net_wr_pressure peers[REPMAX];
+    int n = bdb_rep_net_pressure(thedb->bdb_env, peers, REPMAX, &sc_bp_wr_max);
+    if (sc_bp_wr_max == 0) {
+        sc_bp_set_armed(0, NULL, "no replicant connections");
+        return 0;
+    }
+    oversized = estimate > (int64_t)(sc_bp_wr_max / 2);
+
+    int armed = gbl_sc_bp_armed;
+    int64_t lag_mark = gbl_sc_net_backpressure_lag_mb > 0 ? (int64_t)gbl_sc_net_backpressure_lag_mb << 20 : 0;
+    if (armed)
+        lag_mark /= 4;
+    int64_t queue_mark = sc_bp_wr_max / (armed ? 4 : 2);
+    const char *why = NULL, *host = NULL;
+
+    if (gbl_sc_net_backpressure_lag_mb <= 0)
+        why = "sc_net_backpressure_lag_mb is 0";
+    else if (oversized)
+        why = "row bigger than half a write buffer";
+    for (int i = 0; i < n; ++i) {
+        struct sc_bp_peer *p;
+        if (peers[i].suppressed || (p = sc_bp_peer(peers[i].host)) == NULL)
+            continue;
+        int new_drops = p->drops_seen && peers[i].drops != p->last_drops;
+        p->drops_seen = 1;
+        p->last_drops = peers[i].drops;
+        sc_bp_unbypass(p, peers[i].pending);
+        if (why || p->bypassed)
+            continue;
+        host = p->host->str;
+        if (peers[i].pending > queue_mark)
+            why = "write buffer congested";
+        else if (new_drops)
+            why = "log records dropped";
+        else if (lag_mark > 0 && peers[i].connected && peers[i].lag_bytes > lag_mark)
+            why = "behind sc_net_backpressure_lag_mb";
+        else
+            host = NULL;
+    }
+
+    if (why) {
+        sc_bp_last_signal = now;
+        sc_bp_set_armed(1, host, why);
+    } else if (armed && now - sc_bp_last_signal >= gbl_sc_net_backpressure_cooldown_secs * 1000) {
+        sc_bp_set_armed(0, NULL, "no replicant behind");
+    }
+    return gbl_sc_bp_armed;
+}
+
+/* Disarms once nothing has kept the gate armed for the cooldown, including
+ * when no schema change is running, so sc_bp_armed doesn't stay stale */
+void sc_bp_expire_armed(void)
+{
+    Pthread_mutex_lock(&sc_bps_lk);
+    if (gbl_sc_bp_armed) {
+        int now = comdb2_time_epochms();
+        if (!gbl_sc_net_backpressure) {
+            sc_bp_set_armed(0, NULL, "sc_net_backpressure off");
+        } else if (now - sc_bp_last_signal >= gbl_sc_net_backpressure_cooldown_secs * 1000) {
+            sc_bp_set_armed(0, NULL, "no replicant behind");
+        } else {
+            gbl_sc_bp_armed_ms += now - sc_bp_armed_at;
+            sc_bp_armed_at = now;
+        }
+    }
+    Pthread_mutex_unlock(&sc_bps_lk);
+}
+
+/* Call with sc_bps_lk held. A row bigger than half a buffer goes alone and
+ * only once every connection has nearly drained, because it can overflow the
+ * buffer while it is being written. A connection that stops draining is left
+ * out until it drops under the low mark again. */
+static int sc_bp_queues_ready(struct convert_record_data *data, int64_t estimate)
+{
+    struct net_wr_pressure peers[REPMAX];
+    int n = bdb_rep_net_pressure(thedb->bdb_env, peers, REPMAX, &sc_bp_wr_max);
+    if (sc_bp_wr_max == 0)
+        return 1;
+    int64_t half = sc_bp_wr_max / 2;
+    int oversized = estimate > half;
+    int now = comdb2_time_epochms();
+    int ready = 1;
+    sc_bp_any_bypassed = 0;
+    for (int i = 0; i < n; ++i) {
+        struct sc_bp_peer *p;
+        if (peers[i].suppressed || (p = sc_bp_peer(peers[i].host)) == NULL)
+            continue;
+        sc_bp_unbypass(p, peers[i].pending);
+        if (p->bypassed) {
+            sc_bp_any_bypassed = 1;
+            continue;
+        }
+        int busy = oversized ? peers[i].pending > (int64_t)(sc_bp_wr_max / 16) : peers[i].congested;
+        if (!busy || now - p->last_check > 1000 || peers[i].bytes_sent != p->last_sent) {
+            p->last_sent = peers[i].bytes_sent;
+            p->last_progress = now;
+        } else if (now - p->last_progress > 10000) {
+            p->bypassed = 1;
+            sc_bp_any_bypassed = 1;
+            gbl_sc_bp_bypasses++;
+            sc_printf(data->s,
+                      "back-pressure: %s write buffer not draining (%" PRId64 " bytes queued), not waiting on it\n",
+                      p->host->str, peers[i].pending);
+            busy = 0;
+        }
+        p->last_check = now;
+        if (busy)
+            ready = 0;
+    }
+    if (oversized)
+        return ready && sc_inflight_bytes == 0;
+    return ready && (sc_inflight_bytes == 0 || sc_inflight_bytes + estimate <= half);
+}
+
+/* Logputs are sent NODROP only while everything reserved fits in half a
+ * buffer on top of the half the gate admits at, so a queue stays near wr_max */
+static void sc_bp_set_nodrop(struct convert_record_data *data)
+{
+    int64_t half = sc_bp_wr_max / 2;
+    bdb_sc_nodrop_logputs = data->bp_bytes > 0 && !sc_bp_any_bypassed && sc_bp_wr_max > 0 && data->bp_bytes <= half &&
+                            sc_inflight_bytes <= half;
+}
+
+static int sc_bp_should_stop(struct convert_record_data *data)
+{
+    return data->s->sc_thd_failed || gbl_sc_abort || data->from->sc_abort ||
+           (data->s->iq && data->s->iq->sc_should_abort) || get_stopsc(__func__, __LINE__) ||
+           !bdb_amimaster(thedb->bdb_env);
+}
+
+/* Waits for the rate limit and for replicant write buffers before the row's
+ * transaction starts, so nothing is held while waiting. The row's size is only
+ * known once its blobs are read inside the transaction, so this admits on the
+ * size of the thread's previous row and sc_bp_reserve() tops it up. */
+static int sc_admit_row(struct convert_record_data *data, int64_t estimate)
+{
+    int rc = 0, waited = 0, bp = 0, start = comdb2_time_epochms();
+    pthread_once(&sc_bps_once, sc_bps_init);
+    Pthread_mutex_lock(&sc_bps_lk);
+    while (1) {
+        if (sc_bp_should_stop(data)) {
+            rc = 1;
+            break;
+        }
+        roll_sc_logbytes_window();
+        int rate_ok = gbl_sc_logbytes_per_second <= 0 || sc_bytes_this_second <= gbl_sc_logbytes_per_second;
+        if (!gbl_sc_net_backpressure)
+            sc_bp_set_armed(0, NULL, "sc_net_backpressure off");
+        bp = gbl_sc_net_backpressure && estimate > 0 && sc_bp_update_armed(estimate);
+        if (rate_ok && (!bp || sc_bp_queues_ready(data, estimate)))
+            break;
+        if (!rate_ok) {
+            sc_bps_timedwait(100);
+            continue;
+        }
+        if (!waited) {
+            waited = 1;
+            gbl_sc_bp_waits++;
+        }
+        sc_bps_timedwait(100);
+    }
+    if (waited)
+        gbl_sc_bp_wait_ms += comdb2_time_epochms() - start;
+    if (rc == 0 && bp && sc_bp_wr_max > 0) {
+        sc_inflight_bytes += estimate;
+        gbl_sc_bp_reserved_bytes = sc_inflight_bytes;
+        data->bp_bytes = estimate;
+        sc_bp_set_nodrop(data);
+    }
+    Pthread_mutex_unlock(&sc_bps_lk);
+    return rc;
+}
+
+static void sc_bp_reserve(struct convert_record_data *data, int64_t estimate)
+{
+    data->bp_estimate = estimate;
+    if (data->bp_bytes == 0 || estimate <= data->bp_bytes)
+        return;
+    Pthread_mutex_lock(&sc_bps_lk);
+    sc_inflight_bytes += estimate - data->bp_bytes;
+    gbl_sc_bp_reserved_bytes = sc_inflight_bytes;
+    data->bp_bytes = estimate;
+    sc_bp_set_nodrop(data);
+    Pthread_mutex_unlock(&sc_bps_lk);
+}
+
+static void sc_net_backpressure_release(struct convert_record_data *data)
+{
+    bdb_sc_nodrop_logputs = 0;
+    if (data->bp_bytes == 0)
+        return;
+    Pthread_mutex_lock(&sc_bps_lk);
+    sc_inflight_bytes -= data->bp_bytes;
+    gbl_sc_bp_reserved_bytes = sc_inflight_bytes;
+    data->bp_bytes = 0;
+    sc_bps_wake();
+    Pthread_mutex_unlock(&sc_bps_lk);
+}
 
 static void throttle_sc_logbytes(int estimate)
 {
     if (gbl_sc_logbytes_per_second == 0)
         return;
 
+    pthread_once(&sc_bps_once, sc_bps_init);
     Pthread_mutex_lock(&sc_bps_lk);
     do
     {
-        int now = comdb2_time_epochms();
-        if (sc_current_millisecond < now - 1000) {
-            sc_current_millisecond = now;
-            sc_bytes_this_second = 0;
-        }
-        if (gbl_sc_logbytes_per_second > 0 && sc_bytes_this_second > gbl_sc_logbytes_per_second) {
-            struct timespec ts;
-            clock_gettime(CLOCK_REALTIME, &ts);
-            ts.tv_sec += 1;
-            pthread_cond_timedwait(&sc_bps_cd, &sc_bps_lk, &ts);
-        }
+        roll_sc_logbytes_window();
+        if (gbl_sc_logbytes_per_second > 0 && sc_bytes_this_second > gbl_sc_logbytes_per_second)
+            sc_bps_timedwait(1000);
     } 
     while ((gbl_sc_logbytes_per_second > 0) && (sc_bytes_this_second > gbl_sc_logbytes_per_second));
     sc_bytes_this_second += estimate;
@@ -716,11 +1044,7 @@ static void throttle_sc_logbytes(int estimate)
 static void increment_sc_logbytes(int64_t bytes)
 {
     Pthread_mutex_lock(&sc_bps_lk);
-    int now = comdb2_time_epochms();
-    if (sc_current_millisecond < now - 1000) {
-        sc_current_millisecond = now;
-        sc_bytes_this_second = 0;
-    }
+    roll_sc_logbytes_window();
     sc_bytes_this_second += bytes;
     Pthread_mutex_unlock(&sc_bps_lk);
 }
@@ -772,8 +1096,9 @@ static int convert_record(struct convert_record_data *data)
         usleep(gbl_altersc_delay_usec);
 
     if (data->trans == NULL) {
+        if (sc_admit_row(data, data->bp_estimate ? data->bp_estimate : data->rec->bufsize))
+            return get_stopsc(__func__, __LINE__) ? 1 : -1;
         /* Schema-change writes are always page-lock, not rowlock */
-        throttle_sc_logbytes(0);
         rc = trans_start_sc_lowpri(&data->iq, &data->trans);
         if (rc) {
             sc_errf(data->s, "Error %d starting transaction\n", rc);
@@ -1118,9 +1443,10 @@ static int convert_record(struct convert_record_data *data)
         for (int i = 0; i != MAXBLOBS; ++i)
             estimate += data->wrblb[i].length;
 
-        /* Estimate how many log bytes this convert thread will write, and throttle if needed.
+        /* Charge an estimate of this row's log bytes to the rate limit.
            We'll adjust it after add_record() when we know the actual number of log bytes. */
-        throttle_sc_logbytes(estimate);
+        sc_bp_reserve(data, estimate);
+        increment_sc_logbytes(estimate);
 
         /* if we want to distribute the data, change the destination table here */
         struct dbtable *tbl = data->iq.usedb;
@@ -1273,6 +1599,7 @@ err:
         rc = trans_commit(&data->iq, data->trans, gbl_myhostname);
     }
     increment_sc_logbytes(data->iq.txnsize - estimate);
+    sc_net_backpressure_release(data);
 
     data->trans = NULL;
 
@@ -1380,6 +1707,7 @@ static void *convert_records_thd(struct convert_record_data *data)
         /* convert_record returns 1 to continue, 0 on completion, < 0 if failed
          */
         rc = convert_record(data);
+        sc_net_backpressure_release(data);
         if (data->cmembers->is_decrease_thrds)
             release_rebuild_thr(&data->cmembers->thrcount);
 
@@ -1446,6 +1774,7 @@ cleanup:
     }
 
 cleanup_no_msg:
+    sc_net_backpressure_release(data);
     convert_record_data_cleanup(data);
     if (data->isThread)
         backend_thread_event(thedb, COMDB2_THR_EVENT_DONE);

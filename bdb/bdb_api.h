@@ -1534,6 +1534,11 @@ int bdb_trans_should_wait(tran_type *trans);
 void bdb_trans_set_nowait(tran_type *trans);
 
 int bdb_get_num_notcoherent(bdb_state_type *bdb_state);
+/* Set by a schema change convert thread while its row is admitted by the
+ * back-pressure gate: its log records are queued instead of dropped */
+extern __thread int bdb_sc_nodrop_logputs;
+/* Per replicant write queue state; suppressed is set for nodes whose live logputs are already throttled */
+int bdb_rep_net_pressure(bdb_state_type *bdb_state, struct net_wr_pressure *peers, int max, size_t *wr_max);
 void bdb_get_notcoherent_list(bdb_state_type *bdb_state,
                               const char *nodes_list[REPMAX], size_t max_nodes,
                               int *num_notcoherent, int *since_epoch);
