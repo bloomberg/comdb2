@@ -1242,6 +1242,9 @@ REGISTER_TUNABLE("version_spfile", NULL, TUNABLE_STRING, &gbl_user_vers_spfile_n
 REGISTER_TUNABLE("timepartitions", NULL, TUNABLE_STRING,
                  &gbl_timepart_file_name, READONLY, NULL, NULL, file_update,
                  NULL);
+REGISTER_TUNABLE("tablesizes_include_timepartitions",
+                 "Report time partitions in comdb2_tablesizes, sized as the sum of their shards (Default: ON)",
+                 TUNABLE_BOOLEAN, &gbl_tablesizes_include_timepartitions, 0, NULL, NULL, NULL, NULL);
 REGISTER_TUNABLE("sqlreadahead", NULL, TUNABLE_INTEGER, &gbl_sqlreadahead,
                  READONLY, NULL, NULL, NULL, NULL);
 REGISTER_TUNABLE("sqlreadaheadthresh", NULL, TUNABLE_INTEGER,

@@ -564,8 +564,12 @@ Sizes on disk of tables in the database
 
     comdb2_tablesizes(tablename, bytes)
 
-* `tablename` - Name of the table
-* `bytes` - Size of the table in bytes
+* `tablename` - Name of the table, or of the time partition
+* `bytes` - Size of the table in bytes; for a time partition, the sum of the
+  sizes of all its shards, including an already created next shard
+
+Time partition shards are not listed individually. Time partitions are reported
+only if the `tablesizes_include_timepartitions` tunable is enabled (the default).
 
 ## comdb2_table_metrics
 
