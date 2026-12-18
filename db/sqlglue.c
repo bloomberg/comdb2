@@ -6005,6 +6005,7 @@ done:
 extern int gbl_early_verify;
 extern int gbl_osql_send_startgen;
 int gbl_forbid_incoherent_writes;
+int64_t gbl_max_query_temptable_insert_bytes = 512LL * 1024 * 1024 * 1024; /* 512GB */
 
 /*
  ** Commit the transaction currently in progress.
@@ -10094,6 +10095,24 @@ int sqlite3BtreeInsert(
         /* data: nKey is 'rrn', pData is record, nData is size of record
          * index: pKey is key, nKey is size of key (no data) */
         UnpackedRecord *rec = NULL;
+
+        /* estimate of the temp table space used by this statement */
+        clnt->temptable_insert_bytes += nData + (pKey ? nKey : sizeof(nKey));
+        if (gbl_max_query_temptable_insert_bytes > 0 &&
+            clnt->temptable_insert_bytes > gbl_max_query_temptable_insert_bytes) {
+            char errstr[128];
+            snprintf(errstr, sizeof(errstr),
+                     "temp table insert size limit exceeded: %" PRId64
+                     " bytes > max_query_temptable_insert_bytes %" PRId64,
+                     clnt->temptable_insert_bytes, gbl_max_query_temptable_insert_bytes);
+            if (pCur->vdbe) {
+                comdb2_sqlite3VdbeError(pCur->vdbe, errstr);
+            }
+            logmsg(LOGMSG_ERROR, "%s: %s, sql: %.*s\n", __func__, errstr, 256, clnt->sql ? clnt->sql : "");
+            rc = SQLITE_TEMPTABLE_TOO_BIG;
+            goto done;
+        }
+
         if (pKey) {
             rec = sqlite3VdbeAllocUnpackedRecord(pCur->pKeyInfo);
             if (rec == 0) {
