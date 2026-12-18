@@ -2147,6 +2147,18 @@ REGISTER_TUNABLE("physrep_exit_on_invalid_logstream", "Exit physreps on invalid 
 REGISTER_TUNABLE("physrep_fanout",
                  "Maximum number of physical replicants that a node can service (Default: 8)",
                  TUNABLE_INTEGER, &gbl_physrep_fanout, 0, NULL, NULL, NULL, NULL);
+REGISTER_TUNABLE("physrep_check_minlog_freq_sec",
+                 "How often a source asks the metadb for the oldest log file its live physreps still need, which "
+                 "log deletion then keeps; 0 disables. (Default: 600)",
+                 TUNABLE_INTEGER, &gbl_physrep_check_minlog_freq_sec, 0, NULL, NULL, NULL, NULL);
+REGISTER_TUNABLE("physrep_minlog_keepalive_age_sec",
+                 "A physrep whose last keepalive is older than this no longer holds the source's log files. "
+                 "(Default: 21600)",
+                 TUNABLE_INTEGER, &gbl_physrep_minlog_keepalive_age_sec, 0, NULL, NULL, NULL, NULL);
+REGISTER_TUNABLE("physrep_minlog_max_files",
+                 "Most log files a physrep may hold back beyond the source's normal deletion point; 0 means no cap. "
+                 "(Default: 0)",
+                 TUNABLE_INTEGER, &gbl_physrep_minlog_max_files, 0, NULL, NULL, NULL, NULL);
 REGISTER_TUNABLE("physrep_hung_replicant_check_freq_sec", "Check for hung physical replicant this often. (Default: 60)",
                  TUNABLE_INTEGER, &gbl_physrep_hung_replicant_check_freq_sec, 0, NULL, NULL, NULL, NULL);
 REGISTER_TUNABLE("physrep_hung_replicant_threshold",
