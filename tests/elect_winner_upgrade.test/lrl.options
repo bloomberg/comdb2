@@ -1,0 +1,5 @@
+# Long election timeouts, so a winner stuck in its phase-2 wait shows up clearly
+random_elect_min_ms 5000
+random_elect_max_ms 6000
+# Peer vote2s count only after the winner's elect thread is in its phase-2 wait
+debug_elect_delay_vote2_ms 1000
