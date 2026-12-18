@@ -462,7 +462,8 @@ static char *legacy_options[] = {
     "track_db_open 0",
     "clear_ufid_on_db_close 1",
     "get_peer_fqdn 0",
-    "hasql_require_snapshot 0"
+    "hasql_require_snapshot 0",
+    "async_dist_commit 0"
 };
 // clang-format on
 
