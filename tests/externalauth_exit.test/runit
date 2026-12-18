@@ -1,0 +1,91 @@
+#!/usr/bin/env bash
+bash -n "$0" || exit 1
+
+export debug=1
+[[ "$debug" == "1" ]] && set -x
+
+. ${TESTSROOTDIR}/tools/runit_common.sh
+. ${TESTSROOTDIR}/tools/cluster_utils.sh
+
+MSG="External authentication disabled: database will exit after startup"
+LRL=$DBDIR/${DBNAME}.lrl
+export LOGDIR=$TESTDIR/logs
+
+if [[ -n "$CLUSTER" ]]; then
+    node=$(echo $CLUSTER | awk '{print $1}')
+    nodelog=$LOGDIR/${DBNAME}.${node}.db
+    pidfile=${TMPDIR}/${DBNAME}.${node}.pid
+else
+    node=$(hostname)
+    nodelog=$LOGDIR/${DBNAME}.db
+    pidfile=${TMPDIR}/${DBNAME}.pid
+fi
+
+function on_node
+{
+    if [[ -z "$CLUSTER" || "$node" == "$(hostname)" ]]; then
+        bash -c "$1"
+    else
+        ssh -n -o StrictHostKeyChecking=no $node "cd $DBDIR; source $DBDIR/replicant_env_vars; $1"
+    fi
+}
+
+function externalauth_value
+{
+    $CDB2SQL_EXE --tabs $CDB2_OPTIONS --host $node $DBNAME "select value from comdb2_tunables where name='externalauth'"
+}
+
+function stop_node
+{
+    $CDB2SQL_EXE $CDB2_OPTIONS --host $node $DBNAME "exec procedure sys.cmd.send('exit')"
+    local i=0
+    while $CDB2SQL_EXE --tabs $CDB2_OPTIONS --host $node $DBNAME "select 1" &> /dev/null; do
+        let i=i+1
+        [[ $i -gt 60 ]] && failexit "$node did not exit"
+        sleep 1
+    done
+    sleep 2
+}
+
+function start_node
+{
+    # kill_restart_node fails if a clean exit already removed the pidfile
+    [[ -f $pidfile ]] || touch $pidfile
+    kill_restart_node $node 0 1
+}
+
+# $1: label, rest: extra comdb2 args for a run that exits after startup
+function run_exit_mode
+{
+    local label=$1
+    shift
+    local out=$TESTDIR/${DBNAME}.${label}.out
+    on_node "$COMDB2_EXE $DBNAME --no-global-lrl --lrl $LRL $*" > $out 2>&1
+    local rc=$?
+    [[ $rc -ne 0 ]] && failexit "$label: comdb2 exited with rc $rc"
+    grep -q "$MSG" $out || failexit "$label: externalauth was not disabled"
+}
+
+[[ "$(externalauth_value)" == "ON" ]] || failexit "externalauth not on at startup"
+
+stop_node
+run_exit_mode fullrecovery --fullrecovery
+run_exit_mode cmdline_tunable --tunable externalauth --fullrecovery
+run_exit_mode repopnewlrl --repopnewlrl $DBDIR/repop.lrl
+
+# A db that recovers from an lrl fullrecovery keeps running, so it keeps externalauth.
+# Only single node: a cluster node left in fullrecovery mode keeps its recovery
+# generation and cannot rejoin the cluster.
+if [[ -z "$CLUSTER" ]]; then
+    on_node "echo fullrecovery >> $LRL"
+    start_node
+    [[ "$(externalauth_value)" == "ON" ]] || failexit "lrl fullrecovery disabled externalauth"
+    grep -q "$MSG" $nodelog && failexit "lrl fullrecovery logged the exit-mode message"
+
+    stop_node
+    on_node "sed -i '/^fullrecovery$/d' $LRL"
+fi
+start_node
+[[ "$(externalauth_value)" == "ON" ]] || failexit "externalauth not on after restart"
+
+echo "Success"
