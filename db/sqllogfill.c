@@ -898,12 +898,16 @@ static void *sql_apply_thread(void *arg)
             bdb_state->dbenv->get_rep_gen(bdb_state->dbenv, &gen);
             if (copy.gen == gen && (copy.recgen == 0 || gen_okay(bdb_state, copy.recgen, gen))) {
                 rep_apply_caller = "sqllogfill-apply-thread";
-                bdb_state->dbenv->apply_log(bdb_state->dbenv, copy.file, copy.offset, copy.rectype, copy.blob,
-                                            copy.blob_len);
+                int arc = bdb_state->dbenv->apply_log(bdb_state->dbenv, copy.file, copy.offset, copy.rectype, copy.blob,
+                                                      copy.blob_len);
                 rep_apply_caller = NULL;
-
-                records_applied++;
-                bytes_applied += copy.blob_len;
+                /* Persistent refusals auto-disable sql logfill so traditional fill can resync */
+                if (arc == DB_LOG_CHAIN_MISMATCH) {
+                    increment_logfill_chain_refusal_cnt(bdb_state);
+                } else {
+                    records_applied++;
+                    bytes_applied += copy.blob_len;
+                }
 
             } else if (gbl_debug_sql_logfill) {
                 logmsg(LOGMSG_USER, "%s: skipping apply of recgen=%u mygen=%u\n", __func__, copy.recgen, gen);
