@@ -28,6 +28,7 @@
 #include "parse_lsn.h"
 #include "epochlib.h"
 #include "logrecord.h"
+#include "bdb_api.h"
 
 /* Column numbers */
 #define TRANLOG_COLUMN_START        0
@@ -77,6 +78,7 @@ struct tranlog_cursor {
   int invalidRecord;
   DB_LOGC *logc;             /* Log Cursor */
   DBT data;
+  struct bdb_log_pin pin;    /* Keeps the log file we read from deletion */
 };
 
 static int tranlogConnect(
@@ -119,6 +121,7 @@ static int tranlogOpen(sqlite3_vtab *p, sqlite3_vtab_cursor **ppCursor){
 
 static int tranlogClose(sqlite3_vtab_cursor *cur){
   tranlog_cursor *pCur = (tranlog_cursor*)cur;
+  bdb_log_pin_release(&pCur->pin);
   if (pCur->openCursor) {
       assert(pCur->logc);
       pCur->logc->close(pCur->logc, 0);
@@ -152,7 +155,7 @@ extern int bdb_am_i_coherent(bdb_state_type *bdb_state);
 /*
 ** Advance a tranlog cursor to the next log entry
 */
-static int tranlogNext(sqlite3_vtab_cursor *cur)
+static int tranlogNextInt(sqlite3_vtab_cursor *cur)
 {
   struct sql_thread *thd = NULL;
   tranlog_cursor *pCur = (tranlog_cursor*)cur;
@@ -183,6 +186,8 @@ static int tranlogNext(sqlite3_vtab_cursor *cur)
       pCur->logc->setflags(pCur->logc, DB_LOG_SILENT_ERR);
       pCur->openCursor = 1;
       pCur->data.flags = DB_DBT_REALLOC;
+      /* pin before the first read; tranlogNext() moves it to the file we're on */
+      bdb_log_pin_set(&pCur->pin, pCur->minLsn.file ? pCur->minLsn.file : 1);
 
       if (pCur->minLsn.file == 0) {
           getflags = DB_FIRST;
@@ -384,6 +389,16 @@ static inline int parse_lsn(const unsigned char *lsnstr, DB_LSN *lsn)
 ** Return values of columns for the row at which the series_cursor
 ** is currently pointing.
 */
+static int tranlogNext(sqlite3_vtab_cursor *cur)
+{
+  tranlog_cursor *pCur = (tranlog_cursor*)cur;
+  int rc = tranlogNextInt(cur);
+  /* A descending scan still needs the files below this one: keep its starting pin */
+  if (pCur->openCursor && !pCur->invalidRecord && !(pCur->flags & TRANLOG_FLAGS_DESCENDING))
+      bdb_log_pin_set(&pCur->pin, (int)pCur->curLsn.file);
+  return rc;
+}
+
 static int tranlogColumn(
   sqlite3_vtab_cursor *cur,   /* The cursor */
   sqlite3_context *ctx,       /* First argument to sqlite3_result_...() */

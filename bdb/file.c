@@ -303,6 +303,63 @@ static void bdb_checkpoint_list_delete_log(int filenum)
     Pthread_mutex_unlock(&ckp_lst_mtx);
 }
 
+int gbl_tranlog_pin_logs = 1;
+static pthread_mutex_t log_pin_lk = PTHREAD_MUTEX_INITIALIZER;
+static struct bdb_log_pin *log_pins;
+
+void bdb_log_pin_set(struct bdb_log_pin *pin, int file)
+{
+    if (file <= 0 || file == pin->file)
+        return;
+    Pthread_mutex_lock(&log_pin_lk);
+    if (pin->file == 0) {
+        pin->prev = NULL;
+        pin->next = log_pins;
+        if (log_pins)
+            log_pins->prev = pin;
+        log_pins = pin;
+    }
+    pin->file = file;
+    Pthread_mutex_unlock(&log_pin_lk);
+}
+
+void bdb_log_pin_release(struct bdb_log_pin *pin)
+{
+    if (pin->file == 0)
+        return;
+    Pthread_mutex_lock(&log_pin_lk);
+    if (pin->prev)
+        pin->prev->next = pin->next;
+    else
+        log_pins = pin->next;
+    if (pin->next)
+        pin->next->prev = pin->prev;
+    pin->prev = pin->next = NULL;
+    pin->file = 0;
+    Pthread_mutex_unlock(&log_pin_lk);
+}
+
+/* Lowest log file a reader has pinned, or 0; caller holds log_pin_lk */
+static int bdb_log_pin_lowest_locked(void)
+{
+    int low = 0;
+    if (!gbl_tranlog_pin_logs)
+        return 0;
+    for (struct bdb_log_pin *p = log_pins; p; p = p->next) {
+        if (low == 0 || p->file < low)
+            low = p->file;
+    }
+    return low;
+}
+
+static int bdb_log_pin_lowest(void)
+{
+    Pthread_mutex_lock(&log_pin_lk);
+    int low = bdb_log_pin_lowest_locked();
+    Pthread_mutex_unlock(&log_pin_lk);
+    return low;
+}
+
 static void bdb_modsnap_delete_log(bdb_state_type *bdb_state, int filenum,
                                    time_t timestamp)
 {
@@ -3914,6 +3971,15 @@ static void delete_log_files_int(bdb_state_type *bdb_state)
         }
     }
 
+    /* Applied last so unpinned_lowfilenum is what would be deleted without readers; only this node is pinned */
+    int pinned = bdb_log_pin_lowest();
+    int unpinned_lowfilenum = lowfilenum;
+    if (pinned > 0 && pinned - 1 < lowfilenum) {
+        if (bdb_state->attr->debug_log_deletion)
+            logmsg(LOGMSG_USER, "%s: Setting lowfilenum to %d for a transaction log reader\n", __func__, pinned - 1);
+        lowfilenum = pinned - 1;
+    }
+
     delete_adjacent = 1;
     /* ask berk for a list of files that it thinks we can delete */
     rc = bdb_state->dbenv->log_archive(bdb_state->dbenv, &list, 0);
@@ -4123,6 +4189,17 @@ static void delete_log_files_int(bdb_state_type *bdb_state)
 
                 int deleted = 0;
 
+                /* Recheck pins and hold the lock through the unlink: a reader that pinned since the snapshot wins */
+                Pthread_mutex_lock(&log_pin_lk);
+                int pinned_now = bdb_log_pin_lowest_locked();
+                if (pinned_now > 0 && filenum >= pinned_now) {
+                    Pthread_mutex_unlock(&log_pin_lk);
+                    logmsg(LOGMSG_INFO, "%s: keeping %s for a comdb2_transaction_logs reader at log file %d\n",
+                           __func__, *file, pinned_now);
+                    delete_adjacent = 0;
+                    continue;
+                }
+
                 if (gbl_backup_logfiles && bdb_state->repinfo->master_host == bdb_state->repinfo->myhost) {
                     // logname includes directory so need just the filename
                     char *base = basename(logname);
@@ -4164,6 +4241,7 @@ static void delete_log_files_int(bdb_state_type *bdb_state)
                                __func__, logname, rc, errno);
                     }
                 }
+                Pthread_mutex_unlock(&log_pin_lk);
             } else {
                 /* Not done - we want to find the highest file we can delete
                  * to broadcast that around to allow others to delete it, so
@@ -4178,6 +4256,15 @@ static void delete_log_files_int(bdb_state_type *bdb_state)
                 if (ctrace_info)
                     ctrace("not deleting %s, lowfilenum %d adj %d\n",
                            *file, lowfilenum, delete_adjacent);
+                /* Every other check passed: only a reader's pin keeps this file */
+                if (delete_adjacent && filenum <= unpinned_lowfilenum) {
+                    static time_t lastwarn;
+                    if (now - lastwarn >= 60) {
+                        logmsg(LOGMSG_WARN, "%s: keeping %s for a comdb2_transaction_logs reader at log file %d\n",
+                               __func__, *file, pinned);
+                        lastwarn = now;
+                    }
+                }
                 delete_adjacent = 0;
             }
         }
