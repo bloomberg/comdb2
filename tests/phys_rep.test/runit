@@ -98,6 +98,7 @@ END
 
     df $DBDIR | awk '{print $1 }' | grep "tmpfs\|nfs" && echo "setattr directio 0" >> $DEST_DBDIR/${destdb}.lrl
     echo "verbose_fills on" >> $DEST_DBDIR/${destdb}.lrl
+    echo "physrep_lag_trace_secs 5" >> $DEST_DBDIR/${destdb}.lrl
 
     if [ -n "$PMUXPORT" ] ; then
         echo "portmux_port $PMUXPORT" >> $DEST_DBDIR/${destdb}.lrl
@@ -211,12 +212,20 @@ function run_tests()
     done
 }
 
+# The applying physrep logs the lag it measured at its last commit/checkpoint every physrep_lag_trace_secs
+function check_lag_trace()
+{
+    grep -q "physrep: lag: -\?[0-9]*s behind source at [0-9]*:[0-9]* (measured [0-9]*s ago)" $replog ||
+        failexit "physrep never logged its lag"
+}
+
 trap - INT EXIT
 
 override_physrep_sp
 setup_replicant
 ./generate_tests.sh
 run_tests
+check_lag_trace
 cleanup
 
 exit 0
