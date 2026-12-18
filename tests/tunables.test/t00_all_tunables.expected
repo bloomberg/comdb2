@@ -782,6 +782,7 @@
 (name='physrep_ignore_queues', description='Don't replicate queues.', type='BOOLEAN', value='ON', read_only='Y')
 (name='physrep_keepalive_freq_sec', description='Periodically send lsn to source node after this interval. (Default: 60)', type='INTEGER', value='60', read_only='N')
 (name='physrep_keepalive_v2', description='Use version 2 of keepalive which also reports the oldest (first) lsn. Enable only after the metadb comdb2_physreps table has a firstfile column and the fleet is upgraded. (Default: off)', type='BOOLEAN', value='OFF', read_only='N')
+(name='physrep_lag_trace_secs', description='Seconds between physrep trace lines showing the lag measured at the last applied commit or checkpoint; 0 disables. (Default: 300)', type='INTEGER', value='300', read_only='N')
 (name='physrep_max_candidates', description='Maximum number of candidates that should be returned to a new physical replicant during registration. (Default: 6)', type='INTEGER', value='6', read_only='N')
 (name='physrep_max_rollback', description='Maximum logs physrep can rollback. (Default: 0)', type='INTEGER', value='0', read_only='N')
 (name='physrep_metadb_host', description='List of physical replication metadb cluster hosts.', type='STRING', value=NULL, read_only='Y')

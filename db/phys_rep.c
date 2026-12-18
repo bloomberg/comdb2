@@ -59,6 +59,12 @@ typedef struct DB_Connection {
     } while (0)
 
 int gbl_physrep_debug = 0;
+/* Seconds between 'lag' trace lines from the applying physrep; 0 disables */
+int gbl_physrep_lag_trace_secs = 300;
+/* Lag measured when we last applied a commit/checkpoint (now - its source timestamp), and where/when */
+static int64_t lag_secs = -1;
+static unsigned int lag_file, lag_offset;
+static time_t lag_measured, lag_last_trace;
 /* The leader waits for its cluster to ack each applied commit; costs a round trip per commit */
 int gbl_physrep_wait_cluster_acks = 0;
 int gbl_physrep_reconnect_interval = 3600; // force re-registration every hour
@@ -754,6 +760,23 @@ int is_valid_lsn(unsigned int file, unsigned int offset)
 extern __thread int physrep_out_of_order;
 extern __thread char *rep_apply_caller;
 
+/* Periodically log the lag measured at the last applied commit or checkpoint, and how old that measurement is */
+static void physrep_lag_trace(void)
+{
+    if (gbl_physrep_lag_trace_secs <= 0)
+        return;
+    time_t now = time(NULL);
+    if (now - lag_last_trace < gbl_physrep_lag_trace_secs)
+        return;
+    lag_last_trace = now;
+    if (lag_secs < 0) {
+        physrep_logmsg(LOGMSG_USER, "lag: no commit or checkpoint applied yet\n");
+        return;
+    }
+    physrep_logmsg(LOGMSG_USER, "lag: %" PRId64 "s behind source at %u:%u (measured %lds ago)\n", lag_secs, lag_file,
+                   lag_offset, (long)(now - lag_measured));
+}
+
 static LOG_INFO handle_record(cdb2_hndl_tp *repl_db, LOG_INFO prev_info)
 {
     /* vars for 1 record */
@@ -817,6 +840,15 @@ static LOG_INFO handle_record(cdb2_hndl_tp *repl_db, LOG_INFO prev_info)
         rep_apply_caller = "physrep-log";
         rc = apply_log(thedb->bdb_env, file, offset, REP_LOG, blob, blob_len);
         rep_apply_caller = NULL;
+
+        /* Commits and checkpoints carry the source's timestamp: measure the lag as we apply them */
+        if (rc == 0 && timestamp && *timestamp > 0) {
+            lag_measured = time(NULL);
+            lag_secs = (int64_t)lag_measured - *timestamp;
+            lag_file = file;
+            lag_offset = offset;
+        }
+        physrep_lag_trace();
 
         /* The systable returns the tagged on-disk rectype; is_commit() wants it bare */
         u_int32_t bare_rectype = (u_int32_t)*rectype;
@@ -1603,6 +1635,9 @@ repl_loop:
             }
             goto sleep_and_retry;
         }
+
+        /* Every pass, including stalls and reconnects, so a stuck leader shows its measurement aging */
+        physrep_lag_trace();
 
         if (repl_db_connected &&
             (force_registration() || (((now = time(NULL)) - repl_db_connect_time) > gbl_physrep_reconnect_interval))) {
