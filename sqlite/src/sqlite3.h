@@ -3752,6 +3752,7 @@ SQLITE_API int sqlite3_limit(sqlite3*, int id, int newVal);
 #if defined(SQLITE_BUILDING_FOR_COMDB2)
 #define SQLITE_PREPARE_ONLY                    0x08
 #define SQLITE_PREPARE_SRCLIST_ONLY            0x10
+#define SQLITE_PREPARE_SHOWSQL_ONLY             0x20 /* stop after resolving: Parse.zShowSql */
 #define SQLITE_PREPARE_REQUIRE_SEMI            0x20
 #endif /* defined(SQLITE_BUILDING_FOR_COMDB2) */
 

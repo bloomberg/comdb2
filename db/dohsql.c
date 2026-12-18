@@ -1994,6 +1994,10 @@ void dohsql_stats(void)
 {
     logmsg(LOGMSG_USER, "Num requests: %lld [%lld]\n",
            gbl_dohsql_stats.num_reqs, gbl_dohsql_stats_dirty.num_reqs);
+    logmsg(LOGMSG_USER, "Converter check differences: parallel %lld params %lld order %lld sql %lld\n",
+           (long long)gbl_dohsql_check_diffs[DOHSQL_CHECK_PARALLEL],
+           (long long)gbl_dohsql_check_diffs[DOHSQL_CHECK_PARAMS],
+           (long long)gbl_dohsql_check_diffs[DOHSQL_CHECK_ORDER], (long long)gbl_dohsql_check_diffs[DOHSQL_CHECK_SQL]);
     logmsg(LOGMSG_USER, "Max distribution: %d [%d]\n",
            gbl_dohsql_stats.max_distribution,
            gbl_dohsql_stats_dirty.max_distribution);

@@ -5825,6 +5825,15 @@ int sqlite3Select(
     rc = 0;
     goto select_end;
   }
+  /* the resolved SELECT in a canonical form, to compare two texts of a query */
+  if( !db->mallocFailed && pParse->prepFlags&SQLITE_PREPARE_SHOWSQL_ONLY ){
+    if( pParse->nErr==0 && pParse->zShowSql==0 ){
+      pParse->zShowSql = sqlite3SelectToSql(p,
+          SELECT2SQL_NO_ALIAS|SELECT2SQL_ORDER_ORDINAL|SELECT2SQL_CANONICAL, 0, 0);
+    }
+    rc = 0;
+    goto select_end;
+  }
 #endif /* defined(SQLITE_BUILDING_FOR_COMDB2) */
   if( pParse->nErr || db->mallocFailed ){
 #if defined(SQLITE_BUILDING_FOR_COMDB2)

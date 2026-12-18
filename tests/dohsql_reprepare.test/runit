@@ -1,0 +1,90 @@
+#!/usr/bin/env bash
+bash -n "$0" | exit 1
+source ${TESTSROOTDIR}/tools/runit_common.sh
+source ${TESTSROOTDIR}/tools/cluster_utils.sh
+
+dbnm=$1
+[ "x$dbnm" = "x" ] && { echo "need a DB name"; exit 1; }
+output=run.log
+rm -f $output; touch $output
+
+# one node: the statement cache, tunables and the parallel count are per node
+if [[ -n "$CLUSTER" ]]; then
+    node=$(echo $CLUSTER | awk '{print $1}')
+    SQL="cdb2sql ${CDB2_OPTIONS} $dbnm --host $node"
+    SQLT="cdb2sql -tabs ${CDB2_OPTIONS} $dbnm --host $node"
+else
+    SQL="cdb2sql ${CDB2_OPTIONS} $dbnm default"
+    SQLT="cdb2sql -tabs ${CDB2_OPTIONS} $dbnm default"
+fi
+
+fail() { echo "FAILURE: $1" | tee -a $output; exit 1; }
+gorun() { echo "> $1" >> $output; $SQL "$1" >> $output 2>&1 || fail "error running: $1"; }
+
+gorun "create table t1(a int, b text)"
+gorun "create table t2(a int, b text)"
+gorun "create table p(a int, b text) partitioned by time period 'daily' retention 3 start '2025-01-01T'"
+for i in 1 2 3 4 5 6; do
+    gorun "insert into t1 values($i, 'x$i')"
+    gorun "insert into t2 values($((i + 2)), 'x$i')"
+    gorun "insert into p values($i, 'p$i')"
+done
+
+parallel_count() {
+    $SQLT "exec procedure sys.cmd.send('stat dohsql')" 2>/dev/null |
+        sed -n 's/.*Num requests: [0-9]* \[\([0-9]*\)\].*/\1/p' | head -1
+}
+
+# run case file $1, rows sorted (no case depends on row order); sets PAR
+run() {
+    local before after
+    before=$(parallel_count)
+    $SQL - < $1 2>&1 | grep -v '^\[@bind .*\] rc 0$' | sort > $2
+    after=$(parallel_count)
+    PAR=$(( after - before ))
+}
+
+# case <name> <must run in parallel: 1/0> <query> <binds of the non-parallel run> <binds of the parallel runs>
+failed=0
+check_case() {
+    local name=$1 must=$2 q=$3 b1=$4 b2=$5
+    printf "%b%s\n" "$b1" "$q" > $name.first.sql
+    printf "%b%s\n" "$b2" "$q" > $name.next.sql
+
+    gorun "put tunable dohsql_disable 1"
+    run $name.first.sql $name.first.out
+    gorun "put tunable dohsql_disable 0"
+    run $name.next.sql $name.par1.out; local p1=$PAR
+    run $name.next.sql $name.par2.out; local p2=$PAR
+    gorun "put tunable dohsql_disable 1"
+    run $name.next.sql $name.ref.out
+    gorun "put tunable dohsql_disable 0"
+
+    local r="ok"
+    if grep -q "failed with rc" $name.par1.out $name.par2.out $name.ref.out; then r="ERROR"
+    elif ! cmp -s $name.ref.out $name.par1.out || ! cmp -s $name.ref.out $name.par2.out; then r="DIFF"
+    elif (( must )) && (( p1 < 1 || p2 < 1 )); then r="NOT PARALLEL"
+    fi
+    echo "$name: $r (parallel runs: $p1 $p2)" | tee -a $output
+    if [[ $r != ok ]]; then
+        failed=1
+        for f in $name.first.out $name.par1.out $name.par2.out $name.ref.out; do
+            echo "  $f:" | tee -a $output; sed 's/^/    /' $f | head -10 | tee -a $output
+        done
+    fi
+}
+
+check_case named 1 "select a, b from t1 where a = @n union all select a, b from t2 where a = @n" \
+    "@bind CDB2_INTEGER n 3\n" "@bind CDB2_INTEGER n 4\n"
+check_case named_twice 1 "select a, b from t1 where b = @s or a = @n union all select a, b from t2 where b = @s or a = @n" \
+    "@bind CDB2_CSTRING s x1\n@bind CDB2_INTEGER n 3\n" "@bind CDB2_CSTRING s x2\n@bind CDB2_INTEGER n 5\n"
+check_case positional 1 "select a from t1 where a between ? and ? union all select a from t2 where a > ?" \
+    "@bind CDB2_INTEGER 1 1\n@bind CDB2_INTEGER 2 2\n@bind CDB2_INTEGER 3 7\n" \
+    "@bind CDB2_INTEGER 1 2\n@bind CDB2_INTEGER 2 4\n@bind CDB2_INTEGER 3 5\n"
+check_case limit_offset 1 "select a from t1 union all select a from t2 order by a limit @lim offset @off" \
+    "@bind CDB2_INTEGER lim 2\n@bind CDB2_INTEGER off 1\n" "@bind CDB2_INTEGER lim 3\n@bind CDB2_INTEGER off 2\n"
+check_case no_params 1 "select a, b from t1 where a > 2 union all select a, b from t2 where a > 5" "" ""
+check_case partition 1 "select a, b from p where a >= @n" "@bind CDB2_INTEGER n 2\n" "@bind CDB2_INTEGER n 4\n"
+
+(( failed )) && fail "a query that ran non-parallel before did not run correctly in parallel"
+echo "Success"
