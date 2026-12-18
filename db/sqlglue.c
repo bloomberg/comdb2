@@ -13231,11 +13231,18 @@ void stat4dump(int more, char *table, int istrace)
             u32 hdrsz;
             u8 hdroffset = sqlite3GetVarint32(in, &hdrsz);
             u32 dataoffset = hdrsz;
+            u32 samplesz = idx->aSample[k].n;
             sep = "";
-            while (hdroffset < hdrsz) {
+            while (hdroffset < hdrsz && hdrsz <= samplesz) {
                 u32 type;
                 Mem m = {{0}};
                 hdroffset += sqlite3GetVarint32(((uint8_t*)in) + hdroffset, &type);
+                /* Samples come from sqlite_stat4 unchecked: stop at a field
+                 * that does not fit in the sample instead of reading past it */
+                if (sqlite3VdbeSerialTypeLen(type) > samplesz - dataoffset) {
+                    outFunc("%s<truncated>", sep);
+                    break;
+                }
                 dataoffset +=
                     sqlite3VdbeSerialGet(((uint8_t*)in) + dataoffset, type, &m);
                 if (m.flags & MEM_Null) {
