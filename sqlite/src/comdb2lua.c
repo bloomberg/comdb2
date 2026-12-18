@@ -159,15 +159,17 @@ void comdb2CreateTrigger(Parse *parse, int consumer, int seq, Token *proc, Cdb2T
         return;
     }
 
-    if (comdb2AuthenticateUserOp(parse))
-        return;
-
     char spname[MAX_SPNAME_FOR_TRIGGER];
 
     if (comdb2TokenToStr(proc, spname, sizeof(spname))) {
         sqlite3ErrorMsg(parse, "procedure name must not exceed %d characters", sizeof(spname)-1);
         return;
     }
+
+    char spres[MAX_SPNAME_FOR_TRIGGER + 2];
+    snprintf(spres, sizeof(spres), "%s()", spname); // "()" makes the auth plugin check the SP resource
+    if (authenticateSC(spres, parse))
+        return;
 
     if (!str_is_alphanumeric(spname, NON_ALPHANUM_CHARS_ALLOWED_IN_SPNAME)) {
         sqlite3ErrorMsg(parse, "procedure name has illegal characters");
@@ -264,15 +266,17 @@ void comdb2DropTrigger(Parse *parse, int consumer, Token *proc)
     }
 #endif
 
-    if (comdb2AuthenticateUserOp(parse))
-        return;
-
     char spname[MAX_SPNAME_FOR_TRIGGER];
 
     if (comdb2TokenToStr(proc, spname, sizeof(spname))) {
         sqlite3ErrorMsg(parse, "procedure name must not exceed %d characters", sizeof(spname)-1);
         return;
     }
+
+    char spres[MAX_SPNAME_FOR_TRIGGER + 2];
+    snprintf(spres, sizeof(spres), "%s()", spname); // "()" makes the auth plugin check the SP resource
+    if (authenticateSC(spres, parse))
+        return;
 
     Q4SP(qname, spname);
     if (!getqueuebyname(qname)) {
