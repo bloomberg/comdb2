@@ -2871,6 +2871,13 @@ struct dbenv *newdbenv(char *dbname, char *lrlname)
 
     run_init_plugins(COMDB2_PLUGIN_INITIALIZER_LRL);
 
+    /* Nobody connects to a db that exits after startup, so there is nothing
+     * to authorize. Import mode sets gbl_exit only after newdbenv returns. */
+    if ((gbl_exit || gbl_import_mode) && gbl_uses_externalauth) {
+        logmsg(LOGMSG_USER, "External authentication disabled: database will exit after startup\n");
+        gbl_uses_externalauth = 0;
+    }
+
     logmsg(LOGMSG_INFO, "database %s starting\n", dbenv->envname);
 
     if (!dbenv->basedir) {
