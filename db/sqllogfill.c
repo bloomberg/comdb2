@@ -154,6 +154,17 @@ static int logfill_request_failed(int rc)
     return rc == CDB2ERR_REJECTED || rc == CDB2ERR_CONNECT_ERROR || rc == CDB2ERR_TRAN_IO_ERROR;
 }
 
+/* Persistent refusals mean our log diverged: let normal replication take over, it re-verifies */
+static int sql_logfill_chain_refusal_cnt = 0;
+static void increment_logfill_chain_refusal_cnt(void)
+{
+    if (++sql_logfill_chain_refusal_cnt >= gbl_sql_logfill_autodisable_threshold) {
+        logmsg(LOGMSG_ERROR, "%s: auto-disabling sql logfill after %d consecutive refused log records\n", __func__,
+               sql_logfill_chain_refusal_cnt);
+        gbl_sql_logfill_auto_disabled = 1;
+    }
+}
+
 static void increment_logfill_request_fail_cnt(void)
 {
     sql_logfill_request_fail_cnt++;
@@ -444,6 +455,10 @@ static int apply_record(bdb_state_type *bdb_state, const char *lsn, void *blob, 
     if (last_lsn->file < mylsn.file) {
         rc = handle_log(bdb_state, last_lsn->file, get_next_offset(bdb_state->dbenv, *last_lsn), REP_NEWFILE, genp,
                         NULL, 0, gen);
+        if (rc == DB_LOG_CHAIN_MISMATCH) {
+            increment_logfill_chain_refusal_cnt();
+            return rc; /* refused: reconnect and refetch from our log end */
+        }
         if (rc != 0 && rc != DB_REP_ISPERM && rc != DB_REP_NOTPERM) {
             logmsg(LOGMSG_FATAL, "%s error applying newfile log record, rc=%d\n", __func__, rc);
             exit(1);
@@ -457,11 +472,18 @@ static int apply_record(bdb_state_type *bdb_state, const char *lsn, void *blob, 
     /* Skip applying the gap LSN itself, it will be applied from repdb */
     if (!gap_lsn || log_compare(&mylsn, gap_lsn) < 0) {
         rc = handle_log(bdb_state, mylsn.file, mylsn.offset, REP_LOG, genp, blob, blob_len, gen);
+        if (rc == DB_LOG_CHAIN_MISMATCH) {
+            increment_logfill_chain_refusal_cnt();
+            return rc; /* refused: reconnect and refetch from our log end */
+        }
         if (rc != 0 && rc != DB_REP_ISPERM && rc != DB_REP_NOTPERM) {
             logmsg(LOGMSG_FATAL, "%s error applying log record at [%u:%u], rc=%d\n", __func__, mylsn.file, mylsn.offset,
                    rc);
             exit(1);
         }
+        /* With the dedicated apply thread, success here only means enqueued; that thread counts refusals */
+        if (!gbl_sql_logfill_dedicated_apply_thread)
+            sql_logfill_chain_refusal_cnt = 0;
     }
     return 0;
 }
@@ -849,9 +871,14 @@ static void *sql_apply_thread(void *arg)
             bdb_state->dbenv->get_rep_gen(bdb_state->dbenv, &gen);
             if (copy.gen == gen && (copy.recgen == 0 || gen_okay(bdb_state, copy.recgen, gen))) {
                 rep_apply_caller = "sqllogfill-apply-thread";
-                bdb_state->dbenv->apply_log(bdb_state->dbenv, copy.file, copy.offset, copy.rectype, copy.blob,
-                                            copy.blob_len);
+                int arc = bdb_state->dbenv->apply_log(bdb_state->dbenv, copy.file, copy.offset, copy.rectype, copy.blob,
+                                                      copy.blob_len);
                 rep_apply_caller = NULL;
+                /* Persistent refusals auto-disable sql logfill so traditional fill can resync */
+                if (arc == DB_LOG_CHAIN_MISMATCH)
+                    increment_logfill_chain_refusal_cnt();
+                else if (arc == 0 || arc == DB_REP_ISPERM || arc == DB_REP_NOTPERM)
+                    sql_logfill_chain_refusal_cnt = 0;
 
                 records_applied++;
                 bytes_applied += copy.blob_len;

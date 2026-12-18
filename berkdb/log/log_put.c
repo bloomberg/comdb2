@@ -58,6 +58,7 @@ extern int bdb_push_pglogs_commit(void *in_bdb_state, DB_LSN commit_lsn,
 
 static int __log_encrypt_record __P((DB_ENV *, DBT *, HDR *, u_int32_t));
 static int __log_file __P((DB_ENV *, const DB_LSN *, char *, size_t));
+static int __log_last_chksums __P((DB_ENV *, u_int32_t *, u_int32_t *));
 static int __log_fill __P((DB_LOG *, DB_LSN *, void *, u_int32_t));
 static int __log_fill_segments __P((DB_LOG *, DB_LSN *, DB_LSN *, void *,
 	u_int32_t));
@@ -88,6 +89,9 @@ int gbl_num_logput_listeners = 0;
 /* TODO: Delete once finished with testing on local reps */
 extern int gbl_is_physical_replicant;
 int gbl_abort_on_illegal_log_put = 0;
+int gbl_log_cksum_prev_verify = 1;
+int gbl_debug_corrupt_cksum_prev = 0;
+int gbl_debug_corrupt_cksum_prev_queued = 0;
 
 extern int gbl_wal_osync;
 
@@ -815,6 +819,7 @@ __log_put_next(dbenv, lsn, context, dbt, udbt, hdr, old_lsnp, off_context, key, 
 	}
 
 	/* Actually put the record. */
+	lp->last_chained = chained;
 	return (__log_putr(dblp, lsn, dbt, lp->lsn.offset - lp->len, hdr,
 	    1 /* chain */));
 }
@@ -1232,9 +1237,9 @@ __log_putr(dblp, lsn, dbt, prev, h, chain)
 		    (CRYPTO_ON(dbenv)) ? db_cipher->mac_key : NULL,
 		    hdr->chksum);
 
-	/* Capture in native byte order, before __log_hdrswap() below. */
-	if (chain)
-		memcpy(&lp->last_cksum, hdr->chksum, sizeof(lp->last_cksum));
+	/* Capture in native byte order, before __log_hdrswap() below; record it once the write succeeds. */
+	u_int32_t new_cksum;
+	memcpy(&new_cksum, hdr->chksum, sizeof(new_cksum));
 
 	nr = hdr->size;
 	if (LOG_SWAPPED())
@@ -1267,6 +1272,8 @@ __log_putr(dblp, lsn, dbt, prev, h, chain)
 
 	lp->len = (u_int32_t)(nr + dbt->size);
 	lp->lsn.offset += (u_int32_t)(nr + dbt->size);
+	if (chain)
+		lp->last_cksum = new_cksum;
 	return (0);
 
 err:
@@ -2298,6 +2305,27 @@ err:	__os_free(dbenv, oname);
 /* Log bytes written by a (physical) replicant; sampled by comdb2_metrics */
 int64_t gbl_rep_logbytes = 0;
 
+/* Checksums of our last log record under both algorithms; caller holds db_mutexp, not the region lock */
+static int
+__log_last_chksums(dbenv, crc, hash4)
+	DB_ENV *dbenv;
+	u_int32_t *crc, *hash4;
+{
+	DB_LOGC *logc;
+	DB_LSN lsn;
+	DBT rec;
+	int ret, t_ret;
+
+	if ((ret = __log_cursor(dbenv, &logc)) != 0)
+		return (ret);
+	memset(&rec, 0, sizeof(rec));
+	if ((ret = __log_c_get(logc, &lsn, &rec, DB_LAST)) == 0)
+		__db_chksum_both(rec.data, rec.size, crc, hash4);
+	if ((t_ret = __log_c_close(logc)) != 0 && ret == 0)
+		ret = t_ret;
+	return (ret);
+}
+
 /*
  * __log_rep_put --
  *	Short-circuit way for replication clients to put records into the
@@ -2317,6 +2345,9 @@ __log_rep_put(dbenv, lsnp, rec)
 	DB_LSN *lsnp;
 	const DBT *rec;
 {
+	static time_t lastwarn;
+	u_int32_t rectype = 0, prev = 0;
+	int chained = __log_rec_chained(rec);
 	DB_CIPHER *db_cipher;
 	DB_LOG *dblp;
 	HDR hdr;
@@ -2329,6 +2360,37 @@ __log_rep_put(dbenv, lsnp, rec)
 
 	R_LOCK(dbenv, &dblp->reginfo);
 	memset(&hdr, 0, sizeof(HDR));
+
+	/* Refuse a record that doesn't chain to the last one in our log, unless that one wasn't chained */
+	/* Encrypted logs are re-encrypted with a new IV here, so their checksums never match the sender's */
+	if (chained && lp->last_chained && gbl_log_cksum_prev_verify && !CRYPTO_ON(dbenv)) {
+		LOGCOPY_32(&rectype, rec->data);
+		if (rec->size >= DB_RECTYPE_CKSUM_PREV_OFF(rectype) + sizeof(u_int32_t))
+			LOGCOPY_32(&prev, (u_int8_t *)rec->data + DB_RECTYPE_CKSUM_PREV_OFF(rectype));
+		if (gbl_debug_corrupt_cksum_prev > 0) { /* test hook: act as if the sender served a bad record */
+			gbl_debug_corrupt_cksum_prev--;
+			prev = ~prev;
+		}
+		/* Our last record may be stored under the other checksum algorithm (crc32c cutover): try both */
+		if (prev != lp->last_cksum) {
+			u_int32_t crc = 0, hash4 = 0;
+			R_UNLOCK(dbenv, &dblp->reginfo);
+			if (__log_last_chksums(dbenv, &crc, &hash4) == 0 && (crc == prev || hash4 == prev))
+				prev = lp->last_cksum;
+			R_LOCK(dbenv, &dblp->reginfo);
+		}
+		if (prev != lp->last_cksum) {
+			time_t now = time(NULL);
+			if (now != lastwarn) {
+				logmsg(LOGMSG_ERROR,
+				    "%s: refusing log record %u:%u: its previous-record checksum %08x is not %08x\n",
+				    __func__, lsnp->file, lsnp->offset, prev, lp->last_cksum);
+				lastwarn = now;
+			}
+			R_UNLOCK(dbenv, &dblp->reginfo);
+			return (DB_LOG_CHAIN_MISMATCH);
+		}
+	}
 	t = *rec;
 	dbt = &t;
 	need_free = 0;
@@ -2353,8 +2415,10 @@ __log_rep_put(dbenv, lsnp, rec)
 	DB_ASSERT(log_compare(lsnp, &lp->lsn) == 0);
 	ret = __log_putr(dblp, lsnp, dbt, lp->lsn.offset - lp->len, &hdr,
 	    1 /* chain */);
-	if (ret == 0)
+	if (ret == 0) {
+		lp->last_chained = chained;
 		ATOMIC_ADD64(gbl_rep_logbytes, rec->size);
+	}
 
         /* Physical replication:
 

@@ -62,6 +62,22 @@ __db_chksum_int(data, data_len, mac_key, store)
 }
 
 /*
+ * __db_chksum_both --
+ *	The un-keyed checksum under both algorithms (crc32c and hash4).
+ *
+ * PUBLIC: void __db_chksum_both __P((u_int8_t *, size_t, u_int32_t *, u_int32_t *));
+ */
+void
+__db_chksum_both(data, data_len, crc, hash4)
+	u_int8_t *data;
+	size_t data_len;
+	u_int32_t *crc, *hash4;
+{
+	*crc = crc32c(data, (uint32_t)data_len);
+	*hash4 = __ham_func4(NULL, data, (u_int32_t)data_len);
+}
+
+/*
  * __db_chksum --
  *	Create a MAC/SHA1 checksum.
  *
