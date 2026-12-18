@@ -4204,6 +4204,35 @@ extern __thread char *rep_apply_caller;
 #if defined _LINUX_SOURCE && !defined __APPLE__
 static __thread pid_t process_berkdb_tid = 0;
 #endif
+/* A log that diverged from the master's refuses every resend: call an election once refusals pile up
+ * while our log doesn't move.  Called by process_berkdb and the decoupled apply thread. */
+void bdb_note_chain_refusal(void *in_bdb_state)
+{
+    bdb_state_type *bdb_state = in_bdb_state;
+    static pthread_mutex_t lk = PTHREAD_MUTEX_INITIALIZER;
+    static int refusals = 0;
+    static DB_LSN refusal_lsn = {0};
+    DB_LSN end = {0};
+    int elect = 0;
+
+    bdb_state->dbenv->log_get_last_lsn(bdb_state->dbenv, &end);
+    Pthread_mutex_lock(&lk);
+    if (log_compare(&end, &refusal_lsn) != 0) {
+        refusal_lsn = end;
+        refusals = 0;
+    }
+    if (++refusals >= 100 && bdb_state->repinfo->master_host != bdb_state->repinfo->myhost) {
+        elect = refusals;
+        refusals = 0;
+    }
+    Pthread_mutex_unlock(&lk);
+    if (elect) {
+        logmsg(LOGMSG_ERROR, "%s: %d consecutive log records refused, calling for election to resync\n", __func__,
+               elect);
+        call_for_election(bdb_state, __func__, __LINE__);
+    }
+}
+
 static int process_berkdb(bdb_state_type *bdb_state, char *host, DBT *control, DBT *rec)
 {
     int rc;
@@ -4379,10 +4408,6 @@ static int process_berkdb(bdb_state_type *bdb_state, char *host, DBT *control, D
         master_confused = 1;
     }
 
-    /* A log that diverged from the master's refuses every resend: count refusals while our log doesn't move */
-    static int chain_refusals = 0;
-    static DB_LSN chain_refusal_lsn = {0};
-
     /* now do what berkeley db tells us */
     switch (r) {
     case 0:
@@ -4555,20 +4580,7 @@ static int process_berkdb(bdb_state_type *bdb_state, char *host, DBT *control, D
         /* Refused (already logged): the resend usually fixes it; if it keeps failing, re-verify our log */
         bdb_state->repinfo->repstats.rep_other++;
         outrc = 0;
-        {
-            DB_LSN end = {0};
-            bdb_state->dbenv->log_get_last_lsn(bdb_state->dbenv, &end);
-            if (log_compare(&end, &chain_refusal_lsn) != 0) {
-                chain_refusal_lsn = end;
-                chain_refusals = 0;
-            }
-        }
-        if (++chain_refusals >= 100 && bdb_state->repinfo->master_host != bdb_state->repinfo->myhost) {
-            logmsg(LOGMSG_ERROR, "%s: %d consecutive log records refused, calling for election to resync\n", __func__,
-                   chain_refusals);
-            chain_refusals = 0;
-            call_for_election(bdb_state, __func__, __LINE__);
-        }
+        bdb_note_chain_refusal(bdb_state);
         break;
 
     default:

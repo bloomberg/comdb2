@@ -481,7 +481,9 @@ static int apply_record(bdb_state_type *bdb_state, const char *lsn, void *blob, 
                    rc);
             exit(1);
         }
-        sql_logfill_chain_refusal_cnt = 0;
+        /* With the dedicated apply thread, success here only means enqueued; that thread counts refusals */
+        if (!gbl_sql_logfill_dedicated_apply_thread)
+            sql_logfill_chain_refusal_cnt = 0;
     }
     return 0;
 }
@@ -869,9 +871,14 @@ static void *sql_apply_thread(void *arg)
             bdb_state->dbenv->get_rep_gen(bdb_state->dbenv, &gen);
             if (copy.gen == gen && (copy.recgen == 0 || gen_okay(bdb_state, copy.recgen, gen))) {
                 rep_apply_caller = "sqllogfill-apply-thread";
-                bdb_state->dbenv->apply_log(bdb_state->dbenv, copy.file, copy.offset, copy.rectype, copy.blob,
-                                            copy.blob_len);
+                int arc = bdb_state->dbenv->apply_log(bdb_state->dbenv, copy.file, copy.offset, copy.rectype, copy.blob,
+                                                      copy.blob_len);
                 rep_apply_caller = NULL;
+                /* Persistent refusals auto-disable sql logfill so traditional fill can resync */
+                if (arc == DB_LOG_CHAIN_MISMATCH)
+                    increment_logfill_chain_refusal_cnt();
+                else if (arc == 0 || arc == DB_REP_ISPERM || arc == DB_REP_NOTPERM)
+                    sql_logfill_chain_refusal_cnt = 0;
 
                 records_applied++;
                 bytes_applied += copy.blob_len;
