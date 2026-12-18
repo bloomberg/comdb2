@@ -29,6 +29,7 @@ struct cursor_info {
     KeyInfo *key;
     int cols;
     int remote;
+    Table *vtab_table;
 };
 
 typedef struct {

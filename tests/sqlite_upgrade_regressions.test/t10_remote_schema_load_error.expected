@@ -1,0 +1,4 @@
+(count(*)=0)
+[select count(*) from LOCAL_SECONDARY.remsch2] failed with rc -3 no such table: LOCAL_SECONDARY.remsch2
+[select count(*) from LOCAL_SECONDARY.remsch1] rc 0
+failed to find table SECONDARY.remsch2 rc=1 malformed database schema ($REMSCH2_IX_6B20FA12) - non-deterministic functions prohibited in index expressions
