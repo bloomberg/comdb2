@@ -1365,6 +1365,16 @@ To verify, build the `generate_sqlite3_h` target and diff the generated header
 against the previous release's. Then run `cc -fsyntax-only -Wall` on it, once
 with and once without `-DSQLITE_BUILDING_FOR_COMDB2`.
 
+- **DECISION**: comdb2's fields in `sqlite3_module` (`access_flag`,
+  `systable_lock_count` and `systable_locks`) go at the end of the struct,
+  after 3.51's `xIntegrity`.
+
+  SQLite numbers module versions by the methods they add (v4 added
+  `xIntegrity`), and code that checks `iVersion` reads each method at a fixed
+  offset. With comdb2's fields last, every upstream method keeps its offset.
+  If a future SQLite adds a method, put it before the comdb2 block, not after
+  it.
+
 ### `sqlite/src/sqliteInt.h`
 
 - We define additional affinity types for new datatypes like datetime,
@@ -1660,6 +1670,19 @@ with and once without `-DSQLITE_BUILDING_FOR_COMDB2`.
   candidate, including `sqlite_record()`. That snapshot was removed, because
   the test is about a non-op user's DISTINCT over a system table, not about
   the completion list.
+
+### `sqlite/src/vdbesort.c`
+
+- **DECISION**: `VdbeSorter`, `SortSubtask` and the other sorter structs stay
+  in `vdbesort.c`, where upstream defines them, and not in `vdbeInt.h`.
+
+  comdb2 used to move them into `vdbeInt.h` so that `db/sqlglue.c` could read
+  the sorter's cost counters. `sqlglue.c` only needs the counters, so the
+  sorter now passes them in: `addVdbeSorterCost(nfind, nmove, nwrite)` and
+  `addVdbeToThdCost()`. Keeping the structs where upstream has them means a
+  future upgrade can take upstream's struct changes without moving them
+  again. Main's page-lock release inside a sort (`nSinceRelCheck`) was
+  ported into `vdbesort.c` for the same reason.
 
 ### `tests/yast.test`
 
