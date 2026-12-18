@@ -1,0 +1,45 @@
+name: Sync 9.0
+
+on:
+  push:
+    branches: [main]
+
+  # Resumes cherry-picking after the conflict issue is closed.
+  workflow_dispatch:
+
+# Make runs take turns so that two never push to 9.0 at once.
+concurrency:
+  group: ${{ github.workflow }}
+
+permissions:
+  contents: write
+  issues: write
+  pull-requests: read
+
+jobs:
+  sync_9_0:
+    name: Sync 9.0 with main
+    # Forks that sync main must not push to their own 9.0.
+    if: github.repository == 'bloomberg/comdb2'
+    runs-on: ubuntu-latest
+
+    defaults:
+      run:
+        shell: bash -o errexit -o nounset -o pipefail {0}
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Cherry-pick main onto 9.0
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          REMOTE: origin
+          ASSIGNEE: SChakravorti21
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          ci/scripts/sync-9.0.sh
