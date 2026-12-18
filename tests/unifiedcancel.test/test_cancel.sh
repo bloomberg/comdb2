@@ -255,7 +255,7 @@ echo "Waiting for cdb2sql to kick in"
 sleep 5
 
 echo "Picking up one query"
-uuid=`$S_TSQL "select fingerprint from comdb2_connections where sql like '%sleep%' and sql not like '%connections%' and sql not like '%123$' limit 1"`
+uuid=`$S_TSQL "select fingerprint from comdb2_connections where sql like '%sleep%' and sql not like '%connections%' and sql not like 'select 123%' limit 1"`
 if [[ $? != 0 ]] ; then
     echo "Failed to select uuid"
     exit 1
@@ -277,7 +277,7 @@ fi
 sleep 2
 
 echo "check if the ${uuid} is gone"
-found_uuid=`$S_TSQL "select uuid from comdb2_connections where sql like '%sleep%' and sql not like '%connections%' and uuid='${uuid}'"`
+found_uuid=`$S_TSQL "select fingerprint from comdb2_connections where sql like '%sleep%' and sql not like '%connections%' and fingerprint='${uuid}'"`
 if [[ $? != 0 ]] ; then
     echo "Failed to select from comdb2_connections"
     exit 1
