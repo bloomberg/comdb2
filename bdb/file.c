@@ -3784,6 +3784,8 @@ int bdb_min_truncate(bdb_state_type *bdb_state, int *file, int *offset,
   2) Replicates the lowest log file that is locally
   eligible for deletion.
 */
+extern void physrep_update_low_file_num(int *lowfilenum, int *local_lowfilenum);
+
 static void delete_log_files_int(bdb_state_type *bdb_state)
 {
     int rc;
@@ -3913,6 +3915,9 @@ static void delete_log_files_int(bdb_state_type *bdb_state)
                    __func__, lowfilenum, snapylsn.file, snapylsn.offset);
         }
     }
+
+    /* Keep what a live downstream physrep still needs (bounded by physrep_minlog_max_files) */
+    physrep_update_low_file_num(&lowfilenum, &local_lowfilenum);
 
     delete_adjacent = 1;
     /* ask berk for a list of files that it thinks we can delete */
