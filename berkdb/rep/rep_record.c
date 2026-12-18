@@ -122,6 +122,7 @@ extern int gbl_wait_for_prepare_seqnum;
 extern int gbl_debug_always_reload_schemas_after_recovery;
 
 extern int request_delaymore(void *bdb_state);
+extern void bdb_note_chain_refusal(void *bdb_state);
 int __rep_set_last_locked(DB_ENV *dbenv, DB_LSN *lsn);
 
 extern void fsnapf(FILE *, void *, int);
@@ -820,8 +821,10 @@ static void *apply_thread(void *arg)
 			}
 			BDB_RELLOCK();
 
-			/* A refused record (chain mismatch) is re-requested like a gap */
-			if (ret != 0 && ret != DB_REP_ISPERM && ret != DB_REP_NOTPERM && ret != DB_LOG_CHAIN_MISMATCH)
+			/* __rep_apply already re-requested a refused record; persistent refusals call an election */
+			if (ret == DB_LOG_CHAIN_MISMATCH)
+				bdb_note_chain_refusal(dbenv->app_private);
+			else if (ret != 0 && ret != DB_REP_ISPERM && ret != DB_REP_NOTPERM)
 				abort();
 			/* If this is null, we've stuck both in gbl_inmem_repdb */
 			if (rec.data) {
