@@ -2154,6 +2154,10 @@ REGISTER_TUNABLE("tranlog_maxpoll", "Tranlog timeout in seconds for blocking pol
                  &gbl_tranlog_maxpoll, 0, NULL, NULL, NULL, NULL);
 REGISTER_TUNABLE("physrep_debug", "Print extended physrep trace. (Default: off)", TUNABLE_BOOLEAN, &gbl_physrep_debug,
                  0, NULL, NULL, NULL, NULL);
+REGISTER_TUNABLE("physrep_lag_trace_secs",
+                 "Seconds between physrep trace lines showing the lag measured at the last applied commit or "
+                 "checkpoint; 0 disables. (Default: 300)",
+                 TUNABLE_INTEGER, &gbl_physrep_lag_trace_secs, 0, NULL, NULL, NULL, NULL);
 REGISTER_TUNABLE("physrep_exit_on_invalid_logstream", "Exit physreps on invalid logstream.  (Default: off)",
                  TUNABLE_BOOLEAN, &gbl_physrep_exit_on_invalid_logstream, 0, NULL, NULL, NULL, NULL);
 REGISTER_TUNABLE("physrep_fanout",
