@@ -95,7 +95,7 @@ fi
 
 export HOSTNAME=${HOSTNAME:-`hostname`}
 export CLEANUPDBDIR=${CLEANUPDBDIR:-1}
-export VERIFY_DB_AT_FINISH=${VERIFY_DB_AT_FINISH:-$((2-CLEANUPDBDIR))} # if not specified, depend on $CLEANUPDBDIR
+export VERIFY_DB_AT_FINISH=${VERIFY_DB_AT_FINISH:-0} # off, as in CI; opt in with VERIFY_DB_AT_FINISH=1
 source $TESTSROOTDIR/setup.common
 export PATH="${paths}/:${PATH}"
 export pmux_port=${PMUXPORT:-5105}  # assign to 5105 if it was not set as a make parameter

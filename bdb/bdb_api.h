@@ -1007,6 +1007,8 @@ void bdb_make_seqnum(seqnum_type *seqnum, uint32_t logfile, uint32_t logbyte);
 
 int bdb_wait_for_seqnum_from_all(bdb_state_type *bdb_state,
                                  seqnum_type *seqnum);
+/* Wait until this replica has applied every transaction it has locked */
+void bdb_wait_for_locked_txns(bdb_state_type *bdb_state);
 int bdb_wait_for_seqnum_from_node(bdb_state_type *bdb_state,
                                   seqnum_type *seqnum, struct interned_string *host);
 int bdb_wait_for_seqnum_from_node_timeout(bdb_state_type *bdb_state,

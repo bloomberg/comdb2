@@ -148,6 +148,57 @@ function test_comdb2_files_skips_dir_on_excluded_list() {
 	)
 }
 
+function test_comdb2_files_limit_offset() {
+	(
+		# Given
+		local -r dbname=$1 dbdir=$2 tablename=$3
+		local rows
+
+		# When/Then
+		rows=$(cdb2sql -tabs $dbname local "select filename from $tablename limit 1") || return 1
+		(( $(echo "$rows" | grep -c .) == 1 )) || return 1
+
+		rows=$(cdb2sql -tabs $dbname local "select filename from $tablename limit 2 offset 1") || return 1
+		(( $(echo "$rows" | grep -c .) == 2 )) || return 1
+
+		rows=$(cdb2sql -tabs $dbname local "select filename from $tablename limit 1 offset 1000000000") || return 1
+		[[ -z "$rows" ]] || return 1
+
+		# Old logs can be deleted between these two queries, so compare files that stay put.
+		local first_two second
+		first_two=$(cdb2sql -tabs $dbname local "select filename from $tablename where filename like 'sqlite_stat%' limit 2") || return 1
+		second=$(cdb2sql -tabs $dbname local "select filename from $tablename where filename like 'sqlite_stat%' limit 1 offset 1") || return 1
+		[[ -n "$second" && "$second" == "$(echo "$first_two" | sed -n 2p)" ]] || return 1
+
+		local last_log max_log
+		last_log=$(cdb2sql -tabs $dbname local "select filename from $tablename where filename like 'log.%' order by filename desc limit 1") || return 1
+		max_log=$(cdb2sql -tabs $dbname local "select max(filename) from $tablename where filename like 'log.%'") || return 1
+		[[ "$last_log" == log.* && "$last_log" == "$max_log" ]] || return 1
+	)
+}
+
+function test_comdb2_files_rejects_unsupported_constraints() {
+	(
+		# Given
+		local -r dbname=$1 dbdir=$2 tablename=$3
+		local -a queries=(
+			"select filename from $tablename where filename = 'x'"
+			"select filename from $tablename where filename > 'log'"
+		)
+		if [[ "$tablename" == "comdb2_files" ]]; then
+			queries+=("select filename from $tablename where chunk_size like '1%'")
+		fi
+
+		# When/Then
+		local query out
+		for query in "${queries[@]}"; do
+			out=$(cdb2sql -tabs $dbname local "$query" 2>&1) && return 1
+			[[ "$out" == *"SQL logic error"* ]] || return 1
+		done
+		return 0
+	)
+}
+
 function runtest {
 	local dbname=$1 dbdir=$2
 	local tests=$(compgen -A function | grep -oh "test_\w*")

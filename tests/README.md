@@ -184,6 +184,10 @@ The test scripts will cleanup the DB directory on a successful test. If you
 want to keep the test directory, specify as a parameter `make CLEANUPDBDIR=0` 
 and the DB and will remain intact after test exit. 
 
+As in CI, a test does not verify its database when it finishes. To run the
+logical verify of every table and `cdb2_verify` on every data file at the end
+of each test, specify `make VERIFY_DB_AT_FINISH=1`.
+
 ## Good ideas/practices
 
 Show what commands you're running to make the output easier to debug, if

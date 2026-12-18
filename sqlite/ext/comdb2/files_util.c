@@ -401,6 +401,9 @@ int files_util_best_index(sqlite3_vtab *tab, sqlite3_index_info *pIdxInfo)
     pConstraint = pIdxInfo->aConstraint;
     for (i = 0; i < pIdxInfo->nConstraint; i++, pConstraint++) {
         if (pConstraint->usable == 0) continue;
+        /* LIMIT and OFFSET arrive as constraints whose iColumn is not a real column. */
+        if (pConstraint->op == SQLITE_INDEX_CONSTRAINT_LIMIT ||
+            pConstraint->op == SQLITE_INDEX_CONSTRAINT_OFFSET) continue;
         switch (pConstraint->iColumn) {
         case FILES_COLUMN_FILENAME:
             if (pConstraint->op != SQLITE_INDEX_CONSTRAINT_LIKE) {
