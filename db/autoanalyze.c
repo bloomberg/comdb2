@@ -31,6 +31,7 @@
 #include <ctrace.h>
 #include <autoanalyze.h>
 #include <sqlstat1.h>
+#include <str0.h>
 #include "sc_util.h"
 #include "comdb2_atomic.h"
 
@@ -70,14 +71,16 @@ void reset_aa_counter(char *tblname)
     XCHANGE64(tbl->aa_needs_analyze_time, 0);
 
     if (save_freq > 0 && thedb->master == gbl_myhostname) {
-        // save updated counter
+        /* save updated counter; tblname may be the sql alias of a partition
+         * shard, but the counters are loaded and saved under the real table
+         * name */
         const char *str = "0";
-        bdb_set_table_parameter(NULL, tblname, aa_counter_str, str);
+        bdb_set_table_parameter(NULL, tbl->tablename, aa_counter_str, str);
 
         char epoch[30] = {0};
         sprintf(epoch, "%lld", (long long)tbl->aa_lastepoch);
-        bdb_set_table_parameter(NULL, tblname, aa_lastepoch_str, epoch);
-        bdb_set_table_parameter(NULL, tblname, aa_needs_analyze_time_str, str);
+        bdb_set_table_parameter(NULL, tbl->tablename, aa_lastepoch_str, epoch);
+        bdb_set_table_parameter(NULL, tbl->tablename, aa_needs_analyze_time_str, str);
     }
 
     BDB_RELLOCK();
@@ -97,6 +100,39 @@ void reset_aa_counter(char *tblname)
         strftime(outresult, sizeof(outresult), "%F %T (%s)", &tmresult);                           \
         outresult;                                                                                 \
     })
+
+/* Coverage for an autoanalyze of tblname, which may be the sql alias of a
+ * partition shard.  Analyze would look the saved coverage up under the name
+ * it is given, but coverage is saved under the name the user set it on: the
+ * real table name, or for a partition, the partition name, which applies to
+ * all of its shards (a manual analyze of the partition uses it for every
+ * shard).  Use the table's own setting, else its partition's, else the
+ * default, so that coverage 0 on a partition stops autoanalyze of its shards.
+ */
+static int get_aa_coverage(const char *tblname)
+{
+    char realname[MAXTABLELEN] = {0};
+    char partname[MAXTABLELEN] = {0};
+    int percent = -1;
+
+    bdb_state_type *bdb_state = thedb->bdb_env;
+    BDB_READLOCK(__func__);
+    struct dbtable *tbl = get_dbtable_by_name(tblname);
+    if (tbl) {
+        strncpy0(realname, tbl->tablename, sizeof(realname));
+        if (tbl->timepartition_name)
+            strncpy0(partname, tbl->timepartition_name, sizeof(partname));
+    }
+    BDB_RELLOCK();
+
+    /* get_saved_scale() leaves percent alone if nothing is saved */
+    get_saved_scale(realname[0] ? realname : (char *)tblname, &percent);
+    if (percent < 0 && partname[0])
+        get_saved_scale(partname, &percent);
+    if (percent < 0)
+        percent = bdb_attr_get(thedb->bdb_attr, BDB_ATTR_DEFAULT_ANALYZE_PERCENT);
+    return percent;
+}
 
 /* auto_analyze_table() will be passed a copy of the table name,
  * and it will free it.
@@ -119,10 +155,9 @@ void *auto_analyze_table(void *arg)
     logmsg(LOGMSG_WARN, "%s: STARTING %s\n", __func__, tblname);
     COMDB2BUF *sb = cdb2buf_open(fileno(stdout), 0);
     bdb_thread_event(thedb->bdb_env, BDBTHR_EVENT_START);
-    int percent = bdb_attr_get(thedb->bdb_attr, 
-                               BDB_ATTR_DEFAULT_ANALYZE_PERCENT);
+    int percent = get_aa_coverage(tblname);
 
-    if ((rc = analyze_table(tblname, sb, percent, 0, 1, "auto")) == 0) {
+    if ((rc = analyze_table(tblname, sb, percent, 1, 1, "auto")) == 0) {
         reset_aa_counter(tblname);
     } else {
         logmsg(LOGMSG_ERROR, "%s: analyze_table %s failed rc:%d\n", __func__,
@@ -242,8 +277,11 @@ static long long get_num_rows_from_stat1(struct dbtable *tbldb)
     /* Get the name for this index. */
     strcpy(ix_txt, s->sqlitetag);
 
-    /* create a stat1 record */
-    rc = stat1_ondisk_record(&iq, tbldb->tablename, ix_txt, NULL, (void **)&rec);
+    /* create a stat1 record; sqlite (and thus analyze) knows a time
+     * partition shard by its alias, so its stat1 rows are keyed on the
+     * alias, not on the real table name (see create_sqlmaster_record) */
+    char *stat1_tblname = tbldb->sqlaliasname ? tbldb->sqlaliasname : tbldb->tablename;
+    rc = stat1_ondisk_record(&iq, stat1_tblname, ix_txt, NULL, (void **)&rec);
     if (rc != 0) {
         logmsg(LOGMSG_ERROR,
                "%s: couldn't create ondisk record for sqlite_stat1\n",
@@ -470,8 +508,12 @@ void *auto_analyze_main(void *unused)
                 auto_analyze_running = 1; // will be reset by
                                              // auto_analyze_table()
                 pthread_t analyze;
-                // will be freed in auto_analyze_table()
-                char *tblname = strdup(tbl->tablename);
+                /* Analyze just this shard: a truncate-rollout partition keeps
+                 * the original table as a shard under the partition's name,
+                 * and analyze resolves that name to the whole partition.
+                 * The alias resolves back to this table in reset_aa_counter().
+                 * Will be freed in auto_analyze_table(). */
+                char *tblname = strdup(tbl->sqlaliasname ? tbl->sqlaliasname : tbl->tablename);
                 Pthread_create(&analyze, &gbl_pthread_attr_detached, auto_analyze_table, tblname);
             }
         } else if (save_freq > 0 && (call_counter % save_freq) == 0) {

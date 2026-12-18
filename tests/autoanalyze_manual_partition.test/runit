@@ -1,0 +1,199 @@
+#!/usr/bin/env bash
+bash -n "$0" || exit 1
+source ${TESTSROOTDIR}/tools/runit_common.sh
+source ${TESTSROOTDIR}/tools/write_prompt.sh
+source ${TESTSROOTDIR}/tools/cluster_utils.sh
+
+dbnm=$1
+if [[ -z "$dbnm" ]]; then
+    echo "need a DB name"
+    exit 1
+fi
+
+CHK_AA_TIME=3     # matches lrl.options
+NROWS=50000       # shard 0 size; aa_min_percent 20 => ~10000 writes to trigger
+
+function sql
+{
+    cdb2sql -s ${CDB2_OPTIONS} $dbnm default "$@"
+}
+
+function sql_master
+{
+    if [[ -n "$CLUSTER" ]]; then
+        cdb2sql -s -tabs ${CDB2_OPTIONS} --host $master $dbnm default "$@"
+    else
+        cdb2sql -s -tabs ${CDB2_OPTIONS} $dbnm default "$@"
+    fi
+}
+
+function failexit
+{
+    echo "FAILURE: $1"
+    echo "autoanalyze runs since start of test:"
+    tail -n +$((log_start + 1)) $logfile | grep "auto_analyze_table: STARTING"
+    sql_master "select * from comdb2_auto_analyze_tables"
+    exit 1
+}
+
+master=$(cdb2sql -tabs ${CDB2_OPTIONS} $dbnm default 'exec procedure sys.cmd.send("bdb cluster")' | grep MASTER | cut -f1 -d":" | tr -d '[:space:]')
+if [[ -n "$CLUSTER" ]]; then
+    logfile="$TESTDIR/logs/$dbnm.$master.db"
+else
+    logfile="$TESTDIR/logs/$dbnm.db"
+fi
+[[ -f $logfile ]] || { echo "FAILURE: no log file $logfile"; exit 1; }
+log_start=$(wc -l < $logfile)
+
+# number of autoanalyze runs logged by the master since line $1 of its log
+function aa_runs_since
+{
+    tail -n +$(($1 + 1)) $logfile | grep -c "auto_analyze_table: STARTING"
+}
+
+# the table needs an index: autoanalyze reads the row count from the stat1
+# row of the table's first index
+sql "create table t(a int, b int)" || failexit "create table"
+sql "create index t_a on t(a)" || failexit "create index"
+sql "insert into t select value, value from generate_series(1, $NROWS)" || failexit "insert"
+
+# shard 0 is the original table, still named t, aliased $0_...
+sql "alter table t partitioned by manual retention 3 start 1" || failexit "alter partitioned by manual"
+shard0=$(cdb2sql -tabs ${CDB2_OPTIONS} $dbnm default "select shardname from comdb2_timepartshards where name='t' order by shardname limit 1")
+[[ "$shard0" == \$0_* ]] || failexit "unexpected shard 0 name '$shard0'"
+echo "partition t, shard 0 is $shard0"
+
+# analyze everything once so every shard has stat1 rows (under its alias),
+# and let any autoanalyze caused by the setup inserts run and settle
+sql "analyze t" || failexit "analyze t"
+sleep $((CHK_AA_TIME * 3))
+
+# Phase 1: a steady trickle of inserts into shard 0, enough to clear
+# aa_min_percent_jitter every check but far below aa_min_percent of $NROWS
+# rows.  Autoanalyze must not run.  With the bug it ran every check.
+PHASE1_SECS=30
+mark=$(wc -l < $logfile)
+echo "phase 1: ${PHASE1_SECS}s of 200 inserts/s, $((PHASE1_SECS * 200)) rows total"
+for (( i = 0; i < PHASE1_SECS; i++ )); do
+    sql "insert into t select value, value from generate_series(1, 200)" > /dev/null || failexit "phase 1 insert"
+    sleep 1
+done
+sleep $((CHK_AA_TIME * 2))
+runs=$(aa_runs_since $mark)
+checks=$(( (PHASE1_SECS + CHK_AA_TIME * 2) / CHK_AA_TIME ))
+echo "phase 1: $runs autoanalyze runs in ~$checks checks"
+if (( runs > 0 )); then
+    failexit "autoanalyze ran $runs times in ~$checks chk_aa_time checks for writes of $((PHASE1_SECS * 200 * 100 / NROWS))% of shard 0 (expected 0); it is not reading shard 0's row count from sqlite_stat1"
+fi
+
+# Phase 2: push shard 0 over aa_min_percent.  Exactly one autoanalyze must
+# run, on the shard (by its alias), not on the whole partition.
+mark=$(wc -l < $logfile)
+sql "insert into t select value, value from generate_series(1, $((NROWS / 4)))" || failexit "phase 2 insert"
+for (( i = 0; i < 30; i++ )); do
+    (( $(aa_runs_since $mark) > 0 )) && break
+    sleep 1
+done
+sleep $((CHK_AA_TIME * 4))
+runs=$(aa_runs_since $mark)
+echo "phase 2: $runs autoanalyze runs"
+tail -n +$((mark + 1)) $logfile | grep "auto_analyze_table: STARTING"
+(( runs == 1 )) || failexit "expected exactly 1 autoanalyze after crossing aa_min_percent, got $runs"
+# the table it analyzed is the last word on the line; "t" would mean the
+# whole partition
+analyzed=$(tail -n +$((mark + 1)) $logfile | grep "auto_analyze_table: STARTING" | awk '{print $NF}' | tr -d '\r')
+[[ "${analyzed^^}" == "${shard0^^}" ]] ||
+    failexit "autoanalyze analyzed '$analyzed', expected shard $shard0 by itself"
+
+# Phase 3: restart.  Shard 0's autoanalyze counters must have been saved to
+# llmeta under its real name, so it comes back with the counter that analyze
+# reset, not the count from before the analyze (the reset used to be saved
+# under the alias, which nothing reads).
+sleep $((CHK_AA_TIME * 2))
+echo "phase 3: restarting"
+bounce_database 5 > /dev/null 2>&1 < /dev/null
+for (( i = 0; i < 120; i++ )); do
+    sleep 1
+    [[ "$(sql_master "select 1" 2>/dev/null)" == 1 ]] || continue
+    master=$(cdb2sql -tabs ${CDB2_OPTIONS} $dbnm default 'exec procedure sys.cmd.send("bdb cluster")' 2>/dev/null | grep MASTER | cut -f1 -d":" | tr -d '[:space:]')
+    [[ -n "$master" ]] && [[ "$(sql_master "select 1" 2>/dev/null)" == 1 ]] && break
+done
+(( i < 120 )) || failexit "db did not come back after restart"
+read saved lastrun < <(sql_master "select saved, coalesce(last_run_time, 'NULL') from comdb2_auto_analyze_tables where tablename = 't'" | tr '\t' ' ')
+echo "phase 3: shard 0 after restart: saved counter $saved, last run $lastrun"
+[[ -n "$saved" ]] || failexit "no autoanalyze row for t after restart"
+(( saved < NROWS / 50 )) ||
+    failexit "shard 0 came back with autoanalyze counter $saved after restart (expected about 0, analyze reset it); the reset was not saved under the table's name"
+[[ "$lastrun" != "NULL" ]] ||
+    failexit "shard 0 came back with no last run time after restart; the reset was not saved under the table's name"
+
+# the master may have moved in the restart
+if [[ -n "$CLUSTER" ]]; then
+    logfile="$TESTDIR/logs/$dbnm.$master.db"
+fi
+
+# autoanalyze runs since line $1 of the log that skipped for coverage 0, and
+# that actually analyzed
+function aa_skips_since
+{
+    tail -n +$(($1 + 1)) $logfile | grep -c "coverage for table '.*' is 0, skipping analyze"
+}
+function analyzes_since
+{
+    tail -n +$(($1 + 1)) $logfile | grep -c "Analyze thread starting"
+}
+
+# push the current shard over aa_min_percent and wait for autoanalyze to run;
+# sets "analyzed" to the table it ran on
+function trigger_aa
+{
+    local mark=$1 rows=$2
+    sql "insert into t select value, value from generate_series(1, $rows)" > /dev/null || failexit "$3 insert"
+    for (( i = 0; i < 30; i++ )); do
+        (( $(aa_runs_since $mark) > 0 )) && break
+        sleep 1
+    done
+    sleep $((CHK_AA_TIME * 2))
+    tail -n +$((mark + 1)) $logfile | grep "auto_analyze_table: STARTING\|skipping analyze\|Analyze thread starting"
+    analyzed=$(tail -n +$((mark + 1)) $logfile | grep "auto_analyze_table: STARTING" | tail -1 | awk '{print $NF}' | tr -d '\r')
+}
+
+# Phase 4: coverage 0 on the partition must stop autoanalyze of shard 0.
+# Autoanalyze still triggers, on the shard by its alias, but analyze must skip
+# it rather than look coverage up under the alias and use the default.
+sql "put analyze coverage t 0" || failexit "put analyze coverage t 0"
+sleep $((CHK_AA_TIME * 2))
+mark=$(wc -l < $logfile)
+trigger_aa $mark $((NROWS / 2)) "phase 4"
+runs=$(aa_runs_since $mark)
+echo "phase 4: $runs autoanalyze runs, $(aa_skips_since $mark) skipped for coverage 0, $(analyzes_since $mark) analyzed"
+(( runs > 0 )) || failexit "phase 4: autoanalyze did not trigger on shard 0"
+[[ "${analyzed^^}" == "${shard0^^}" ]] || failexit "phase 4: autoanalyze ran on '$analyzed', expected shard $shard0"
+(( $(analyzes_since $mark) == 0 )) ||
+    failexit "phase 4: autoanalyze analyzed shard 0 with coverage 0 on partition t"
+(( $(aa_skips_since $mark) > 0 )) || failexit "phase 4: no 'coverage is 0, skipping analyze' message"
+
+# Phase 5: the same for a shard other than the original table.  Roll the
+# partition over so writes go to another shard; partition coverage 0 must
+# stop its autoanalyze too.
+mark=$(wc -l < $logfile)
+sql "put counter t increment" > /dev/null || failexit "put counter t increment"
+for (( i = 0; i < 30; i++ )); do
+    newshard=$(tail -n +$((mark + 1)) $logfile | grep "Partition t rolled out" | tail -1 | sed 's/.*new shard \([^ ]*\).*/\1/' | tr -d '\r')
+    [[ -n "$newshard" ]] && break
+    sleep 1
+done
+[[ -n "$newshard" && "${newshard^^}" != "${shard0^^}" ]] || failexit "phase 5: partition t did not roll over to a new shard (got '$newshard')"
+echo "phase 5: partition t rolled over to $newshard"
+sleep $((CHK_AA_TIME * 3))
+mark=$(wc -l < $logfile)
+trigger_aa $mark $((NROWS / 2)) "phase 5"
+runs=$(aa_runs_since $mark)
+echo "phase 5: $runs autoanalyze runs, $(aa_skips_since $mark) skipped for coverage 0, $(analyzes_since $mark) analyzed"
+(( runs > 0 )) || failexit "phase 5: autoanalyze did not trigger on $newshard"
+[[ "${analyzed^^}" == "${newshard^^}" ]] || failexit "phase 5: autoanalyze ran on '$analyzed', expected shard $newshard"
+(( $(analyzes_since $mark) == 0 )) ||
+    failexit "phase 5: autoanalyze analyzed $newshard with coverage 0 on partition t"
+(( $(aa_skips_since $mark) > 0 )) || failexit "phase 5: no 'coverage is 0, skipping analyze' message"
+
+echo "Testcase passed."
