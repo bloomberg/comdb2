@@ -37,6 +37,8 @@ set -x
 #     coordinator still waits for votes aborts, rather than count as a yes vote
 # 38. A participant killed after it may vote but before it prepares, and
 #     restarted while the coordinator still waits for votes, aborts too
+# 54. A coordinator that downgrades and gets mastership back while it waits for
+#     votes keeps running
 ################################################################################
 
 # Validate required environment variables
@@ -3456,6 +3458,83 @@ EOT
     echo "test_pending_table_wait_stops_for_client PASSED"
 }
 
+########################################
+# TEST 54: a coordinator that downgrades and gets mastership back while it
+# waits for votes keeps running.  The secondary sleeps 20s before it prepares
+# (sleep_before_lock), so the coordinator waits for its vote.  The coordinator's
+# master is downgraded meanwhile: the downgrade waits 10s for the running
+# schema change, then goes ahead.  It must stop the wait (the dist-txn aborts),
+# so that taking mastership back does not free the dist-txn under it.  Needs
+# replicants: a standalone master does not downgrade.
+########################################
+function test_coordinator_upgrade_during_vote_wait
+{
+    echo "=== TEST: test_coordinator_upgrade_during_vote_wait ==="
+    if [[ -z "$CLUSTER" ]]; then
+        echo "test_coordinator_upgrade_during_vote_wait needs CLUSTER (run it in tests/docker)"
+        return
+    fi
+    setup_outcome_ddl drop
+    [[ -f $stopfile ]] && return
+
+    local old=$(master_of $DBNAME "$CDB2_OPTIONS") new polls=0
+    local oldlog=$LOGDIR/${DBNAME}.${old}.db upgraded="calling rep_start as master"
+    local waiting=$(coordinator_log_count "coordinator waiting for")
+    set_tunable $DBNAME "$CDB2_OPTIONS" debug_disttxn_trace 1
+    # participants sleep twice this
+    set_tunable $SECONDARY_DBNAME "$SECONDARY_CDB2_OPTIONS" debug_remote_2pc_fault sleep_before_lock:10000
+
+    local out=$TMPDIR/upgrade_during_vote_wait.out start=$SECONDS
+    rm -f $out
+    ( $C_SQL "drop table t" > $out 2>&1; echo "rc $?" >> $out ) &
+    local cpid=$!
+    while (( $(coordinator_log_count "coordinator waiting for") <= waiting )) && (( polls++ < 300 )); do
+        sleep 0.1
+    done
+    local up0=$(grep -c "$upgraded" $oldlog)
+
+    # a transfer from a master running a schema change exits (scabort): downgrade
+    $CDB2SQL_EXE -admin $CDB2_OPTIONS $DBNAME --host $old "exec procedure sys.cmd.send('downgrade')" >/dev/null 2>&1 &
+    polls=0
+    while new=$(master_of $DBNAME "$CDB2_OPTIONS"); [[ -z "$new" || "$new" == "$old" ]]; do
+        if (( polls++ >= 25 )); then
+            fail_exit "test_coordinator_upgrade_during_vote_wait: ${DBNAME} master $old did not downgrade"
+            wait $cpid
+            return
+        fi
+        sleep 1
+    done
+    # the new master aborts the resumed drop; then it can transfer mastership back
+    wait_no_sc_running $DBNAME "$CDB2_OPTIONS" 30
+    echo "${DBNAME} master $old -> $new -> $old"
+    $CDB2SQL_EXE -admin $CDB2_OPTIONS $DBNAME --host $new "exec procedure sys.cmd.send('upgrade $old')" >/dev/null 2>&1
+    polls=0
+    while [[ "$(master_of $DBNAME "$CDB2_OPTIONS")" != "$old" ]] && (( polls++ < 20 )); do
+        sleep 1
+    done
+
+    wait $cpid
+    echo "drop: $(cat $out)"
+    set_tunable $SECONDARY_DBNAME "$SECONDARY_CDB2_OPTIONS" debug_remote_2pc_fault off
+    set_tunable $DBNAME "$CDB2_OPTIONS" debug_disttxn_trace 0
+    # a db still sleeping in a request does not exit cleanly
+    while (( SECONDS - start < 25 )); do sleep 1; done
+
+    if ! block_until_cluster_is_up $DBNAME "$CDB2_OPTIONS" 30; then
+        fail_exit "test_coordinator_upgrade_during_vote_wait: coordinator ${DBNAME} died when $old took mastership back"
+        return
+    fi
+    if (( $(grep -c "$upgraded" $oldlog) <= up0 )); then
+        fail_exit "test_coordinator_upgrade_during_vote_wait: $old did not take mastership back"
+        return
+    fi
+    if ! wait_shards_agree t 90; then
+        fail_exit "test_coordinator_upgrade_during_vote_wait: shards disagree on t"
+        return
+    fi
+    echo "test_coordinator_upgrade_during_vote_wait PASSED"
+}
+
 function run_testcase
 {
     local testcase=$1 start=$SECONDS
@@ -3547,7 +3626,7 @@ for testcase in test_coordinator_decides_abort test_replicant_hides_prepare test
                 test_prepare_record_lists_comdb2_tables test_intrans_wait_keeps_txn \
                 test_pending_table_wait_stops_for_client test_resumed_participant_keeps_counted_vote \
                 test_concurrent_drop_overtakes_drop test_concurrent_drop_overtakes_drop_on_master \
-                test_truncate_undoes_participant_create; do
+                test_coordinator_upgrade_during_vote_wait test_truncate_undoes_participant_create; do
     run_testcase $testcase
     clear_debug_tunables
     [[ -f $stopfile ]] && fail_with_timings
