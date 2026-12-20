@@ -6601,7 +6601,7 @@ static int start_schema_change_tran_wrapper(const char *tblname,
 
     if (arg->lockless) {
         *pview = timepart_reaquire_view(arg->part_name);
-        if (!pview) {
+        if (!*pview) {
             logmsg(LOGMSG_ERROR, "%s view %s dropped while processing\n",
                    __func__, arg->part_name);
             return VIEW_ERR_SC;
@@ -6774,7 +6774,7 @@ static int start_schema_change_tran_wrapper_merge(const char *tblname,
 
     if (arg->lockless) {
         *pview = timepart_reaquire_view(arg->part_name);
-        if (!pview) {
+        if (!*pview) {
             logmsg(LOGMSG_ERROR, "%s view %s dropped while processing\n",
                    __func__, arg->part_name);
             return VIEW_ERR_SC;
