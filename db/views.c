@@ -2595,6 +2595,8 @@ int timepart_foreach_shard(int func(const char*, timepart_view_t**, timepart_sc_
             logmsg(LOGMSG_INFO, "%s Applying %p to %s (next shard)\n", __func__,
                    func, next_shard);
             rc = func(next_shard, &view, arg);
+            if (rc)
+                goto done;
         }
     }
 
