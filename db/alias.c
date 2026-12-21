@@ -18,6 +18,7 @@
 #include "sc_util.h"
 #include "bdb_int.h"
 #include "util.h"
+#include "alias.h"
 
 static hash_t *alias_tbl_hash = NULL;
 static pthread_mutex_t alias_tbl_hash_lk = PTHREAD_MUTEX_INITIALIZER;
@@ -132,4 +133,61 @@ void dump_alias_info() {
     Pthread_mutex_unlock(&alias_tbl_hash_lk);
 }
 
+struct alias_snapshot {
+    alias_entry_t *entries;
+    int count;
+};
 
+static int copy_alias(void *obj, void *arg)
+{
+    struct table_alias *t = obj;
+    struct alias_snapshot *snap = arg;
+    alias_entry_t *e = &snap->entries[snap->count];
+    e->alias = strdup(t->alias);
+    e->target = strdup(t->tablename);
+    if (!e->alias || !e->target) {
+        free(e->alias);
+        free(e->target);
+        return -1;
+    }
+    snap->count++;
+    return 0;
+}
+
+/* Snapshot of all aliases; release with free_all_aliases() */
+int get_all_aliases(alias_entry_t **entries, int *count)
+{
+    struct alias_snapshot snap = {0};
+    int nents = 0;
+    int rc = 0;
+
+    *entries = NULL;
+    *count = 0;
+
+    Pthread_mutex_lock(&alias_tbl_hash_lk);
+    if (alias_tbl_hash)
+        hash_info(alias_tbl_hash, NULL, NULL, NULL, NULL, &nents, NULL, NULL);
+    if (nents > 0) {
+        snap.entries = calloc(nents, sizeof(alias_entry_t));
+        if (!snap.entries || hash_for(alias_tbl_hash, copy_alias, &snap))
+            rc = -1;
+    }
+    Pthread_mutex_unlock(&alias_tbl_hash_lk);
+
+    if (rc) {
+        free_all_aliases(snap.entries, snap.count);
+        return rc;
+    }
+    *entries = snap.entries;
+    *count = snap.count;
+    return 0;
+}
+
+void free_all_aliases(alias_entry_t *entries, int count)
+{
+    for (int i = 0; i < count; i++) {
+        free(entries[i].alias);
+        free(entries[i].target);
+    }
+    free(entries);
+}
