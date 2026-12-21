@@ -1747,7 +1747,6 @@ extern char* gbl_foreign_metadb_config;
 extern int gbl_upd_key;
 extern unsigned long long gbl_sqltick;
 extern int gbl_nonames;
-extern int gbl_reject_osql_mismatch;
 extern int gbl_abort_on_clear_inuse_rqid;
 extern int gbl_abort_on_dirty_ireq_release;
 
@@ -3649,8 +3648,6 @@ int setup_net_listen_all(struct dbenv *dbenv);
 extern int gbl_no_env;
 
 extern int gbl_hostname_refresh_time;
-
-extern int gbl_bbenv;
 
 extern int gbl_maxblobretries;
 

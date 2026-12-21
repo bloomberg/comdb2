@@ -35,9 +35,6 @@ REGISTER_TUNABLE("abort_during_downgrade_if_scs_dont_stop", "Abort if scs don't 
 REGISTER_TUNABLE("abort_on_in_use_rqid", NULL, TUNABLE_BOOLEAN,
                  &gbl_abort_on_clear_inuse_rqid, READONLY | NOARG, NULL, NULL,
                  NULL, NULL);
-REGISTER_TUNABLE("accept_osql_mismatch", NULL, TUNABLE_BOOLEAN,
-                 &gbl_reject_osql_mismatch, READONLY | INVERSE_VALUE | NOARG,
-                 NULL, NULL, NULL, NULL);
 REGISTER_TUNABLE("allow_lua_print", "Enable to allow stored "
                                     "procedures to print trace on "
                                     "DB's stdout. (Default: off)",
@@ -88,8 +85,6 @@ REGISTER_TUNABLE("archive_on_init",
                  NULL, NULL, NULL);
 REGISTER_TUNABLE("badwrite_intvl", NULL, TUNABLE_INTEGER,
                  &gbl_test_badwrite_intvl, READONLY, NULL, NULL, NULL, NULL);
-REGISTER_TUNABLE("bbenv", NULL, TUNABLE_BOOLEAN, &gbl_bbenv,
-                 DEPRECATED_TUNABLE | READONLY | NOARG, NULL, NULL, NULL, NULL);
 REGISTER_TUNABLE("blob_mem_mb", "Blob allocator: Sets the max "
                                 "memory limit to allow for blob "
                                 "values (in MB). (Default: 0)",
@@ -619,9 +614,6 @@ REGISTER_TUNABLE("enable_tagged_api",
                  "Enables tagged api requests. (Default: on)", TUNABLE_BOOLEAN,
                  &gbl_disable_tagged_api, INVERSE_VALUE | NOARG, NULL, NULL,
                  NULL, NULL);
-REGISTER_TUNABLE("epochms_repts", NULL, TUNABLE_BOOLEAN,
-                 &gbl_berkdb_epochms_repts, READONLY | NOARG, NULL, NULL, NULL,
-                 NULL);
 REGISTER_TUNABLE("erroff", "Disables 'erron'", TUNABLE_BOOLEAN, &db->errstaton, INVERSE_VALUE | READONLY | NOARG, NULL,
                  NULL, NULL, NULL);
 REGISTER_TUNABLE("erron", NULL, TUNABLE_BOOLEAN, &db->errstaton, READONLY | NOARG, NULL, NULL, NULL, NULL);
@@ -663,8 +655,6 @@ REGISTER_TUNABLE("fdb_watchdog_alerts", "Output only, reports how many fdb watch
                  TUNABLE_INTEGER, &gbl_fdb_watchdog_alerts, READONLY, NULL, NULL, NULL, NULL);
 REGISTER_TUNABLE("forbid_ulonglong", "Disallow u_longlong. (Default: on)", TUNABLE_BOOLEAN, &gbl_forbid_ulonglong,
                  NOARG | READEARLY, NULL, NULL, NULL, NULL);
-REGISTER_TUNABLE("force_highslot", NULL, TUNABLE_BOOLEAN, &gbl_force_highslot, READONLY | NOARG, NULL, NULL, NULL,
-                 NULL);
 REGISTER_TUNABLE("foreign_db_resolve_local", NULL, TUNABLE_BOOLEAN, &gbl_fdb_resolve_local, NOARG | READEARLY, NULL,
                  NULL, NULL, NULL);
 REGISTER_TUNABLE("foreign_db_resolve_tier",
@@ -963,9 +953,6 @@ REGISTER_TUNABLE("nodeid", NULL, TUNABLE_INTEGER, &gbl_mynodeid, READONLY, NULL,
                  NULL, NULL, NULL);
 REGISTER_TUNABLE("noearly", "Disables 'early'", TUNABLE_BOOLEAN, &gbl_early,
                  INVERSE_VALUE | READONLY | NOARG, NULL, NULL, NULL, NULL);
-REGISTER_TUNABLE("no_epochms_repts", "Disables 'epochms_repts'",
-                 TUNABLE_BOOLEAN, &gbl_berkdb_epochms_repts,
-                 INVERSE_VALUE | READONLY | NOARG, NULL, NULL, NULL, NULL);
 REGISTER_TUNABLE("no_exit_on_internal_failure",
                  "Disables 'exit_on_internal_failure'", TUNABLE_BOOLEAN,
                  &gbl_exit_on_internal_error, INVERSE_VALUE | READONLY | NOARG,
@@ -1139,9 +1126,6 @@ REGISTER_TUNABLE("debug_lock_get_list_copy_compare",
                  "Compare the lock-list against original after lock-get-list.  (Default: off)", TUNABLE_BOOLEAN,
                  &gbl_debug_lock_get_list_copy_compare, 0, NULL, NULL, NULL, NULL);
 
-REGISTER_TUNABLE("reject_osql_mismatch", "(Default: on)", TUNABLE_BOOLEAN,
-                 &gbl_reject_osql_mismatch, READONLY | NOARG, NULL, NULL, NULL,
-                 NULL);
 REGISTER_TUNABLE("repchecksum",
                  "Enable to perform additional checksumming of replication "
                  "stream. Note: Log records in replication stream already have "

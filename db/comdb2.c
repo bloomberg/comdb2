@@ -269,7 +269,6 @@ unsigned long long gbl_sqltick;
 int gbl_watchdog_watch_threshold = 60;
 int gbl_watchdog_disable_at_start = 0; /* don't enable watchdog on start */
 int gbl_nonames = 1;
-int gbl_reject_osql_mismatch = 1;
 int gbl_abort_on_clear_inuse_rqid = 1;
 int gbl_abort_on_dirty_ireq_release = 0;
 int gbl_archive_on_init = 1;
@@ -446,7 +445,6 @@ int gbl_max_incoherent_nodes = 1;       /* immediate alarm if more than
 
 int gbl_bad_lrl_fatal = 0;
 
-int gbl_force_highslot = 0;
 int gbl_num_contexts = 16;
 int gbl_buffers_per_context = 255;
 
@@ -658,7 +656,6 @@ int gbl_udp = 1;
 
 int gbl_berkdb_verify_skip_skipables = 0;
 
-int gbl_berkdb_epochms_repts = 0;
 
 int gbl_decimal_rounding = DEC_ROUND_HALF_EVEN;
 int gbl_sparse_lockerid_map = 1;
@@ -806,7 +803,6 @@ int gbl_mifid2_datetime_range = 1;
 
 int gbl_early_verify = 1;
 
-int gbl_bbenv;
 extern int gbl_legacy_defaults;
 
 int64_t gbl_temptable_created;
