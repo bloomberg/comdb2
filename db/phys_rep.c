@@ -67,7 +67,9 @@ static unsigned int lag_file, lag_offset;
 static time_t lag_measured, lag_last_trace;
 /* The leader waits for its cluster to ack each applied commit; costs a round trip per commit */
 int gbl_physrep_wait_cluster_acks = 0;
-static int commits_since_wait = 0;
+/* With the wait on, schema-change rebuild commits wait on only every Nth (a master waits every num_record_converts) */
+int gbl_physrep_wait_cluster_acks_sc_every = 100;
+static int sc_commits_since_wait = 0;
 int gbl_physrep_reconnect_interval = 3600; // force re-registration every hour
 int gbl_physrep_reconnect_penalty = 0;
 int gbl_blocking_physrep = 1;
@@ -855,20 +857,17 @@ static LOG_INFO handle_record(cdb2_hndl_tp *repl_db, LOG_INFO prev_info)
         /* The systable returns the tagged on-disk rectype; is_commit() wants it bare */
         u_int32_t bare_rectype = (u_int32_t)*rectype;
         normalize_rectype(&bare_rectype);
-        int wait_acks = gbl_physrep_wait_cluster_acks > 0 && is_commit(bare_rectype);
+        int wait_acks = gbl_physrep_wait_cluster_acks && is_commit(bare_rectype);
+        /* Rebuild commits (flagged by the source): like a master during a schema change, wait on only every
+         * Nth; its ack covers the earlier ones since acks are cumulative */
         if (wait_acks && physrep_commit_skips_map(thedb->bdb_env, blob)) {
-            wait_acks = 0;
-            if (gbl_physrep_debug) {
-                physrep_logmsg(LOGMSG_USER,
-                               "%s:%d: Commit record (lsn %d:%d) is flagged sc-skip-map, not waiting for acks\n",
-                               __func__, __LINE__, file, offset);
+            if (++sc_commits_since_wait < gbl_physrep_wait_cluster_acks_sc_every) {
+                wait_acks = 0;
+            } else {
+                sc_commits_since_wait = 0;
             }
         }
-        /* Like a master during a schema change, only every Nth commit waits; its ack covers the earlier ones */
-        if (wait_acks && ++commits_since_wait < gbl_physrep_wait_cluster_acks)
-            wait_acks = 0;
         if (wait_acks) {
-            commits_since_wait = 0;
             if (gbl_physrep_debug) {
                 physrep_logmsg(LOGMSG_USER, "%s:%d: Got commit record (lsn %d:%d), going to wait for other nodes to ack\n",
                                __func__, __LINE__, file, offset);

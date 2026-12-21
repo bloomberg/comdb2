@@ -615,6 +615,7 @@ extern int gbl_blocking_physrep;
 extern int gbl_physrep_debug;
 extern int gbl_physrep_lag_trace_secs;
 extern int gbl_physrep_wait_cluster_acks;
+extern int gbl_physrep_wait_cluster_acks_sc_every;
 extern int gbl_physrep_exit_on_invalid_logstream;
 extern int gbl_physrep_fanout;
 extern int gbl_physrep_hung_replicant_check_freq_sec;

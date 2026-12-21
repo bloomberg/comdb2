@@ -796,6 +796,7 @@
 (name='physrep_update_registry_interval', description='Physrep update-registry interval. (Default: 60)', type='INTEGER', value='60', read_only='N')
 (name='physrep_verify_source_range', description='Physrep verifies a candidate source's live log range covers its LSN before connecting. Schema-independent (queries the source directly); no compatibility concerns. (Default: on)', type='BOOLEAN', value='ON', read_only='N')
 (name='physrep_wait_cluster_acks', description='The leader of a clustered physrep waits for every cluster node to ack each commit it applies. This costs a round trip per commit and slows catch-up after large rebuilds. (Default: off)', type='BOOLEAN', value='OFF', read_only='N')
+(name='physrep_wait_cluster_acks_sc_every', description='With physrep_wait_cluster_acks on, commits the source flagged as schema-change rebuild writes wait for cluster acks on only every Nth, as a master does. (Default: 100)', type='INTEGER', value='100', read_only='N')
 (name='physrepsqlpool.dump_on_full', description='Dump status on full queue.', type='BOOLEAN', value='ON', read_only='N')
 (name='physrepsqlpool.exit_on_error', description='Exit on pthread error.', type='BOOLEAN', value='ON', read_only='N')
 (name='physrepsqlpool.linger', description='Thread linger time (in seconds).', type='INTEGER', value='30', read_only='N')
