@@ -2932,6 +2932,15 @@ static int prepared_count = 0;
 static int blkcnt = 0;
 __thread int waitdie_deadlock;
 
+/* a wait holding no row locks: prepared lock-desired waiters need not wait for it */
+void disttxn_lockless_wait(int start)
+{
+    Pthread_mutex_lock(&blklk);
+    prepared_count += start ? 1 : -1;
+    Pthread_cond_broadcast(&blkcd);
+    Pthread_mutex_unlock(&blklk);
+}
+
 void abort_disttxn(struct ireq *iq, int rc, int outrc)
 {
     if (iq->disttxn_failed)
@@ -3012,13 +3021,16 @@ static int disttxn_ddl_vote(struct ireq *iq, tran_type *parent_trans, void *bske
 
     assert(iq->sorese->is_coordinator);
     /* bplog_schemachange_wait collected every yes vote before the schema lock */
-    if (coordinator_ddl_write_decision(parent_trans, dist_txnid) == 0)
+    int wrc = coordinator_ddl_write_decision(parent_trans, dist_txnid);
+    if (wrc == 0)
         return 0;
     coordinator_ddl_committed(dist_txnid, -1);
     err->errcode = ERR_DIST_ABORT;
     *outrc = ERR_BLOCK_FAILED;
     iq->sorese->rcout = *outrc + err->errcode;
-    snprintf(iq->errstat.errstr, ERRSTAT_STR_SZ, "failed writing to disttxn table");
+    snprintf(iq->errstat.errstr, ERRSTAT_STR_SZ, "%s",
+             wrc == LOCK_DESIRED ? "distributed schema change aborted by a master change"
+                                 : "failed writing to disttxn table");
     return -1;
 }
 
@@ -3105,7 +3117,14 @@ static void disttxn_ddl_committed(struct ireq *iq, int commit_rc, struct block_e
     }
     if (coordinator_ddl_committed(dist_txnid, rc) == HAS_COMMITTED) {
         if (gbl_coordinator_wait_propagate) {
-            coordinator_wait_propagate(dist_txnid);
+            if (coordinator_wait_propagate(dist_txnid)) {
+                /* ERR_BLOCK_FAILED keeps handle_op_local from rewriting it to ERR_NOMASTER */
+                *outrc = ERR_BLOCK_FAILED;
+                iq->sorese->rcout = ERR_INTERNAL;
+                snprintf(iq->errstat.errstr, ERRSTAT_STR_SZ,
+                         "distributed schema change committed, but participant propagation was not confirmed");
+                logmsg(LOGMSG_ERROR, "%s: %s: %s\n", __func__, dist_txnid, iq->errstat.errstr);
+            }
         } else {
             coordinator_resolve(dist_txnid);
         }
@@ -6183,6 +6202,11 @@ add_blkseq:
                             irc = BDBERR_NOT_DURABLE;
                         }
                         if (dist_ddl && !backed_out) {
+                            /* its waits take the bdb lock: drop commit_lock first (lock order) */
+                            if (hascommitlock) {
+                                Pthread_rwlock_unlock(&commit_lock);
+                                hascommitlock = 0;
+                            }
                             disttxn_ddl_committed(iq, irc, &err, &outrc);
                             irc = 0; /* handled: a not-durable wait must not fail a logged commit */
                         }
@@ -6252,7 +6276,21 @@ add_blkseq:
                                     irc = trans_commit_adaptive(iq, parent_trans, source_host);
                                     if (iq->sorese->is_coordinator) {
                                         if (gbl_coordinator_wait_propagate) {
-                                            coordinator_wait_propagate(iq->sorese->dist_txnid);
+                                            /* the wait takes the bdb lock: drop commit_lock first (lock order) */
+                                            if (hascommitlock) {
+                                                Pthread_rwlock_unlock(&commit_lock);
+                                                hascommitlock = 0;
+                                            }
+                                            if (coordinator_wait_propagate(iq->sorese->dist_txnid) && !irc) {
+                                                iq->disttxn_ddl_logged = 1;
+                                                outrc = ERR_BLOCK_FAILED; /* not rewritten to ERR_NOMASTER */
+                                                iq->sorese->rcout = ERR_INTERNAL;
+                                                snprintf(iq->errstat.errstr, ERRSTAT_STR_SZ,
+                                                         "distributed transaction committed, but participant "
+                                                         "propagation was not confirmed");
+                                                logmsg(LOGMSG_ERROR, "%s: %s: %s\n", __func__, iq->sorese->dist_txnid,
+                                                       iq->errstat.errstr);
+                                            }
                                         } else {
                                             coordinator_resolve(iq->sorese->dist_txnid);
                                         }
@@ -6664,7 +6702,7 @@ add_blkseq:
 
     /* At this stage it's not a replay so we either committed a transaction
      * or we had to abort. */
-    if (outrc == 0) {
+    if (outrc == 0 || iq->disttxn_ddl_logged) {
         /* Committed new sqlite_stat1 statistics from analyze - reload sqlite
          * engines */
         iq->dbenv->txns_committed++;
@@ -6850,7 +6888,7 @@ static int toblock_main(struct javasp_trans_state *javasp_trans_handle, struct i
     if (!gbl_all_prepare_leak)
         bdb_assert_notran(thedb->bdb_env);
 
-    /* a logged 2pc schema change committed though the request reports an unknown outcome */
+    /* a logged 2pc transaction committed even if the request reports an error */
     if (rc == 0 || iq->disttxn_ddl_logged) {
         osql_postcommit_handle(iq);
         handle_postcommit_bpfunc(iq);
