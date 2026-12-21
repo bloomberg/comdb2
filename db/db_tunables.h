@@ -345,7 +345,8 @@ REGISTER_TUNABLE(
     "debug_remote_2pc_fault",
     "Remote 2pc schema change faults, comma-separated: fail_prepare, fail_commit, fail_commit_wait, "
     "fail_coordinator_commit, fail_finalize, exit_before_prepare, exit_after_give_up, commit_during_upgrade, "
-    "sleep_before_lock:MS, fail_redo_finalize[:N], resumed_lock_desired[:N]; off clears them.  (Default: off)",
+    "sleep_before_lock:MS, fail_redo_finalize[:N], resumed_lock_desired[:N], delay_propagated:MS, hold_propagate_wait; "
+    "off clears them.  (Default: off)",
     TUNABLE_STRING, &gbl_debug_remote_2pc_fault, EXPERIMENTAL | INTERNAL, NULL, NULL, debug_remote_2pc_fault_update,
     NULL);
 REGISTER_TUNABLE("debug_exit_participant_after_prepare", "Participant exits after successful prepare.  (Default: off)",

@@ -3456,6 +3456,292 @@ EOT
     echo "test_pending_table_wait_stops_for_client PASSED"
 }
 
+# Move the coordinator's mastership off old, printing the new master (empty
+# if it could not): other stops at the first other master; same keeps
+# downgrading whichever node is master until old is elected again
+function move_coordinator_mastership
+{
+    local how=$1 old=$2 cur tries moved=0
+    for (( tries = 0; tries < 20; tries++ )); do
+        cur=$(master_of $DBNAME "$CDB2_OPTIONS")
+        [[ -n "$cur" && "$cur" != "$old" ]] && moved=1
+        [[ "$how" == "other" && $moved == 1 ]] && { echo $cur; return; }
+        [[ "$how" == "same" && $moved == 1 && "$cur" == "$old" ]] && { echo $cur; return; }
+        [[ -n "$cur" ]] && $CDB2SQL_EXE -admin $CDB2_OPTIONS $DBNAME --host $cur \
+            "exec procedure sys.cmd.send('downgrade')" >/dev/null 2>&1
+        sleep 3
+    done
+}
+
+########################################
+# TEST 54-57: a coordinator that loses mastership while it waits for its
+# participants to propagate stops waiting.  The quaternary delays telling the
+# coordinator it propagated (delay_propagated), so the coordinator, its
+# decision durable, keeps waiting.  Its master then loses mastership: to
+# another node (other), or it is downgraded and later elected again (same, as
+# in TEST 35, where that upgrade freed the dist-txn under the waiting
+# coordinator and the node aborted).  The coordinator must stop waiting, every
+# coordinator node stay up, and the outcome reach every shard: the drop (ddl)
+# or the insert (dml).  Needs replicants.
+########################################
+function coordinator_loses_mastership_in_propagate_wait
+{
+    local kind=$1 how=$2 name=test_${1}_coordinator_loses_mastership_to_${2}
+    echo "=== TEST: $name ==="
+    if [[ -z "$CLUSTER" ]]; then
+        echo "$name needs CLUSTER (run it in tests/docker)"
+        return
+    fi
+    setup_outcome_ddl drop
+    [[ -f $stopfile ]] && return
+
+    local sql="drop table t"
+    if [[ "$kind" == "dml" ]]; then
+        # a generic sharded t does not route writes: a remote write to the
+        # quaternary makes it a 2pc participant, but only in a transaction
+        # (a standalone remote write autocommits on the remote)
+        $S3_SQL "drop table if exists u" >/dev/null 2>&1
+        if ! $S3_SQL "create table u(a int)" >/dev/null; then
+            fail_exit "$name: could not create u on ${QUATERNARY_DBNAME}"
+            return
+        fi
+        sql=$'begin\ninsert into '"${QUATERNARY_DBNAME}"$'.u(a) select value from generate_series(1, 100)\ncommit'
+    fi
+    local old=$(master_of $DBNAME "$CDB2_OPTIONS")
+    local delayed=$(quaternary_log_count "delaying propagated")
+    local lost=$(coordinator_log_count "lost mastership")
+    # cleared below, which ends the delay
+    set_tunable $QUATERNARY_DBNAME "$QUATERNARY_CDB2_OPTIONS" debug_remote_2pc_fault delay_propagated:90000
+
+    local out=$TMPDIR/${name}.out
+    rm -f $out
+    ( $C_SQL - <<< "$sql" > $out 2>&1; echo "rc $?" >> $out ) &
+    local cpid=$!
+    if ! wait_quaternary_log "delaying propagated" 30 $delayed; then
+        set_tunable $QUATERNARY_DBNAME "$QUATERNARY_CDB2_OPTIONS" debug_remote_2pc_fault off
+        wait $cpid
+        fail_exit "$name: ${QUATERNARY_DBNAME} did not delay telling the coordinator it propagated: $(cat $out)"
+        return
+    fi
+    echo "coordinator master $old waits for ${QUATERNARY_DBNAME} to propagate"
+
+    local new=$(move_coordinator_mastership $how $old)
+    if [[ -z "$new" ]]; then
+        set_tunable $QUATERNARY_DBNAME "$QUATERNARY_CDB2_OPTIONS" debug_remote_2pc_fault off
+        wait $cpid
+        fail_exit "$name: could not move ${DBNAME}'s mastership ($how) from $old"
+        return
+    fi
+    echo "${DBNAME} master moved $old -> $new ($how)"
+
+    local waited=0
+    while (( $(coordinator_log_count "lost mastership") <= lost )); do
+        if (( waited++ >= 60 )); then
+            set_tunable $QUATERNARY_DBNAME "$QUATERNARY_CDB2_OPTIONS" debug_remote_2pc_fault off
+            wait $cpid
+            fail_exit "$name: coordinator $old kept waiting for ${QUATERNARY_DBNAME} to propagate after losing mastership"
+            return
+        fi
+        sleep 1
+    done
+    echo "coordinator $old stopped waiting; ${DBNAME} master is now $(master_of $DBNAME "$CDB2_OPTIONS")"
+
+    set_tunable $QUATERNARY_DBNAME "$QUATERNARY_CDB2_OPTIONS" debug_remote_2pc_fault off
+    wait $cpid
+    # what the client is told about a master change is not settled here
+    echo "$kind: $(cat $out)"
+
+    if ! block_until_cluster_is_up $DBNAME "$CDB2_OPTIONS" 60; then
+        fail_exit "$name: a coordinator node went down"
+        return
+    fi
+    if [[ "$kind" == "ddl" ]]; then
+        verify_ddl_outcome drop 1
+        [[ -f $stopfile ]] && return
+    else
+        local count="" waited=0
+        while count=$($S3_SQLT "select count(*) from u" 2>/dev/null); [[ "$count" != "100" ]]; do
+            if (( waited++ >= 30 )); then
+                fail_exit "$name: ${QUATERNARY_DBNAME}'s u has $count rows, not the 100 the committed insert wrote"
+                return
+            fi
+            sleep 1
+        done
+        $S3_SQL "drop table u" >/dev/null 2>&1
+    fi
+    echo "$name PASSED"
+}
+
+function test_ddl_coordinator_loses_mastership_to_other
+{
+    coordinator_loses_mastership_in_propagate_wait ddl other
+}
+
+function test_ddl_coordinator_loses_mastership_to_same
+{
+    coordinator_loses_mastership_in_propagate_wait ddl same
+}
+
+function test_dml_coordinator_loses_mastership_to_other
+{
+    coordinator_loses_mastership_in_propagate_wait dml other
+}
+
+function test_dml_coordinator_loses_mastership_to_same
+{
+    coordinator_loses_mastership_in_propagate_wait dml same
+}
+
+########################################
+# TEST 58: a coordinator that loses mastership while it collects votes
+# aborts.  The quaternary sleeps before it prepares (sleep_before_lock), so the
+# coordinator waits for its vote, holding no bdb lock: a downgrade neither
+# waits for it nor shows it a lock-desired.  Its master is moved to another
+# node meanwhile.  The coordinator must not go on to decide on a node that is
+# no longer master: the drop is aborted on every shard, and every coordinator
+# node stays up.  Needs replicants.
+########################################
+function test_coordinator_loses_mastership_collecting_votes
+{
+    echo "=== TEST: test_coordinator_loses_mastership_collecting_votes ==="
+    if [[ -z "$CLUSTER" ]]; then
+        echo "test_coordinator_loses_mastership_collecting_votes needs CLUSTER (run it in tests/docker)"
+        return
+    fi
+    setup_outcome_ddl drop
+    [[ -f $stopfile ]] && return
+
+    local old=$(master_of $DBNAME "$CDB2_OPTIONS")
+    local slept=$(quaternary_log_count "before taking the schema lock on debug tunable")
+    # a participant sleeps twice this: 16s.  It gives up on the vanished coordinator after 10s.
+    set_tunable $QUATERNARY_DBNAME "$QUATERNARY_CDB2_OPTIONS" disttxn_ddl_timeout_ms 10000
+    set_tunable $QUATERNARY_DBNAME "$QUATERNARY_CDB2_OPTIONS" debug_remote_2pc_fault sleep_before_lock:8000
+
+    local out=$TMPDIR/collecting_votes.out
+    rm -f $out
+    ( $C_SQL "drop table t" > $out 2>&1; echo "rc $?" >> $out ) &
+    local cpid=$!
+    if ! wait_quaternary_log "before taking the schema lock on debug tunable" 30 $slept; then
+        wait $cpid
+        fail_exit "test_coordinator_loses_mastership_collecting_votes: ${QUATERNARY_DBNAME} did not sleep before preparing"
+        return
+    fi
+
+    local new=$(move_coordinator_mastership other $old)
+    if [[ -z "$new" ]]; then
+        wait $cpid
+        fail_exit "test_coordinator_loses_mastership_collecting_votes: could not move ${DBNAME}'s mastership off $old"
+        return
+    fi
+    echo "${DBNAME} master moved $old -> $new while the coordinator collected votes"
+
+    wait $cpid
+    echo "drop: $(cat $out)"
+    if grep -q "^rc 0$" $out; then
+        fail_exit "test_coordinator_loses_mastership_collecting_votes: the drop succeeded although its coordinator lost mastership before deciding"
+        return
+    fi
+    if ! block_until_cluster_is_up $DBNAME "$CDB2_OPTIONS" 60; then
+        fail_exit "test_coordinator_loses_mastership_collecting_votes: a coordinator node went down"
+        return
+    fi
+    # the quaternary prepares after its sleep, then learns the abort
+    sleep 20
+    verify_ddl_outcome drop 0
+    [[ -f $stopfile ]] && return
+    echo "test_coordinator_loses_mastership_collecting_votes PASSED"
+}
+
+########################################
+# TEST 59: an upgrade leaves alone a dist-txn its coordinator still waits on
+# As TEST 56, but the coordinator is held in its propagate wait through the
+# master changes (hold_propagate_wait), so its master is downgraded and
+# elected again while it still waits: the upgrade's disttxn_cleanup runs with
+# the coordinator waiting on the dist-txn, as in TEST 35, where it freed the
+# dist-txn under the coordinator and the node aborted.  The cleanup must leave
+# it to the coordinator, which, released, sees the new generation and frees
+# it.  Every coordinator node must stay up and the drop reach every shard.
+# Needs replicants.
+########################################
+function test_upgrade_leaves_waiting_coordinator_dtran
+{
+    local name=test_upgrade_leaves_waiting_coordinator_dtran
+    echo "=== TEST: $name ==="
+    if [[ -z "$CLUSTER" ]]; then
+        echo "$name needs CLUSTER (run it in tests/docker)"
+        return
+    fi
+    setup_outcome_ddl drop
+    [[ -f $stopfile ]] && return
+
+    local old=$(master_of $DBNAME "$CDB2_OPTIONS")
+    local delayed=$(quaternary_log_count "delaying propagated")
+    local left=$(coordinator_log_count "leaving it to the coordinator")
+    local lost=$(coordinator_log_count "lost mastership")
+    # both cleared below: the hold first, then the delay
+    set_tunable $QUATERNARY_DBNAME "$QUATERNARY_CDB2_OPTIONS" debug_remote_2pc_fault delay_propagated:90000
+    set_tunable $DBNAME "$CDB2_OPTIONS" debug_remote_2pc_fault hold_propagate_wait
+
+    local out=$TMPDIR/${name}.out
+    rm -f $out
+    ( $C_SQL "drop table t" > $out 2>&1; echo "rc $?" >> $out ) &
+    local cpid=$!
+    if ! wait_quaternary_log "delaying propagated" 30 $delayed; then
+        set_tunable $DBNAME "$CDB2_OPTIONS" debug_remote_2pc_fault off
+        set_tunable $QUATERNARY_DBNAME "$QUATERNARY_CDB2_OPTIONS" debug_remote_2pc_fault off
+        wait $cpid
+        fail_exit "$name: ${QUATERNARY_DBNAME} did not delay telling the coordinator it propagated: $(cat $out)"
+        return
+    fi
+
+    local new=$(move_coordinator_mastership same $old)
+    if [[ -z "$new" ]]; then
+        set_tunable $DBNAME "$CDB2_OPTIONS" debug_remote_2pc_fault off
+        set_tunable $QUATERNARY_DBNAME "$QUATERNARY_CDB2_OPTIONS" debug_remote_2pc_fault off
+        wait $cpid
+        fail_exit "$name: could not get $old elected ${DBNAME}'s master again"
+        return
+    fi
+    echo "${DBNAME} master moved $old -> $new (same)"
+
+    local waited=0
+    while (( $(coordinator_log_count "leaving it to the coordinator") <= left )); do
+        if (( waited++ >= 30 )); then
+            set_tunable $DBNAME "$CDB2_OPTIONS" debug_remote_2pc_fault off
+            set_tunable $QUATERNARY_DBNAME "$QUATERNARY_CDB2_OPTIONS" debug_remote_2pc_fault off
+            wait $cpid
+            fail_exit "$name: $old's upgrade did not leave the waiting coordinator's dist-txn to it"
+            return
+        fi
+        sleep 1
+    done
+    echo "$old's upgrade left the dist-txn to its waiting coordinator"
+
+    set_tunable $DBNAME "$CDB2_OPTIONS" debug_remote_2pc_fault off
+    waited=0
+    while (( $(coordinator_log_count "lost mastership") <= lost )); do
+        if (( waited++ >= 30 )); then
+            set_tunable $QUATERNARY_DBNAME "$QUATERNARY_CDB2_OPTIONS" debug_remote_2pc_fault off
+            wait $cpid
+            fail_exit "$name: released coordinator $old kept waiting in a later generation"
+            return
+        fi
+        sleep 1
+    done
+    set_tunable $QUATERNARY_DBNAME "$QUATERNARY_CDB2_OPTIONS" debug_remote_2pc_fault off
+    wait $cpid
+    # what the client is told about a master change is not settled here
+    echo "ddl: $(cat $out)"
+
+    if ! block_until_cluster_is_up $DBNAME "$CDB2_OPTIONS" 60; then
+        fail_exit "$name: a coordinator node went down"
+        return
+    fi
+    verify_ddl_outcome drop 1
+    [[ -f $stopfile ]] && return
+    echo "$name PASSED"
+}
+
 function run_testcase
 {
     local testcase=$1 start=$SECONDS
@@ -3547,7 +3833,11 @@ for testcase in test_coordinator_decides_abort test_replicant_hides_prepare test
                 test_prepare_record_lists_comdb2_tables test_intrans_wait_keeps_txn \
                 test_pending_table_wait_stops_for_client test_resumed_participant_keeps_counted_vote \
                 test_concurrent_drop_overtakes_drop test_concurrent_drop_overtakes_drop_on_master \
-                test_truncate_undoes_participant_create; do
+                test_truncate_undoes_participant_create \
+                test_ddl_coordinator_loses_mastership_to_other test_ddl_coordinator_loses_mastership_to_same \
+                test_dml_coordinator_loses_mastership_to_other test_dml_coordinator_loses_mastership_to_same \
+                test_coordinator_loses_mastership_collecting_votes \
+                test_upgrade_leaves_waiting_coordinator_dtran; do
     run_testcase $testcase
     clear_debug_tunables
     [[ -f $stopfile ]] && fail_with_timings
