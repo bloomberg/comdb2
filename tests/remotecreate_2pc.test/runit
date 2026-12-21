@@ -3510,6 +3510,7 @@ function coordinator_loses_mastership_in_propagate_wait
     local old=$(master_of $DBNAME "$CDB2_OPTIONS")
     local delayed=$(quaternary_log_count "delaying propagated")
     local lost=$(coordinator_log_count "lost mastership")
+    local cleared=$(coordinator_log_count "running=0): from osql_clear_sc_running")
     # cleared below, which ends the delay
     set_tunable $QUATERNARY_DBNAME "$QUATERNARY_CDB2_OPTIONS" debug_remote_2pc_fault delay_propagated:90000
 
@@ -3524,6 +3525,20 @@ function coordinator_loses_mastership_in_propagate_wait
         return
     fi
     echo "coordinator master $old waits for ${QUATERNARY_DBNAME} to propagate"
+    # its post-commit does not wait for the participants: sc_running, which an
+    # unelectable master's downgrade waits on, is already clear
+    local waited=0
+    if [[ "$kind" == "ddl" ]]; then
+        while (( $(coordinator_log_count "running=0): from osql_clear_sc_running") <= cleared )); do
+            if (( waited++ >= 10 )); then
+                set_tunable $QUATERNARY_DBNAME "$QUATERNARY_CDB2_OPTIONS" debug_remote_2pc_fault off
+                wait $cpid
+                fail_exit "$name: coordinator $old kept sc_running set while it waited for ${QUATERNARY_DBNAME} to propagate"
+                return
+            fi
+            sleep 1
+        done
+    fi
 
     local new=$(move_coordinator_mastership $how $old)
     if [[ -z "$new" ]]; then
@@ -3534,7 +3549,7 @@ function coordinator_loses_mastership_in_propagate_wait
     fi
     echo "${DBNAME} master moved $old -> $new ($how)"
 
-    local waited=0
+    waited=0
     while (( $(coordinator_log_count "lost mastership") <= lost )); do
         if (( waited++ >= 60 )); then
             set_tunable $QUATERNARY_DBNAME "$QUATERNARY_CDB2_OPTIONS" debug_remote_2pc_fault off
