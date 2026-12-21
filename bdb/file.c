@@ -4305,8 +4305,13 @@ static void delete_log_files_int(bdb_state_type *bdb_state)
                 if (delete_adjacent && filenum <= unpinned_lowfilenum) {
                     static time_t lastwarn;
                     if (now - lastwarn >= 60) {
-                        logmsg(LOGMSG_WARN, "%s: keeping %s for a comdb2_transaction_logs reader at log file %d\n",
-                               __func__, *file, pinned);
+                        /* Pin 1 is a descending or not-yet-positioned scan, which keeps every file */
+                        if (pinned == 1)
+                            logmsg(LOGMSG_WARN, "%s: keeping %s for a descending or opening tranlog reader\n", __func__,
+                                   *file);
+                        else
+                            logmsg(LOGMSG_WARN, "%s: keeping %s for a comdb2_transaction_logs reader at log file %d\n",
+                                   __func__, *file, pinned);
                         lastwarn = now;
                     }
                 }

@@ -186,8 +186,10 @@ static int tranlogNextInt(sqlite3_vtab_cursor *cur)
       pCur->logc->setflags(pCur->logc, DB_LOG_SILENT_ERR);
       pCur->openCursor = 1;
       pCur->data.flags = DB_DBT_REALLOC;
-      /* pin before the first read; tranlogNext() moves it to the file we're on */
-      bdb_log_pin_set(&pCur->pin, pCur->minLsn.file ? pCur->minLsn.file : 1);
+      /* pin before the first read; tranlogNext() moves it to the file we're on.  A descending
+       * scan walks back from its start, so it keeps every file. */
+      bdb_log_pin_set(&pCur->pin,
+                      (pCur->flags & TRANLOG_FLAGS_DESCENDING) || !pCur->minLsn.file ? 1 : pCur->minLsn.file);
 
       if (pCur->minLsn.file == 0) {
           getflags = DB_FIRST;
