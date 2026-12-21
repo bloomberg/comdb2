@@ -79,6 +79,7 @@ struct tranlog_cursor {
   DB_LOGC *logc;             /* Log Cursor */
   DBT data;
   struct bdb_log_pin *pin;   /* Keeps the log file we read from deletion */
+  u_int32_t pinFile;         /* File the last read was in */
 };
 
 static int tranlogConnect(
@@ -186,8 +187,10 @@ static int tranlogNextInt(sqlite3_vtab_cursor *cur)
       pCur->logc->setflags(pCur->logc, DB_LOG_SILENT_ERR);
       pCur->openCursor = 1;
       pCur->data.flags = DB_DBT_REALLOC;
-      /* pin before the first read; tranlogNext() moves it to the file we're on */
-      bdb_log_pin_set(&pCur->pin, pCur->minLsn.file ? pCur->minLsn.file : 1);
+      /* pin before the first read; tranlogNext() moves it to the file we're on.  A descending
+       * scan walks back from its start, so it keeps every file. */
+      bdb_log_pin_set(&pCur->pin,
+                      (pCur->flags & TRANLOG_FLAGS_DESCENDING) || !pCur->minLsn.file ? 1 : pCur->minLsn.file);
 
       if (pCur->minLsn.file == 0) {
           getflags = DB_FIRST;
@@ -390,9 +393,14 @@ static int tranlogNext(sqlite3_vtab_cursor *cur)
 {
   tranlog_cursor *pCur = (tranlog_cursor*)cur;
   int rc = tranlogNextInt(cur);
-  /* A descending scan still needs the files below this one: keep its starting pin */
-  if (pCur->openCursor && !pCur->invalidRecord && !(pCur->flags & TRANLOG_FLAGS_DESCENDING))
-      bdb_log_pin_set(&pCur->pin, (int)pCur->curLsn.file);
+  if (pCur->openCursor && !pCur->invalidRecord && pCur->curLsn.file != pCur->pinFile) {
+      /* A descending scan still needs the files below this one: keep its pin, but it's still moving */
+      if (pCur->flags & TRANLOG_FLAGS_DESCENDING)
+          bdb_log_pin_touch(&pCur->pin);
+      else
+          bdb_log_pin_set(&pCur->pin, (int)pCur->curLsn.file);
+      pCur->pinFile = pCur->curLsn.file;
+  }
   return rc;
 }
 

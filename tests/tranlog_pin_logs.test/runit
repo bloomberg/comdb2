@@ -90,5 +90,36 @@ echo "first file now $(first_file)"
 kill -9 $reader; wait $reader 2>/dev/null; reader=""
 sql "put tunable 'tranlog_pin_logs' 1" >/dev/null
 
+echo "=== a reader that stops moving keeps its log file and is reported after tranlog_pin_warn_sec"
+sql "put tunable 'tranlog_pin_warn_sec' 5" >/dev/null
+f=$(first_file)
+lines=$(wc -l < $logfile)
+start_reader $f
+sql "exec procedure sys.cmd.send('pushlogs $((f + 8))')" >/dev/null
+others_passed $f
+sleep 65 # two log deletion passes on the master
+[[ $(first_file) -eq $f ]] || failexit "log file $f was deleted under a stalled reader (first file now $(first_file))"
+tail -n +$((lines + 1)) $logfile | grep -q "a comdb2_transaction_logs reader has been at log file $f for over 5s" ||
+    failexit "no stalled-reader warning in $logfile"
+kill -9 $reader; wait $reader 2>/dev/null; reader=""
+sql "put tunable 'tranlog_pin_warn_sec' 600" >/dev/null
+push_and_wait $f 60 || failexit "log file $f was not deleted after the stalled reader closed"
+
+echo "=== a descending reader keeps every log file"
+f=$(first_file)
+lines=$(wc -l < $logfile)
+cdb2sql --tabs ${CDB2_OPTIONS} $dbnm --host $master \
+    "select lsn from comdb2_transaction_logs(NULL, NULL, 4) where sleep(300) >= 0 limit 1" >/dev/null 2>&1 &
+reader=$!
+sleep 2
+sql "exec procedure sys.cmd.send('pushlogs $((f + 8))')" >/dev/null
+others_passed $f
+sleep 65 # two log deletion passes on the master
+[[ $(first_file) -eq $f ]] || failexit "log file $f was deleted under a descending reader (first file now $(first_file))"
+tail -n +$((lines + 1)) $logfile | grep -q "keeping log\.0*$f for a descending or opening tranlog reader" ||
+    failexit "no descending-reader warning in $logfile"
+kill -9 $reader; wait $reader 2>/dev/null; reader=""
+push_and_wait $f 60 || failexit "log file $f was not deleted after the descending reader closed"
+
 echo "Success"
 exit 0

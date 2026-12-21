@@ -2009,6 +2009,8 @@ const char *bdb_get_tmpdir(bdb_state_type *bdb_state);
 struct bdb_log_pin;
 void bdb_log_pin_set(struct bdb_log_pin **pinp, int file);
 void bdb_log_pin_release(struct bdb_log_pin **pinp);
+/* The reader is still moving (e.g. a descending scan reached another file): not stalled */
+void bdb_log_pin_touch(struct bdb_log_pin **pinp);
 
 int bdb_form_file_name(bdb_state_type *bdb_state, int is_data_file, int filenum,
                        int stripenum, unsigned long long version_num,

@@ -335,6 +335,15 @@ void bdb_log_pin_set(struct bdb_log_pin **pinp, int file)
     Pthread_mutex_unlock(&log_pin_lk);
 }
 
+void bdb_log_pin_touch(struct bdb_log_pin **pinp)
+{
+    if (*pinp == NULL)
+        return;
+    Pthread_mutex_lock(&log_pin_lk);
+    (*pinp)->moved = time(NULL);
+    Pthread_mutex_unlock(&log_pin_lk);
+}
+
 void bdb_log_pin_release(struct bdb_log_pin **pinp)
 {
     if (*pinp == NULL)
@@ -4288,8 +4297,13 @@ static void delete_log_files_int(bdb_state_type *bdb_state)
                 if (delete_adjacent && filenum <= unpinned_lowfilenum) {
                     static time_t lastwarn;
                     if (now - lastwarn >= 60) {
-                        logmsg(LOGMSG_WARN, "%s: keeping %s for a comdb2_transaction_logs reader at log file %d\n",
-                               __func__, *file, pinned);
+                        /* Pin 1 is a descending or not-yet-positioned scan, which keeps every file */
+                        if (pinned == 1)
+                            logmsg(LOGMSG_WARN, "%s: keeping %s for a descending or opening tranlog reader\n", __func__,
+                                   *file);
+                        else
+                            logmsg(LOGMSG_WARN, "%s: keeping %s for a comdb2_transaction_logs reader at log file %d\n",
+                                   __func__, *file, pinned);
                         lastwarn = now;
                     }
                 }
