@@ -13229,7 +13229,7 @@ void stat4dump(int more, char *table, int istrace)
             outFunc("]  sample:{");
             void *in = idx->aSample[k].p;
             u32 hdrsz;
-            u8 hdroffset = sqlite3GetVarint32(in, &hdrsz);
+            u32 hdroffset = sqlite3GetVarint32(in, &hdrsz);
             u32 dataoffset = hdrsz;
             sep = "";
             while (hdroffset < hdrsz) {
