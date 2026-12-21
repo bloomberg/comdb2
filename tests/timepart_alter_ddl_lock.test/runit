@@ -77,4 +77,11 @@ $SQL "select 1" >/dev/null 2>&1 || fail "$dbnm went down"
 left=$($SQLT "select count(*) from comdb2_timepartitions where name='t'")
 [[ "$left" == "0" ]] || fail "partition t still exists after its drop"
 
+# the ddl either ran before the drop, or failed cleanly: refused while the
+# drop held the partition, or refused as stale once the drop was done
+if ! grep -q "^rc 0" ddl.out; then
+    grep -q "Schema change already in progress on time partition t\|stale version for table:t" ddl.out ||
+        fail "the ddl on t failed with an unexpected error: $(cat ddl.out)"
+fi
+
 echo "Success"

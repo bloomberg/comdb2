@@ -7886,6 +7886,42 @@ int osql_process_schemachange(struct schema_change_type *sc, uuid_t uuid)
 
     int is_partition = timepart_is_partition(sc->tablename);
 
+    /* register the time partition this touches, if any, so that a rollout of
+     * it can abort us instead of truncating or dropping shards under us;
+     * the registration goes away with the ctx, once all the schema changes
+     * of this transaction are done;
+     * only schema changes on its existing tables matter (e.g. creating a
+     * duplicate partition is refused, and must not hold up its rollouts) */
+    char *tpt = NULL;
+    if (sc_kind_uses_existing_table(sc->kind))
+        tpt = is_partition ? strdup(sc->tablename) : timepart_shard_partition_name(sc->tablename);
+    if (tpt && sc->ctx) {
+        int trc = sc_timepart_register(sc->ctx, tpt);
+        if (trc) {
+            schema_change_status *status = sc->status;
+            Pthread_mutex_lock(&status->mtx);
+            if (trc == 1)
+                errstat_set_rcstrf(&status->xerr, ERR_SC, "Time partition %s rollout in progress, retry later", tpt);
+            else if (trc == 2)
+                errstat_set_rcstrf(&status->xerr, SC_CANT_SET_RUNNING,
+                                   "Schema change already in progress on time partition %s", tpt);
+            else
+                errstat_set_rcstrf(&status->xerr, ERR_SC, "Failed to register time partition %s", tpt);
+            Pthread_mutex_unlock(&status->mtx);
+            free(tpt);
+            _signal_sc_done(status, ERR_SC);
+            free_schema_change_type(sc);
+            iq->sc = NULL;
+            iq->usedb = NULL;
+            return ERR_SC;
+        }
+        /* a schema change of another transaction could have changed the
+         * partition (e.g. dropped it) before we registered; now that we
+         * did, no other one can, until we are done */
+        is_partition = timepart_is_partition(sc->tablename);
+    }
+    free(tpt);
+
     if (!is_partition) {
         if ((sc->partition.type == PARTITION_NONE) ||
             (sc->partition.type == PARTITION_ADD_GENSHARD) ||
