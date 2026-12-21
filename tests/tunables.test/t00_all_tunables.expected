@@ -586,6 +586,7 @@
 (name='max_plan_query_plans', description='Maximum number of plans to be placed into the query plan hash for each fingerprint (Default: 20)', type='INTEGER', value='20', read_only='N')
 (name='max_query_fingerprints', description='Maximum number of queries to be placed into the fingerprint hash (Default: 1000)', type='INTEGER', value='1000', read_only='N')
 (name='max_query_sample_queries', description='Maximum number of queries to be placed into the sample queries hash (Default: 1000)', type='INTEGER', value='1000', read_only='N')
+(name='max_query_temptable_insert_bytes', description='Maximum bytes of payload (key + data) a single SQL statement may insert into temporary tables. The statement fails when exceeded. 0 disables. (Default: 512GB)', type='INT64', value='549755813888', read_only='N')
 (name='max_rowlocks_reposition', description='Release a physical cursor an re-establish.', type='INTEGER', value='10', read_only='N')
 (name='max_sc_lists', description='Limit how many total schema change lists object can coexist in llmeta (Default :10000)', type='INTEGER', value='10000', read_only='N')
 (name='max_sql_idle_time', description='Warn when an SQL connection remains idle for this long.', type='INTEGER', value='3600', read_only='N')
