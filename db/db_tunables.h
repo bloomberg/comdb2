@@ -2200,6 +2200,10 @@ REGISTER_TUNABLE(
     "The leader of a clustered physrep waits for every cluster node to ack each commit it applies. This costs a "
     "round trip per commit and slows catch-up after large rebuilds. (Default: off)",
     TUNABLE_BOOLEAN, &gbl_physrep_wait_cluster_acks, 0, NULL, NULL, NULL, NULL);
+REGISTER_TUNABLE("physrep_wait_cluster_acks_sc_every",
+                 "With physrep_wait_cluster_acks on, commits the source flagged as schema-change rebuild writes wait "
+                 "for cluster acks on only every Nth, as a master does. (Default: 100)",
+                 TUNABLE_INTEGER, &gbl_physrep_wait_cluster_acks_sc_every, NOZERO, NULL, NULL, NULL, NULL);
 REGISTER_TUNABLE("physrep_skip_noop_truncation",
                  "Skip the physrep rewind when the source already matches our end-of-log, i.e. when there is nothing "
                  "to unwind. (Default: on)",

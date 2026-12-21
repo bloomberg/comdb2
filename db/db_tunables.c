@@ -620,6 +620,7 @@ extern int gbl_physrep_check_minlog_freq_sec;
 extern int gbl_physrep_minlog_keepalive_age_sec;
 extern int gbl_physrep_minlog_max_files;
 extern int gbl_physrep_wait_cluster_acks;
+extern int gbl_physrep_wait_cluster_acks_sc_every;
 extern int gbl_physrep_exit_on_invalid_logstream;
 extern int gbl_physrep_fanout;
 extern int gbl_physrep_hung_replicant_check_freq_sec;
