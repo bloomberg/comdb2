@@ -2237,6 +2237,8 @@ clipper_usage:
         physrep_fanout_override(dbname, fanout);
     } else if (tokcmp(tok, ltok, "physrep_fanout_dump") == 0) {
         physrep_fanout_dump();
+    } else if (tokcmp(tok, ltok, "physrep_minlog") == 0) {
+        physrep_minlog_refresh();
     } else if (tokcmp(tok, ltok, "physrep_overlap_test") == 0) {
 
         /* Parent-low */
