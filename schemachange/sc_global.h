@@ -105,4 +105,11 @@ void sc_alter_latency(int counter);
  * lock in read mode. */
 int list_running_schema_changes(struct running_sc_info **info, int *num_running_sc);
 
+/* time partitions busy with schema changes or a rollout, see sc_global.c */
+struct sc_tran_ctx;
+int sc_timepart_register(struct sc_tran_ctx *ctx, const char *tpt);
+void sc_timepart_unregister_ctx(struct sc_tran_ctx *ctx);
+void sc_timepart_rollout_begin(const char *tpt);
+void sc_timepart_rollout_end(const char *tpt);
+
 #endif

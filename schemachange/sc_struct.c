@@ -18,6 +18,7 @@
 
 #include "schemachange.h"
 #include "sc_struct.h"
+#include "sc_global.h"
 #include "logmsg.h"
 #include "sc_csc2.h"
 #include "sc_schema.h"
@@ -106,6 +107,8 @@ struct sc_tran_ctx *sc_tran_ctx_new(void)
 void sc_tran_ctx_put(struct sc_tran_ctx *ctx)
 {
     if (ATOMIC_ADD32(ctx->refcnt, -1) == 0) {
+        /* every schema change of the transaction is done */
+        sc_timepart_unregister_ctx(ctx);
         Pthread_mutex_destroy(&ctx->lk);
         free(ctx);
     }
