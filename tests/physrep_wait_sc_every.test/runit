@@ -1,0 +1,169 @@
+#!/usr/bin/env bash
+bash -n "$0" || exit 1
+
+# With physrep_wait_cluster_acks on, the physrep leader waits for acks on every ordinary commit but
+# on only every physrep_wait_cluster_acks_sc_every'th rebuild commit its source flagged
+# TXN_COMMIT_F_SC_SKIP_MAP, as a master does.  With the tunable off it waits on nothing.
+# Counts the leader's physrep_debug lines.
+
+source ${TESTSROOTDIR}/tools/runit_common.sh
+
+export COPYCOMDB2_EXE=${BUILDDIR}/db/copycomdb2
+export DESTDB=${TESTCASE}dest${TESTID}
+export DEST_DBDIR=${DBDIR}/$DESTDB
+export replog=$DEST_DBDIR/$DESTDB.log
+N=${PHYSREP_SKIP_ROWS:-5000}
+SLACK=${PHYSREP_SKIP_SLACK:-200}
+SUM=$((N * (N + 1) / 2))
+WAITMSG="going to wait for other nodes to ack"
+SKIPMSG="flagged sc-skip-map, not waiting"
+EVERY=100
+
+function failexit
+{
+    echo "Failed: $1"
+    [[ -f $DEST_DBDIR/${DESTDB}.pid ]] && kill -9 $(cat $DEST_DBDIR/${DESTDB}.pid) 2>/dev/null
+    exit 1
+}
+
+# source calls go to the master, which writes the flagged commit records
+if [[ -n "$CLUSTER" ]]; then
+    src_host=""
+    for _ in $(seq 1 60); do
+        for node in $CLUSTER; do
+            m=$($CDB2SQL_EXE -s --tabs $CDB2_OPTIONS $DBNAME --host $node "select host from comdb2_cluster where is_master='Y'" 2>/dev/null)
+            [[ -n "$m" && " $CLUSTER " == *" $m "* ]] && { src_host=$m; break 2; }
+        done
+        sleep 1
+    done
+    [[ -n "$src_host" ]] || { echo "Failed: no master"; exit 1; }
+    src_target="--host $src_host"
+else
+    src_target="default"
+fi
+function src_sql { $CDB2SQL_EXE -s --tabs $CDB2_OPTIONS $DBNAME $src_target "$1" 2>&1; }
+function src_all
+{
+    local node
+    if [[ -z "$CLUSTER" ]]; then src_sql "$1"; return; fi
+    for node in $CLUSTER; do $CDB2SQL_EXE -s --tabs $CDB2_OPTIONS $DBNAME --host $node "$1" 2>&1; done
+}
+function dest_sql { $CDB2SQL_EXE -s --tabs $CDB2_OPTIONS $DESTDB @localhost "$1" 2>&1; }
+function dest_send { $CDB2SQL_EXE --tabs --admin $CDB2_OPTIONS --host localhost $DESTDB "exec procedure sys.cmd.send('$1')"; }
+function waits { grep -c "$WAITMSG" $replog; }
+function skips { grep -c "$SKIPMSG" $replog; }
+
+function start_physrep
+{
+    ( timeout $TEST_TIMEOUT $COMDB2_EXE $DESTDB -lrl $DEST_DBDIR/${DESTDB}.lrl -pidfile $DEST_DBDIR/${DESTDB}.pid >>$replog 2>&1) &
+    local j=0
+    while [[ $j -lt 60 ]]; do
+        dest_sql "select 1" >/dev/null 2>&1 && return 0
+        sleep 1
+        let j=j+1
+    done
+    failexit "physrep did not come up"
+}
+
+function create_physrep
+{
+    local cl rmt myhost=$(hostname)
+    mkdir -p $DEST_DBDIR
+    if [[ -z "$CLUSTER" ]]; then
+        cl="-y @localhost"
+        rmt=""
+    else
+        cl="-y @$(echo $CLUSTER | tr ' ' ',')"
+        if [[ " $CLUSTER " == *" $myhost "* ]]; then
+            rmt=""
+        else
+            local clarray=($CLUSTER)
+            rmt="${clarray[0]}:"
+        fi
+    fi
+    ${COPYCOMDB2_EXE} -x ${COMDB2_EXE} -H $DESTDB $cl $rmt${DBDIR}/${DBNAME}.lrl $DEST_DBDIR $DEST_DBDIR
+    [[ $? -ne 0 ]] && failexit "copycomdb2 failed"
+    df $DBDIR | awk '{print $1 }' | grep "tmpfs\|nfs" && echo "setattr directio 0" >> $DEST_DBDIR/${DESTDB}.lrl
+    if [ -n "$PMUXPORT" ] ; then
+        echo "portmux_port $PMUXPORT" >> $DEST_DBDIR/${DESTDB}.lrl
+        echo "portmux_bind_path $pmux_socket" >> $DEST_DBDIR/${DESTDB}.lrl
+    fi
+    echo "physrep_debug 1" >> $DEST_DBDIR/${DESTDB}.lrl
+    echo "physrep_reconnect_penalty 0" >> $DEST_DBDIR/${DESTDB}.lrl
+    echo "physrep_wait_cluster_acks 1" >> $DEST_DBDIR/${DESTDB}.lrl
+    start_physrep
+}
+
+function override_physrep_sp
+{
+    ${CDB2SQL_EXE} $CDB2_OPTIONS $DBNAME $src_target "create procedure 'sys.physrep.register_replicant' version '1' { `cat ./register_replicant.lua`  }" >/dev/null
+    for sp in reset_nodes update_registry keepalive keepalive_v2; do
+        ${CDB2SQL_EXE} $CDB2_OPTIONS $DBNAME $src_target "create procedure 'sys.physrep.$sp' version '1' { local function main() end }" >/dev/null
+    done
+}
+
+function wait_for_marker
+{
+    local j=0 k=$1
+    src_sql "insert into marker values($k)" >/dev/null || failexit "marker $k"
+    while [[ $j -lt 120 ]]; do
+        [[ "$(dest_sql "select count(*) from marker where k = $k")" == "1" ]] && { sleep 1; return 0; }
+        sleep 1
+        let j=j+1
+    done
+    failexit "physrep never applied marker $k"
+}
+
+# run "$2" on the source, then report how many waits and skips the leader logged for it
+function phase
+{
+    local w0 s0
+    w0=$(waits); s0=$(skips)
+    eval "$2" || failexit "$1"
+    wait_for_marker $3
+    dw=$(( $(waits) - w0 )); ds=$(( $(skips) - s0 ))
+    echo "$1: leader waited $dw, skipped $ds"
+}
+
+src_all "exec procedure sys.cmd.send('sync log-delete off 3600')" >/dev/null
+src_sql "create table t(i int, j int)" >/dev/null || failexit "create t"
+src_sql "create index t_j on t(j)" >/dev/null || failexit "create index"
+src_sql "insert into t select value, value from generate_series(1, $N)" >/dev/null || failexit "fill t"
+src_sql "create table marker(k int)" >/dev/null || failexit "create marker"
+override_physrep_sp
+create_physrep
+dest_send "sync log-delete off 3600" >/dev/null
+wait_for_marker 1
+[[ "$(dest_sql "select count(*), sum(j) from t")" == "$N	$SUM" ]] || failexit "t did not reach the physrep"
+
+echo "=== ordinary commits wait"
+function inserts { local i; for i in $(seq 1 100); do src_sql "insert into t values(0, 0)" >/dev/null || return 1; done; }
+phase "100 inserts" inserts 2
+(( dw >= 100 )) || failexit "leader waited on only $dw of 100 ordinary commits"
+(( ds == 0 )) || failexit "leader skipped $ds ordinary commits"
+src_sql "delete from t where i = 0" >/dev/null || failexit "cleanup"
+
+echo "=== flagged rebuild commits wait on every ${EVERY}th"
+phase "flagged rebuild" 'src_sql "rebuild t" >/dev/null' 3
+(( ds >= N - N / EVERY - SLACK )) || failexit "leader skipped only $ds of ~$N flagged rebuild commits"
+(( dw >= N / EVERY - 5 )) || failexit "leader waited on only $dw flagged rebuild commits (expected ~$((N / EVERY)))"
+(( dw < N / EVERY + SLACK )) || failexit "leader waited on $dw commits during a flagged rebuild (expected ~$((N / EVERY)))"
+
+echo "=== unflagged rebuild commits wait (control)"
+src_all "put tunable 'sc_commit_map_skip' 0" >/dev/null
+phase "unflagged rebuild" 'src_sql "rebuild t" >/dev/null' 4
+src_all "put tunable 'sc_commit_map_skip' 1" >/dev/null
+(( dw >= SLACK )) || failexit "leader waited on only $dw unflagged rebuild commits"
+(( ds == 0 )) || failexit "leader skipped $ds unflagged commits"
+
+echo "=== with physrep_wait_cluster_acks off nothing waits or skips"
+dest_sql "put tunable 'physrep_wait_cluster_acks' 0" >/dev/null
+phase "flagged rebuild, tunable off" 'src_sql "rebuild t" >/dev/null' 5
+(( dw == 0 && ds == 0 )) || failexit "leader waited $dw / skipped $ds with the tunable off"
+
+[[ "$(dest_sql "select count(*), sum(j) from t")" == "$N	$SUM" ]] || failexit "t is wrong on the physrep"
+kill -0 $(cat $DEST_DBDIR/${DESTDB}.pid) 2>/dev/null || failexit "physrep died"
+kill -9 $(cat $DEST_DBDIR/${DESTDB}.pid)
+src_all "exec procedure sys.cmd.send('sync log-delete on')" >/dev/null
+echo "Success"
+exit 0
