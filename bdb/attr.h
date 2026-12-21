@@ -135,7 +135,6 @@ DEF_ATTR(COMMITDELAYMAX, commitdelaymax, QUANTITY, 0,
          "Introduce a delay after each transaction before returning control to "
          "the application. Occasionally useful to allow replicants to catch up "
          "on startup with a very busy system.")
-DEF_ATTR(SCATTERKEYS, scatterkeys, BOOLEAN, 0, "")
 DEF_ATTR(LLOG, llog, BOOLEAN, 0, "Enables logical logging")
 DEF_ATTR(LOWDISKTHRESHOLD, lowdiskthreshold, PERCENT, 95,
          "Sets the low headroom threshold (percent of filesystem full) above "
