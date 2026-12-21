@@ -6,15 +6,27 @@ Creating aliases
 [put alias t1_alias1 'LOCAL_remdb.t1'] rc 0
 [put alias t1_alias2 'LOCAL_remdb.t1'] rc 0
 [put alias t1_alias3 'LOCAL_remdb.t1'] rc 0
-"t1_alias1" -> "LOCAL_remdb.t1"
-"t1_alias2" -> "LOCAL_remdb.t1"
-"t1_alias3" -> "LOCAL_remdb.t1"
-[exec procedure sys.cmd.send('stat alias')] rc 0
+t1_alias1	LOCAL_remdb.t1
+t1_alias2	LOCAL_remdb.t1
+t1_alias3	LOCAL_remdb.t1
+[select * from comdb2_aliases order by name] rc 0
 Trying to overwrite alias should fail
 [put alias t1_alias1 'LOCAL_remdb.blah'] failed with rc 203 tablename alias already exists
 Create alias to non-existent remote table should succeed
 [select * from invalid_alias] failed with rc -3 no such table "blah" for db "remdb"
 [put alias invalid_alias 'LOCAL_remdb.blah'] rc 0
+Get alias target by alias name
+LOCAL_remdb.t1
+[get alias t1_alias1] rc 0
+LOCAL_remdb.t1
+[get alias 't1_alias2'] rc 0
+LOCAL_remdb.t1
+[get alias no_such_alias] failed with rc -5 Alias not found
+[get alias "t1_alias3"] rc 0
+Get alias name by alias target
+invalid_alias
+[get alias 'LOCAL_remdb.no_such_table'] failed with rc -5 Alias not found
+[get alias 'LOCAL_remdb.blah'] rc 0
 Select using alias name
 1
 2
@@ -51,10 +63,10 @@ Select using alias name
 [select * from t1_alias3] rc 0
 Dropping an alias
 [put alias t1_alias1 ''] rc 0
-"t1_alias2" -> "LOCAL_remdb.t1"
-"t1_alias3" -> "LOCAL_remdb.t1"
-"invalid_alias" -> "LOCAL_remdb.blah"
-[exec procedure sys.cmd.send('stat alias')] rc 0
+invalid_alias	LOCAL_remdb.blah
+t1_alias2	LOCAL_remdb.t1
+t1_alias3	LOCAL_remdb.t1
+[select * from comdb2_aliases order by name] rc 0
 Select using deleted alias
 [select * from t1_alias1] failed with rc -3 no such table: t1_alias1
 Alias with the same name as a local table should fail
@@ -67,3 +79,14 @@ Alias with an unquoted target should fail
 [put alias t2_alias LOCAL_remdb] failed with rc -3 Alias target must be a quoted string
 1
 [select 1] rc 0
+Alias name with a dot should fail
+[put alias 'a.b' 'LOCAL_remdb.t1'] failed with rc -3 Alias name cannot contain '.'
+Alias target not of the form dbname.tablename should fail
+[put alias t2_alias 'u'] failed with rc -3 Alias target must be of the form 'dbname.tablename'
+[put alias t2_alias '.t1'] failed with rc -3 Alias target must be of the form 'dbname.tablename'
+[put alias t2_alias 'LOCAL_remdb.'] failed with rc -3 Alias target must be of the form 'dbname.tablename'
+[put alias t2_alias 'LOCAL_remdb.t1.t1'] failed with rc -3 Alias target must be of the form 'dbname.tablename'
+invalid_alias	LOCAL_remdb.blah
+t1_alias2	LOCAL_remdb.t1
+t1_alias3	LOCAL_remdb.t1
+[select * from comdb2_aliases order by name] rc 0

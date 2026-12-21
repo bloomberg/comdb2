@@ -32,6 +32,15 @@ Information about OSQL requests in the database.
 For `BPLOG` rows, `argv0` and `pid` are only known when the `osql_send_clientinfo`
 tunable is on where the request originated.
 
+## comdb2_aliases
+
+Local aliases for tables in other databases, created with ```PUT ALIAS```.
+
+    comdb2_aliases(name, target)
+
+* `name` - Name of the alias
+* `target` - Aliased table, as `dbname.tablename`
+
 ## comdb2_api_history
 
 Lists information about current and past api connections to the database
