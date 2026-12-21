@@ -2253,7 +2253,7 @@ int dryrun_int(struct schema_change_type *s, struct dbtable *db, struct dbtable 
         s->force_blob_rebuild = 1;
     }
 
-    changed = ondisk_schema_changed(s->tablename, newdb, NULL, s);
+    changed = ondisk_schema_changed(db->tablename, newdb, NULL, s);
     if (changed < 0) {
         if (changed == SC_BAD_NEW_FIELD) {
             sc_client_error(s, ">Cannot add new field without dbstore or null");
