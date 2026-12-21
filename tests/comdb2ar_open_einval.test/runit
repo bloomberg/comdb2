@@ -1,0 +1,43 @@
+#!/usr/bin/env bash
+bash -n "$0" || exit 1
+
+# When open() fails with EINVAL, comdb2ar retries it once without O_DIRECT.
+# It used to toggle O_DIRECT instead of clearing it, so an EINVAL with another
+# cause made backups (serialise_file) and restores (output_file) retry forever.
+# libeinvalopen.so makes open() fail with EINVAL for the given files, and exits
+# with 99 if the caller keeps retrying: comdb2ar must give up with an error.
+
+source ${TESTSROOTDIR}/tools/runit_common.sh
+
+dbnm=$1
+errors=""
+
+cdb2sql ${CDB2_OPTIONS} $dbnm default "create table t1 (i int)" || failexit "create table"
+cdb2sql ${CDB2_OPTIONS} $dbnm default "insert into t1 select value from generate_series(1, 1000)" ||
+    failexit "insert"
+
+preload="LD_PRELOAD=${TESTSBUILDDIR}/libeinvalopen.so"
+
+# Backup: the lrl is opened without O_DIRECT, so the old code turned it on
+timeout 60 env $preload EINVAL_OPEN=${DBNAME}.lrl $COMDB2AR_EXE c $DBDIR/${DBNAME}.lrl \
+    > backup.tar 2> backup.err
+rc=$?
+echo "backup rc=$rc"
+tail -2 backup.err
+[[ $rc -eq 99 || $rc -eq 124 ]] && errors+="backup retried open() forever. "
+[[ $rc -eq 0 ]] && errors+="backup succeeded without its lrl file. "
+
+# Restore: the data files cannot be created
+restore=$PWD/restore
+mkdir -p $restore
+$COMDB2AR_EXE c $DBDIR/${DBNAME}.lrl 2> copy.err |
+    timeout 60 env $preload EINVAL_OPEN=.datas $COMDB2AR_EXE x -x $COMDB2_EXE $restore $restore \
+    > restore.out 2> restore.err
+rc=${PIPESTATUS[1]}
+echo "restore rc=$rc"
+tail -2 restore.err
+[[ $rc -eq 99 || $rc -eq 124 ]] && errors+="restore retried open() forever. "
+[[ $rc -eq 0 ]] && errors+="restore succeeded without its data files. "
+
+[[ -n "$errors" ]] && failexit "$errors"
+echo "Success"
