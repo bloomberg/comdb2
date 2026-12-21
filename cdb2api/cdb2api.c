@@ -180,8 +180,6 @@ static int cdb2_protobuf_heuristic = 0;
 static int cdb2_protobuf_heuristic = 1;
 #endif
 static int cdb2_protobuf_heuristic_set_from_env = 0;
-static int cdb2_non_threaded_identity = 1;
-static int cdb2_non_threaded_identity_from_env = 0;
 
 static int CDB2_REQUEST_FP = 0;
 
@@ -673,7 +671,7 @@ static void atfork_prepare(void) {
 
 static void atfork_me(void) {
     if (identity_cb)
-        identity_cb->resetIdentity_end(1);
+        identity_cb->resetIdentity_end(0);
     pthread_mutex_unlock(&cdb2_sockpool_mutex);
 }
 
@@ -1724,8 +1722,6 @@ static void read_comdb2db_environment_cfg(cdb2_hndl_tp *hndl, const char *comdb2
                             &cdb2_api_call_timeout_set_from_env);
         process_env_var_str_on_off("COMDB2_CONFIG_ENFORCE_API_CALL_TIMEOUT", &CDB2_ENFORCE_API_CALL_TIMEOUT,
                                    &cdb2_enforce_api_call_timeout_set_from_env);
-        process_env_var_str_on_off("COMDB2_CONFIG_NON_THREADED_IDENTITY", &cdb2_non_threaded_identity,
-                                   &cdb2_non_threaded_identity_from_env);
         process_env_var_int("COMDB2_CONFIG_COMDB2DB_TIMEOUT", &COMDB2DB_TIMEOUT, &cdb2_comdb2db_timeout_set_from_env);
         process_env_var_int("COMDB2_CONFIG_SOCKET_TIMEOUT", &CDB2_SOCKET_TIMEOUT, &cdb2_socket_timeout_set_from_env);
         process_env_var_int("COMDB2_CONFIG_PROTOBUF_SIZE", &CDB2_PROTOBUF_SIZE, &cdb2_protobuf_size_set_from_env);
@@ -2025,9 +2021,6 @@ static void read_comdb2db_cfg(cdb2_hndl_tp *hndl, COMDB2BUF *s, const char *comd
                 tok = strtok_r(NULL, " :,", &last);
                 if (tok)
                     CDB2_PORTMUXPORT = atoi(tok);
-            } else if (!cdb2_non_threaded_identity_from_env && (strcasecmp("non_threaded_identity", tok) == 0)) {
-                tok = strtok_r(NULL, " :,", &last);
-                cdb2_non_threaded_identity = value_on_off(tok, &err);
             } else if (!cdb2_connect_timeout_set_from_env && strcasecmp("connect_timeout", tok) == 0) {
                 tok = strtok_r(NULL, " :,", &last);
                 if (hndl && tok)
@@ -4724,11 +4717,9 @@ static int cdb2_send_query(cdb2_hndl_tp *hndl, cdb2_hndl_tp *event_hndl, COMDB2B
     if (id_hndl && id_hndl->id_blob) {
         sqlquery.identity = id_hndl->id_blob;
     } else if (iam_identity && identity_cb && (!hndl || requesting_sql_rows(hndl) == 0)) {
-        int flags = 0;
+        int flags = CDB2_NON_THREADED_IDENTITY;
         if (cdb2_use_optional_identity)
             flags |= CDB2_USE_OPTIONAL_IDENTITY;
-        if (cdb2_non_threaded_identity)
-            flags |= CDB2_NON_THREADED_IDENTITY;
         id_blob = identity_cb->getIdentity(id_hndl, flags);
 #ifdef CDB2API_TEST
         /* Simulate a failed identity creation to exercise the hard-fail
@@ -9009,11 +9000,9 @@ int cdb2_setDbIdentityBlob(cdb2_hndl_tp *hndl)
 {
     if (!iam_identity || !identity_cb)
         return 0;
-    int flags = 0;
+    int flags = CDB2_NON_THREADED_IDENTITY;
     if (cdb2_use_optional_identity)
         flags |= CDB2_USE_OPTIONAL_IDENTITY;
-    if (cdb2_non_threaded_identity)
-        flags |= CDB2_NON_THREADED_IDENTITY;
     CDB2SQLQUERY__IdentityBlob *id_blob = identity_cb->getIdentity(hndl, flags);
     if (!id_blob)
         return -1;
@@ -9030,11 +9019,9 @@ int cdb2_serialize_db_identity(int *length, void **dta)
     *dta = NULL;
     if (!iam_identity || !identity_cb)
         return 0;
-    int flags = 0;
+    int flags = CDB2_NON_THREADED_IDENTITY;
     if (cdb2_use_optional_identity)
         flags |= CDB2_USE_OPTIONAL_IDENTITY;
-    if (cdb2_non_threaded_identity)
-        flags |= CDB2_NON_THREADED_IDENTITY;
     CDB2SQLQUERY__IdentityBlob *id_blob = identity_cb->getIdentity(NULL, flags);
     if (!id_blob)
         return -1;
