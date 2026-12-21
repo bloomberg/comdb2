@@ -1,0 +1,12 @@
+schema
+{
+    int      a
+    int      b
+    cstring  c[32]
+}
+
+keys
+{
+    "KEY_A" = a
+dup "KEY_B" = b
+}

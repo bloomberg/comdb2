@@ -428,6 +428,12 @@ int timepart_shards_revoke_access(bdb_state_type *bdb_state, void *tran, char
 int timepart_is_partition(const char *name);
 
 /**
+ * Return the malloced name of the partition owning table "name" as a shard,
+ * or NULL if the table is not a shard
+ */
+char *timepart_shard_partition_name(const char *name);
+
+/**
  * Check if a table name is the next shard for a time partition
  * and if so, returns the pointer to the partition name
  * NOTE: this is expensive, so only use it in schema resume

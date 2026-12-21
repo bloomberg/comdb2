@@ -329,6 +329,14 @@ int start_schema_change_tran(struct ireq *iq, tran_type *trans)
         logmsg(LOGMSG_INFO, "Failed sc_set_running %s rc %d\n", us, rc);
         if (IS_UPRECS(s) || !s->db || !s->db->doing_upgrade) {
             errstat_set_strf(&iq->errstat, "Schema change already in progress");
+            /* the client sees the status's error */
+            if (s->status) {
+                Pthread_mutex_lock(&s->status->mtx);
+                if (!s->status->xerr.errval)
+                    errstat_set_rcstrf(&s->status->xerr, SC_CANT_SET_RUNNING,
+                                       "Schema change already in progress on table %s", s->tablename);
+                Pthread_mutex_unlock(&s->status->mtx);
+            }
         } else {
             // upgrade can be preempted by other "real" schemachanges
             logmsg(LOGMSG_WARN, "Cancelling table upgrade threads. "
