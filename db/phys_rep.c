@@ -2135,6 +2135,13 @@ static void update_min_logfile(void)
     physrep_min_logfile = minfile;
 }
 
+/* 'send physrep_minlog': refresh now (the watcher only starts for sources set up at startup) and print */
+void physrep_minlog_refresh(void)
+{
+    update_min_logfile();
+    physrep_logmsg(LOGMSG_USER, "minlog: oldest log file a live physrep needs: %u (0 = none)\n", physrep_min_logfile);
+}
+
 /* Log deletion keeps the files a live downstream physrep still needs, up to physrep_minlog_max_files */
 void physrep_update_low_file_num(int *lowfilenum, int *local_lowfilenum)
 {
