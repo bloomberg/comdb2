@@ -3061,6 +3061,19 @@ static void disttxn_ddl_keep_for_resume(struct ireq *iq)
     osql_sc_release_for_resume(iq);
 }
 
+/* The post-commit of a logged coordinator schema change needs no participant: run it before the propagate wait,
+ * as the master that committed.  A downgrade waits for sc_running to clear, and the bdb read lock keeps the drop's
+ * bdb_free/freedb from racing its reopen.  Later post-commit calls find sc_pending empty. */
+static void disttxn_ddl_local_postcommit(struct ireq *iq)
+{
+    osql_clear_sc_running(iq);
+    disttxn_ddl_pending_end(iq->disttxn_ddl_pending);
+    iq->disttxn_ddl_pending = NULL;
+    bdb_get_readlock(thedb->bdb_env, 0, "disttxn_ddl_local_postcommit", __func__, __LINE__);
+    osql_scdone_postcommit(iq);
+    bdb_rellock(thedb->bdb_env, __func__, __LINE__);
+}
+
 /* Handle the commit_rc of a 2pc schema change; with a commit lsn it is logged and only the replicant wait failed */
 static void disttxn_ddl_committed(struct ireq *iq, int commit_rc, struct block_err *err, int *outrc)
 {
@@ -3103,7 +3116,10 @@ static void disttxn_ddl_committed(struct ireq *iq, int commit_rc, struct block_e
             rc = LOCK_DESIRED;
         bdb_rellock(thedb->bdb_env, __func__, __LINE__);
     }
-    if (coordinator_ddl_committed(dist_txnid, rc) == HAS_COMMITTED) {
+    int decided = coordinator_ddl_committed(dist_txnid, rc);
+    if (written)
+        disttxn_ddl_local_postcommit(iq);
+    if (decided == HAS_COMMITTED) {
         if (gbl_coordinator_wait_propagate) {
             coordinator_wait_propagate(dist_txnid);
         } else {
