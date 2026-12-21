@@ -1,0 +1,234 @@
+#!/usr/bin/env bash
+bash -n "$0" || exit 1
+
+# A truncate rollout of a time partition comes due while a long schema change
+# (rebuild, row-rewriting alter, rebuild index) runs on that partition.
+#
+# The rollout must win: it happens on time, the schema change is aborted and
+# reports it, the server stays up and no rows are lost.  The partition must
+# take a schema change normally once the rollout is done.
+#
+# Also, like a table, a time partition takes schema changes from one
+# transaction at a time: another one is refused while the first runs.
+
+. ${TESTSROOTDIR}/tools/runit_common.sh
+. ${TESTSROOTDIR}/tools/cluster_utils.sh
+
+NROWS=400000
+ROLL_DELAY=20   # seconds from partitioning to the first rollout
+
+master=$(get_master)
+if [[ -z "$CLUSTER" ]]; then
+    log=${TESTDIR}/logs/${DBNAME}.db
+else
+    log=${TESTDIR}/logs/${DBNAME}.${master}.db
+fi
+
+sql() { cdb2sql -s --tabs ${CDB2_OPTIONS} $DBNAME default "$@"; }
+msql() { cdb2sql -s --tabs ${CDB2_OPTIONS} $DBNAME --host $master "$@"; }
+
+check_alive() {
+    for node in ${CLUSTER:-$(hostname)}; do
+        [[ $(cdb2sql --tabs ${CDB2_OPTIONS} $DBNAME --host $node 'select 1' 2>/dev/null) == 1 ]] ||
+            failexit "$node is down after $1"
+    done
+}
+
+# slow the schema change converter down (1ms per row, in each stripe), so a
+# schema change surely outlasts the rollout delay, whatever the build speed
+slow_sc() {
+    msql "exec procedure sys.cmd.send('bdb setattr SC_FORCE_DELAY $1')" >/dev/null || failexit "SC_FORCE_DELAY $1"
+    msql "exec procedure sys.cmd.send('scdelay $1')" >/dev/null || failexit "scdelay $1"
+}
+
+populate() {
+    local tbl=$1 lo
+    sql "create table $tbl { $(cat t.csc2) }" || failexit "create $tbl"
+    for (( lo = 1; lo <= NROWS; lo += 10000 )); do
+        sql "insert into $tbl(a, b, c) select value, value, 'row ' || value from generate_series($lo, $(( lo + 9999 )))" >/dev/null ||
+            failexit "populate $tbl"
+    done
+}
+
+# $1 table, $2 schema change statement
+rollout_during_sc() {
+    local tbl=$1 stmt=$2
+
+    echo "=== $tbl: '$stmt' with a rollout in the middle"
+
+    populate $tbl
+
+    local start=$(get_timestamp $ROLL_DELAY)
+    sql "alter table $tbl partitioned by time period 'daily' retention 2 start '$start'" ||
+        failexit "partition $tbl"
+    local nlog=$(wc -l < $log)
+
+    slow_sc 1
+    local t0=$(date +%s)
+    local out
+    out=$(sql "$stmt" 2>&1)
+    local rc=$?
+    local t1=$(date +%s)
+    slow_sc 0
+    echo "'$stmt' rc $rc after $(( t1 - t0 ))s: $out"
+
+    check_alive "'$stmt' on $tbl"
+
+    # the schema change has to still be running when the rollout fires,
+    # otherwise this run did not test anything
+    (( rc != 0 )) || failexit "'$stmt' finished before the rollout ($(( t1 - t0 ))s), slow it down"
+
+    # the rollout happened, on time
+    for (( i = 0; i < 30; i++ )); do
+        tail -n +$nlog $log | grep -q "Truncate rollout shard" && break
+        sleep 1
+    done
+    tail -n +$nlog $log | grep -q "Truncate rollout shard" || failexit "no rollout for $tbl"
+
+    # the schema change lost the race, and says why
+    echo "$out" | grep -q "Schema change aborted by time partition $tbl rollout" ||
+        failexit "'$stmt' failed without reporting the rollout abort: $out"
+
+    # no rows lost: shard 0 holds everything, the rollout emptied shard 1
+    local n=$(sql "select count(*) from $tbl")
+    [[ "$n" == "$NROWS" ]] || failexit "$tbl has $n rows, expected $NROWS"
+
+    # the partition still works: writes go to the new shard, and the same
+    # schema change goes through now that no rollout is pending
+    sql "insert into $tbl(a, b, c) values (-1, -1, 'after rollout')" >/dev/null || failexit "insert after rollout"
+    sql "$stmt" || failexit "'$stmt' after the rollout"
+    n=$(sql "select count(*) from $tbl")
+    [[ "$n" == "$(( NROWS + 1 ))" ]] || failexit "$tbl has $n rows after the second '$stmt'"
+    check_alive "second '$stmt' on $tbl"
+}
+
+# Legacy partition: phase 1 creates the next shard from the current schema,
+# phase 2 adds it to the partition.  Either of them landing in the middle of a
+# schema change on the partition aborts it.
+# $1 table, $2 partition, $3 schema change statement
+rollout_during_sc_legacy() {
+    local tbl=$1 tpt=$2 stmt=$3
+
+    echo "=== $tpt (legacy): '$stmt' with a rollout in the middle"
+
+    populate $tbl
+    sql "create time partition on $tbl as $tpt period 'daily' retention 2 start '$(get_timestamp $ROLL_DELAY)'" ||
+        failexit "partition $tbl"
+
+    slow_sc 1
+    local t0=$(date +%s)
+    local out
+    out=$(sql "$stmt" 2>&1)
+    local rc=$?
+    local t1=$(date +%s)
+    slow_sc 0
+    echo "'$stmt' rc $rc after $(( t1 - t0 ))s: $out"
+
+    check_alive "'$stmt' on $tpt"
+    (( rc != 0 )) || failexit "'$stmt' finished before the rollout ($(( t1 - t0 ))s), slow it down"
+    echo "$out" | grep -q "Schema change aborted by time partition $tpt rollout" ||
+        failexit "'$stmt' failed without reporting the rollout abort: $out"
+
+    # the rollout completes: the new shard joins the partition
+    local nshards
+    for (( i = 0; i < 60; i++ )); do
+        nshards=$(sql "select count(*) from comdb2_timepartshards where name='$tpt'")
+        [[ "$nshards" == 2 ]] && break
+        sleep 1
+    done
+    [[ "$nshards" == 2 ]] || failexit "$tpt has $nshards shards, rollout did not complete"
+
+    local n=$(sql "select count(*) from $tpt")
+    [[ "$n" == "$NROWS" ]] || failexit "$tpt has $n rows, expected $NROWS"
+
+    sql "$stmt" || failexit "'$stmt' after the rollout"
+    n=$(sql "select count(*) from $tpt")
+    [[ "$n" == "$NROWS" ]] || failexit "$tpt has $n rows after the second '$stmt'"
+    check_alive "second '$stmt' on $tpt"
+}
+
+# A schema change that completes before the rollout must not hold the
+# partition: the rollout runs on time without aborting or waiting for anything
+sc_then_rollout() {
+    local tbl=t0
+
+    echo "=== $tbl: 'rebuild $tbl' done before the rollout"
+
+    sql "create table $tbl { $(cat t.csc2) }" || failexit "create $tbl"
+    sql "insert into $tbl(a, b, c) select value, value, 'row ' || value from generate_series(1, 1000)" >/dev/null ||
+        failexit "populate $tbl"
+    sql "alter table $tbl partitioned by time period 'daily' retention 2 start '$(get_timestamp 15)'" ||
+        failexit "partition $tbl"
+    local nlog=$(wc -l < $log)
+    local roll_at=$(( $(date +%s) + 15 ))
+
+    sql "rebuild $tbl" || failexit "rebuild $tbl"
+    (( $(date +%s) < roll_at )) || failexit "rebuild $tbl ran into the rollout"
+
+    for (( i = 0; i < 30; i++ )); do
+        tail -n +$nlog $log | grep -q "CCC $tbl .*Truncate rollout shard" && break
+        sleep 1
+    done
+    tail -n +$nlog $log | grep -q "CCC $tbl .*Truncate rollout shard" ||
+        failexit "no rollout for $tbl, is the partition still registered as under schema change?"
+    if tail -n +$nlog $log | grep -q "Time partition $tbl rollout: aborting"; then
+        failexit "rollout of $tbl found a schema change to abort after the rebuild had completed"
+    fi
+}
+
+# While a long schema change runs on $1, each of the other statements is
+# refused with $2, and the first one completes
+# $1 table or partition, $2 expected refusal, $3 first statement, rest: others
+sc_during_sc() {
+    local tbl=$1 refusal=$2 first=$3
+    shift 3
+
+    local nlog=$(wc -l < $log)
+    ( sql "$first" > $tbl.first.out 2>&1; echo "rc $?" >> $tbl.first.out ) &
+    local pid=$!
+    for (( i = 0; i < 30; i++ )); do
+        tail -n +$nlog $log | grep -q "Starting schema change: table $tbl kind" && break
+        sleep 1
+    done
+    tail -n +$nlog $log | grep -q "Starting schema change: table $tbl kind" || failexit "'$first' did not start"
+
+    local stmt out
+    for stmt in "$@"; do
+        out=$(sql "$stmt" 2>&1) && failexit "'$stmt' ran while '$first' was running"
+        echo "'$stmt' during '$first': $out"
+        echo "$out" | grep -q "$refusal" || failexit "'$stmt' was not refused as '$refusal': $out"
+    done
+
+    wait $pid
+    grep -q "^rc 0" $tbl.first.out || failexit "'$first' failed: $(cat $tbl.first.out)"
+    check_alive "concurrent schema changes on $tbl"
+}
+
+concurrent_sc() {
+    echo "=== concurrent schema changes"
+
+    populate p4
+    slow_sc 1
+    sc_during_sc p4 "Schema change already in progress on table p4" "rebuild p4" \
+        "rebuild p4" "alter table p4 add column d int null"
+    slow_sc 0
+
+    populate t4
+    sql "alter table t4 partitioned by time period 'daily' retention 2 start '$(get_timestamp 86400)'" ||
+        failexit "partition t4"
+    slow_sc 1
+    sc_during_sc t4 "Schema change already in progress on time partition t4" "rebuild t4" \
+        "rebuild t4" "rebuild index t4 KEY_B" "drop table t4"
+    slow_sc 0
+    local n=$(sql "select count(*) from t4")
+    [[ "$n" == "$NROWS" ]] || failexit "t4 has $n rows, expected $NROWS"
+}
+
+concurrent_sc
+sc_then_rollout
+rollout_during_sc t1 "rebuild t1"
+rollout_during_sc t2 "alter table t2 { $(sed 's/int  *b/longlong b/' t.csc2) }"
+rollout_during_sc t3 "rebuild index t3 KEY_B"
+rollout_during_sc_legacy lt1 lv1 "rebuild lv1"
+
+echo "Success"
