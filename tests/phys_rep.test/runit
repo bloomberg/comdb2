@@ -219,6 +219,49 @@ function check_lag_trace()
         failexit "physrep never logged its lag"
 }
 
+# A source keeps log files a live downstream physrep still needs. phys_rep has no registry
+# tables, so create them on the source (the minlog query falls back to the local db) with one fake physrep.
+function check_log_retention()
+{
+    local mnode=`getmaster`
+    local nodes=${CLUSTER:-$mnode}
+    local f0 mlog n i
+    sq() { $CDB2SQL_EXE --tabs $CDB2_OPTIONS $dbname --host $1 "$2"; }
+
+    sq $mnode "create table comdb2_physreps(dbname cstring(60), host cstring(120), file int, offset int, last_keepalive datetime, state cstring(60), unique (dbname, host))" ||
+        failexit "create comdb2_physreps"
+    sq $mnode "create table comdb2_physrep_connections(dbname cstring(60), host cstring(120), source_dbname cstring(60), source_host cstring(120), unique (dbname, host, source_dbname, source_host))" ||
+        failexit "create comdb2_physrep_connections"
+    f0=$(sq $mnode "select lsn from comdb2_transaction_logs(NULL, NULL, 4) limit 1" | sed 's/^{\([0-9]*\):.*/\1/')
+    [[ "$f0" =~ ^[0-9]+$ ]] || failexit "could not read the oldest log file (got '$f0')"
+    # Upper-case state on purpose: the registry's casing varies, the query must not care
+    sq $mnode "insert into comdb2_physreps values('retainrep', 'retainhost', $f0, 0, now(), 'ACTIVE')" || failexit "insert physrep"
+    sq $mnode "insert into comdb2_physrep_connections values('retainrep', 'retainhost', '$dbname', '$mnode')" ||
+        failexit "insert connection"
+    for n in $nodes; do
+        sq $n "exec procedure sys.cmd.send('physrep_minlog')"
+        sq $n "exec procedure sys.cmd.send('bdb setattr MIN_KEEP_LOGS 1')" >/dev/null
+        sq $n "exec procedure sys.cmd.send('sync log-delete on')" >/dev/null
+        # Recent blkseqs would otherwise keep the oldest files for 10 minutes on their own
+        sq $n "exec procedure sys.cmd.send('bdb setattr PRIVATE_BLKSEQ_MAXAGE 1')" >/dev/null
+        sq $n "exec procedure sys.cmd.send('bdb setattr DEBUG_LOG_DELETION 1')" >/dev/null
+    done
+
+    if [[ -n "$CLUSTER" ]]; then mlog=$TESTDIR/logs/$dbname.$mnode.db; else mlog=$TESTDIR/logs/$dbname.db; fi
+    for ((i = 0; i < 30; i++)); do
+        sq $mnode "exec procedure sys.cmd.send('pushlogs $((f0 + 4 + i))')" >/dev/null
+        for n in $nodes; do sq $n "exec procedure sys.cmd.send('flush')" >/dev/null; done
+        grep -q "log deletion keeps files after $((f0 - 1)) for a physrep at log file $f0" $mlog && break
+        echo "archivable on $mnode: $(sq $mnode "exec procedure sys.cmd.send('bdb log_archive')" | grep -c log.0)"
+        sleep 3
+    done
+    grep -q "log deletion keeps files after $((f0 - 1)) for a physrep at log file $f0" $mlog ||
+        failexit "log deletion never kept file $f0 for the physrep"
+    # log_archive lists files berkdb would delete; ours is still on disk only because the physrep holds it
+    sq $mnode "exec procedure sys.cmd.send('bdb log_archive')" | grep -q "log.$(printf '%010d' $f0)" ||
+        failexit "log file $f0 was deleted"
+}
+
 trap - INT EXIT
 
 override_physrep_sp
@@ -226,6 +269,7 @@ setup_replicant
 ./generate_tests.sh
 run_tests
 check_lag_trace
+check_log_retention
 cleanup
 
 exit 0
