@@ -863,6 +863,11 @@ static LOG_INFO handle_record(cdb2_hndl_tp *repl_db, LOG_INFO prev_info)
         if (wait_acks && physrep_commit_skips_map(thedb->bdb_env, blob)) {
             if (++sc_commits_since_wait < gbl_physrep_wait_cluster_acks_sc_every) {
                 wait_acks = 0;
+                if (gbl_physrep_debug) {
+                    physrep_logmsg(LOGMSG_USER,
+                                   "%s:%d: Rebuild commit (lsn %d:%d) is flagged sc-skip-map, not waiting\n", __func__,
+                                   __LINE__, file, offset);
+                }
             } else {
                 sc_commits_since_wait = 0;
             }
