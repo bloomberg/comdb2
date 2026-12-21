@@ -2210,42 +2210,11 @@ err:
 
 /********************* ALIAS **************************************************/
 
-static void deleteAlias(char *alias, Parse *pParse)
+/* An alias target is "dbname.tablename": one '.', both parts non-empty. */
+static int isValidAliasTarget(const char *target)
 {
-
-    int rc = 0;
-    char *err = NULL;
-    rc = llmeta_rem_tablename_alias(alias, &err);
-    
-    if (rc) {
-        logmsg(LOGMSG_ERROR, "%s error!\n", __func__);
-        setError(pParse, SQLITE_INTERNAL, "Could not delete alias");
-    }
-}
-
-void comdb2DeleteAlias(Parse *pParse, Token *name) {
-    if (comdb2IsPrepareOnly(pParse))
-        return;
-
-#ifndef SQLITE_OMIT_AUTHORIZATION
-    {
-        if( sqlite3AuthCheck(pParse, SQLITE_GET_TUNABLE, 0, 0, 0) ){
-            setError(pParse, SQLITE_AUTH, COMDB2_NOT_AUTHORIZED_ERRMSG);
-            return;
-        }
-    }
-#endif
-
-    if (comdb2AuthenticateUserOp(pParse))
-        return;
-
-    char *alias = (char *)malloc(MAXTABLELEN);
-    if (chkAndCopyTableTokens(pParse, alias, name, 0,
-                              ERROR_ON_TBL_FOUND, 1, 0, NULL, /* check_for_illegal_chars */ 0)) {
-        free(alias);
-        return;
-    }
-    deleteAlias(alias, pParse);
+    const char *dot = strchr(target, '.');
+    return dot && dot != target && dot[1] != '\0' && strchr(dot + 1, '.') == NULL;
 }
 
 void comdb2setAlias(Parse* pParse, Token* name, Token* url)
@@ -2303,16 +2272,26 @@ void comdb2setAlias(Parse* pParse, Token* name, Token* url)
     url->z++;
     url->n -= 2;
     if (url->n) {
+        /* a name with a '.' would parse as dbname.tablename, never as an alias;
+         * GET ALIAS also relies on alias names not containing one */
+        if (strchr(alias_f->name, '.')) {
+            setError(pParse, SQLITE_ERROR, "Alias name cannot contain '.'");
+            goto clean_arg;
+        }
         alias_f->op = ALIAS_OP__CREATE;
         if (create_string_from_token(v, pParse, &alias_f->remote, url))
             goto clean_arg;
+        if (!isValidAliasTarget(alias_f->remote)) {
+            setError(pParse, SQLITE_ERROR,
+                     "Alias target must be of the form 'dbname.tablename'");
+            goto clean_arg;
+        }
     } else {
-        char *tablename = get_tablename(alias_f->name);
-        if (tablename==NULL) {
+        alias_f->remote = get_tablename(alias_f->name);
+        if (alias_f->remote == NULL) {
             setError(pParse, SQLITE_NOTFOUND, "Alias not found");
             goto clean_arg;
         }
-        alias_f->remote = strdup(tablename);
         alias_f->op = ALIAS_OP__DROP;
     }
 
@@ -2325,27 +2304,45 @@ clean_arg:
     free_bpfunc_arg(arg);
 }
 
-static int printAliasForTablename(OpFunc *f)
+/* f->arg is "dbname.tablename": print an alias for it */
+static int printAliasForTarget(OpFunc *f)
 {
+    char *alias = get_alias((char *)f->arg);
 
-    char  *tablename = (char*) f->arg;
-    char *alias = NULL;
-    alias = get_alias(tablename);
-    
-    if (alias)
-    {
+    if (alias) {
         opFuncPrintf(f, "%s", alias);
+        free(alias);
         f->rc = SQLITE_OK;
         f->errorMsg = NULL;
-    } else 
-    {
-        logmsg(LOGMSG_ERROR, "%s alias %s not found\n", __func__, alias ? alias : "NULL");
+    } else {
         f->rc = SQLITE_INTERNAL;
         f->errorMsg = "Alias not found";
     }
     return SQLITE_OK;
 }
 
+/* f->arg is an alias name: print its "dbname.tablename" target */
+static int printTargetForAlias(OpFunc *f)
+{
+    char *target = get_tablename((char *)f->arg);
+
+    if (target) {
+        opFuncPrintf(f, "%s", target);
+        free(target);
+        f->rc = SQLITE_OK;
+        f->errorMsg = NULL;
+    } else {
+        f->rc = SQLITE_INTERNAL;
+        f->errorMsg = "Alias not found";
+    }
+    return SQLITE_OK;
+}
+
+/*
+ * GET ALIAS 'dbname.tablename' returns an alias for that target;
+ * GET ALIAS aliasname returns the alias' target.  The two cannot be
+ * confused, since PUT ALIAS requires a '.' in targets and rejects it in names.
+ */
 void comdb2getAlias(Parse* pParse, Token* t1)
 {
     if (comdb2IsPrepareOnly(pParse))
@@ -2364,19 +2361,37 @@ void comdb2getAlias(Parse* pParse, Token* t1)
         return;
 
     Vdbe *v  = sqlite3GetVdbe(pParse);
-    const char* colname[] = {"Alias"};
     const int coltype = OPFUNC_STRING_TYPE;
-    OpFuncSetup stp = {1, colname, &coltype, 256};
-    char *tablename = NULL;
+    char *str = strndup(t1->z, t1->n);
 
-    assert (*t1->z == '\'' || *t1->z == '\"');
-    t1->z++;
-    t1->n -= 2;
-    if (create_string_from_token(v, pParse, &tablename, t1)) {
+    if (str == NULL) {
+        setError(pParse, SQLITE_NOMEM, "Out of Memory");
         return;
+    }
+    sqlite3Dequote(str);
+
+    if (strchr(str, '.')) {
+        static const char *colname[] = {"Alias"};
+        OpFuncSetup stp = {1, colname, &coltype, 256};
+        comdb2prepareOpFunc(v, pParse, 0, str, &printAliasForTarget,
+                            (vdbeFuncArgFree)&free, &stp);
     } else {
-        comdb2prepareOpFunc(v, pParse, 0, tablename, &printAliasForTablename,
-                            (vdbeFuncArgFree)  &free, &stp);
+        static const char *colname[] = {"Target"};
+        OpFuncSetup stp = {1, colname, &coltype, 256};
+        char *alias = (char *)malloc(MAXTABLELEN);
+        free(str);
+        if (alias == NULL) {
+            setError(pParse, SQLITE_NOMEM, "Out of Memory");
+            return;
+        }
+        /* same name normalization as PUT ALIAS (user schema suffix) */
+        if (chkAndCopyTableTokens(pParse, alias, t1, 0, ERROR_IGNORE, 0, NULL,
+                                  NULL, /* check_for_illegal_chars */ 0)) {
+            free(alias);
+            return;
+        }
+        comdb2prepareOpFunc(v, pParse, 0, alias, &printTargetForAlias,
+                            (vdbeFuncArgFree)&free, &stp);
     }
 }
 

@@ -1,4 +1,5 @@
 comdb2_active_osqls
+comdb2_aliases
 comdb2_api_history
 comdb2_appsock_handlers
 comdb2_auto_analyze_tables

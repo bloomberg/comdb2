@@ -187,6 +187,7 @@ set(sqlite_comdb2_sources
   ext/comdb2/unused_files.c
   ext/comdb2/users.c
   ext/comdb2/views.c
+  ext/comdb2/aliases.c
   ext/comdb2/fdb.c
   ext/comdb2/schemaversions.c
   ext/comdb2/schemas.c

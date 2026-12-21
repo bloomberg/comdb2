@@ -677,7 +677,9 @@ that are not exposed to the ```GET```/```PUT``` statement yet, but should be ove
 
 The settings currently available to ```GET``` are:
 
-  * ```ALIAS``` - fetch the local alias name for a table in another database, see [foreign tables](#foreign-tables)
+  * ```ALIAS``` - ```GET ALIAS aliasname``` returns the ```'dbname.tablename'``` target of a local alias;
+    ```GET ALIAS 'dbname.tablename'``` returns a local alias for that table in another database.  All aliases
+    are listed in the ```comdb2_aliases``` system table.  See [foreign tables](#foreign-tables).
   * ```ANALYZE COVERAGE``` and ```ANALYZE THRESHOLD``` - fetch tunables used to configure index statistics gathering,
     see the [```ANALYZE```](#analyze) statement.
 
@@ -697,7 +699,9 @@ The settings currently available to ```PUT``` are:
   * ```DEFAULT PROCEDURE``` - sets the default version for a given stored procedure.  Calls to the stored procedure
     without a ```SET SPDEFAULT``` statement will run this version.  See [stored procedures](storedprocs.html) for
     and overview.
-  * ```ALIAS``` - creates local alias for a [foreign table](#foreign-tables)
+  * ```ALIAS``` - ```PUT ALIAS aliasname 'dbname.tablename'``` creates a local alias for a
+    [foreign table](#foreign-tables); ```PUT ALIAS aliasname ''``` removes it.  The alias name cannot contain
+    a ```.```, and the target must be of the form ```'dbname.tablename'```.
   * ```PASSWORD``` - sets a password for a given user.  ```PUT PASSWORD OFF``` disables the user.
   * ```AUTHENTICATION``` - enables/disables authentication on the database.  If enabled, access checks are performed.
     Note that a user must be designated as a superuser before enabling authentication.

@@ -11,12 +11,26 @@ create table t1(a int)\$\$
 insert into t1 select * from generate_series(1,10)
 EOF
 
+# every node must see the same aliases as the node we write through
+check_aliases_on_all_nodes() {
+    [[ -z "$CLUSTER" ]] && return
+    local q="select name, target from comdb2_aliases order by name"
+    local want=$(cdb2sql --tabs ${CDB2_OPTIONS} $DBNAME default "$q")
+    for node in $CLUSTER; do
+        local got=$(cdb2sql --tabs ${CDB2_OPTIONS} $DBNAME --host $node "$q")
+        if [[ "$got" != "$want" ]]; then
+            echo "comdb2_aliases on $node differs: want '$want' got '$got'"
+            exit 1
+        fi
+    done
+}
+
 echo "Creating aliases" >> $output
 cdb2sql --tabs ${CDB2_OPTIONS} $DBNAME default - >> $output 2>&1 << EOF
 put alias t1_alias1 'LOCAL_${SECONDARY_DBNAME}.t1'
 put alias t1_alias2 'LOCAL_${SECONDARY_DBNAME}.t1'
 put alias t1_alias3 'LOCAL_${SECONDARY_DBNAME}.t1'
-exec procedure sys.cmd.send('stat alias')
+select * from comdb2_aliases order by name
 EOF
 
 echo "Trying to overwrite alias should fail" >> $output
@@ -30,6 +44,22 @@ put alias invalid_alias 'LOCAL_${SECONDARY_DBNAME}.blah'
 select * from invalid_alias
 EOF
 
+check_aliases_on_all_nodes
+
+echo "Get alias target by alias name" >> $output
+cdb2sql --tabs ${CDB2_OPTIONS} $DBNAME default - >> $output 2>&1 << EOF
+get alias t1_alias1
+get alias 't1_alias2'
+get alias "t1_alias3"
+get alias no_such_alias
+EOF
+
+echo "Get alias name by alias target" >> $output
+cdb2sql --tabs ${CDB2_OPTIONS} $DBNAME default - >> $output 2>&1 << EOF
+get alias 'LOCAL_${SECONDARY_DBNAME}.blah'
+get alias 'LOCAL_${SECONDARY_DBNAME}.no_such_table'
+EOF
+
 echo "Select using alias name" >> $output
 cdb2sql --tabs ${CDB2_OPTIONS} $DBNAME default - >> $output 2>&1 << EOF
 select * from t1_alias1
@@ -41,8 +71,10 @@ EOF
 echo "Dropping an alias" >> $output
 cdb2sql --tabs ${CDB2_OPTIONS} $DBNAME default - >> $output 2>&1 << EOF
 put alias t1_alias1 ''
-exec procedure sys.cmd.send('stat alias')
+select * from comdb2_aliases order by name
 EOF
+
+check_aliases_on_all_nodes
 
 echo "Select using deleted alias" >> $output
 cdb2sql --tabs ${CDB2_OPTIONS} $DBNAME default - >> $output 2>&1 << EOF
@@ -61,6 +93,20 @@ cdb2sql --tabs ${CDB2_OPTIONS} $DBNAME default - >> $output 2>&1 << EOF
 put alias t2_alias u
 put alias t2_alias LOCAL_${SECONDARY_DBNAME}
 select 1
+EOF
+
+echo "Alias name with a dot should fail" >> $output
+cdb2sql --tabs ${CDB2_OPTIONS} $DBNAME default - >> $output 2>&1 << EOF
+put alias 'a.b' 'LOCAL_${SECONDARY_DBNAME}.t1'
+EOF
+
+echo "Alias target not of the form dbname.tablename should fail" >> $output
+cdb2sql --tabs ${CDB2_OPTIONS} $DBNAME default - >> $output 2>&1 << EOF
+put alias t2_alias 'u'
+put alias t2_alias '.t1'
+put alias t2_alias 'LOCAL_${SECONDARY_DBNAME}.'
+put alias t2_alias 'LOCAL_${SECONDARY_DBNAME}.t1.t1'
+select * from comdb2_aliases order by name
 EOF
 
 #get rid of remdb name

@@ -2259,10 +2259,7 @@ int bdb_osql_serial_check(bdb_state_type *bdb_state, void *ranges,
 
 int llmeta_set_tablename_alias(void *ptran, const char *tablename_alias,
                                const char *url, char **errstr);
-char *llmeta_get_tablename_alias(const char *tablename_alias, char **errstr);
-char *llmeta_get_tablename_alias_tran(tran_type *tran, const char *tablename_alias, char **errstr);
 int llmeta_rem_tablename_alias(const char *tablename_alias, char **errstr);
-void llmeta_list_tablename_alias(void);
 
 void bdb_cleanup_private_blkseq(bdb_state_type *bdb_state);
 int bdb_create_private_blkseq(bdb_state_type *bdb_state);

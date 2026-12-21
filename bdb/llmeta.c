@@ -8526,78 +8526,6 @@ retry:
     return 0;
 }
 
-char *llmeta_get_tablename_alias_tran(tran_type *tran, const char *tablename_alias, char **errstr)
-{
-    struct llmeta_tablename_alias_key key = {0};
-
-    char key_buf[LLMETA_IXLEN] = {0};
-    char *data_buf;
-    int retries = 0;
-    int bdberr = 0;
-    int rc = 0;
-    int fndlen = 0;
-
-    if (__llmeta_preop_alias(&key, tablename_alias, key_buf, sizeof(key_buf),
-                             errstr))
-        return NULL;
-
-    retries = 0;
-
-    data_buf = (char *)calloc(1, LLMETA_TABLENAME_ALIAS_DATA_LEN);
-    if (data_buf == NULL) {
-        if (errstr)
-            *errstr = strdup("malloc buffer");
-        return NULL;
-    }
-
-retry:
-    rc = bdb_lite_exact_fetch_tran(llmeta_bdb_state, tran, &key_buf, data_buf, LLMETA_TABLENAME_ALIAS_DATA_LEN, &fndlen,
-                                   &bdberr);
-    if (rc || bdberr != BDBERR_NOERROR) {
-        if (bdberr == BDBERR_DEADLOCK) {
-            if (++retries < gbl_maxretries && !tran) {
-                int dp = gbl_llmeta_deadlock_poll;
-                if (dp > 1)
-                    poll(NULL, 0, rand() % dp);
-                goto retry;
-            }
-
-            logmsg(LOGMSG_ERROR, "%s: giving up after %d retries\n", __func__,
-                    retries);
-            if (errstr)
-                *errstr = strdup("failed to read record, hit max retries");
-
-            free(data_buf);
-            return NULL;
-        } else if (bdberr == BDBERR_FETCH_DTA) {
-#if 0
-            No error for not found 
-         /* not found, alias does not exist */
-         if(errstr)
-            *errstr = strdup("tablename alias does NOT exist");
-#endif
-            free(data_buf);
-            return NULL;
-        }
-
-        logmsg(LOGMSG_ERROR, 
-                "%s: unrecognized error fetching row rc=%d bdberr=%d!\n",
-                __func__, rc, bdberr);
-        if (errstr)
-            *errstr = strdup("unhandled read error");
-
-        free(data_buf);
-        return NULL;
-    }
-
-    return data_buf;
-}
-
-char *llmeta_get_tablename_alias(const char *tablename_alias, char **errstr)
-{
-    return llmeta_get_tablename_alias_tran(NULL, tablename_alias, errstr);
-}
-
 int llmeta_rem_tablename_alias(const char *tablename_alias, char **errstr)
 {
     struct llmeta_tablename_alias_key key = {0};
@@ -8727,22 +8655,6 @@ int bdb_llmeta_alias_get_kv(bdb_state_type *bdb_state, void *key, int keylen,
     }
     return 1;
 }
-int bdb_llmeta_print_alias(bdb_state_type *bdb_state, void *key, int keylen,
-                           void *data, int datalen, int *bdberr)
-{
-    struct llmeta_tablename_alias_key akey;
-    struct llmeta_tablename_alias_data adata;
-    int rc = 0;
-
-    rc = bdb_llmeta_alias_get_kv(bdb_state, key, keylen, data, datalen, bdberr, &akey, &adata);
-
-    if (rc==1) {
-        rc = 0;
-        logmsg(LOGMSG_USER, "\"%s\" -> \"%s\"\n", akey.tablename_alias, adata.url);
-    }
-    return rc;
-}
-
 int bdb_llmeta_collect_alias(bdb_state_type *bdb_state, void *key, int keylen,
                            void *data, int datalen, int *bdberr)
 {
@@ -8757,20 +8669,6 @@ int bdb_llmeta_collect_alias(bdb_state_type *bdb_state, void *key, int keylen,
         add_alias(akey.tablename_alias, adata.url);
     }
     return rc;
-}
-
-void llmeta_list_tablename_alias(void)
-{
-    int bdberr = 0;
-
-    if (bdb_get_type(llmeta_bdb_state) != BDBTYPE_LITE) {
-        logmsg(LOGMSG_ERROR, "%s: low level meta table db not "
-                        "lite\n",
-                __func__);
-        return;
-    }
-
-    bdb_lite_list_records(llmeta_bdb_state, bdb_llmeta_print_alias, &bdberr);
 }
 
 void llmeta_collect_tablename_alias(void)

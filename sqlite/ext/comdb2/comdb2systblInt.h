@@ -83,6 +83,7 @@ int systblFingerprintsInit(sqlite3 *);
 int systblSampleQueriesInit(sqlite3 *db);
 int systblQueryPlansInit(sqlite3 *db);
 int systblViewsInit(sqlite3 *);
+int systblAliasesInit(sqlite3 *);
 int systblSQLClientStats(sqlite3 *);
 int systblSQLIndexStatsInit(sqlite3 *);
 int systblTemporaryFileSizesModuleInit(sqlite3 *);
