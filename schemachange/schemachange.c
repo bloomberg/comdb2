@@ -582,13 +582,18 @@ int do_dryrun(struct schema_change_type *s)
 
     // not sure if useful to print: sc_printf(s, "starting dryrun\n");
     db = get_dbtable_by_name(s->tablename);
+    if (db == NULL && IS_ALTERTABLE(s)) {
+        /* a partition created in one step has no table carrying its name;
+           the shards share a schema, so plan against the first one */
+        char *firstshard = timepart_shard_name(s->tablename, 0, 0, NULL);
+        if (firstshard) {
+            db = get_dbtable_by_name(firstshard);
+            free(firstshard);
+        }
+    }
     if (db == NULL) {
-        if (IS_ALTERTABLE(s)) {
-            cdb2buf_printf(s->sb, ">Table %s does not exists\n", s->tablename);
-            rc = -1;
-            goto done;
-        } else if (IS_FASTINIT(s)) {
-            cdb2buf_printf(s->sb, ">Table %s does not exists\n", s->tablename);
+        if (IS_ALTERTABLE(s) || IS_FASTINIT(s)) {
+            sc_client_error(s, "Table %s does not exist", s->tablename);
             rc = -1;
             goto done;
         }
@@ -612,8 +617,7 @@ int do_dryrun(struct schema_change_type *s)
     }
 
     struct errstat err = {0};
-    newdb = create_new_dbtable(thedb, s->tablename, s->newcsc2, 0, 1, s->same_schema, 0,
-                               &err);
+    newdb = create_new_dbtable(thedb, db ? db->tablename : s->tablename, s->newcsc2, 0, 1, s->same_schema, 0, &err);
     if (!newdb) {
         sc_client_error(s, "%s", err.errstr);
         rc = SQLITE_ABORT;
