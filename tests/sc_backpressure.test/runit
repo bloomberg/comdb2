@@ -1,0 +1,199 @@
+#!/usr/bin/env bash
+bash -n "$0" || exit 1
+
+[[ $debug == "1" ]] && set -x
+
+# 8 stripes share 2 rebuild slots. After READY each replicant write buffer is
+# 64MB, so 6MB rows go through the normal gate and 40MB rows are oversized.
+nrows=${nrows:-40}
+rowmb=6
+bigrows=4
+bigrowmb=40
+
+function failexit
+{
+    echo "Failed: $1"
+    for node in ${stopped[@]}; do
+        ssh $node "kill -CONT \$(cat ${TMPDIR}/${DBNAME}.pid)" </dev/null
+    done
+    exit 1
+}
+
+function sql
+{
+    typeset host=$1
+    shift
+    if [[ $host == "default" ]]; then
+        $CDB2SQL_EXE $CDB2_OPTIONS --tabs $DBNAME default "$@"
+    else
+        $CDB2SQL_EXE $CDB2_OPTIONS --tabs $DBNAME --host $host "$@"
+    fi
+}
+
+function metric
+{
+    sql $master "select value from comdb2_metrics where name = '$1'"
+}
+
+function get_master
+{
+    sql default "select host from comdb2_cluster where is_master = 'Y'"
+}
+
+# rebuild table $2 (default t1) within $1 seconds
+function timed_rebuild
+{
+    timeout $1 $CDB2SQL_EXE $CDB2_OPTIONS $DBNAME default "rebuild ${2:-t1}"
+}
+
+function wait_disarmed
+{
+    for i in $(seq 1 60); do
+        [[ $(metric sc_bp_armed) -eq 0 ]] && return 0
+        sleep 1
+    done
+    return 1
+}
+
+master=$(get_master)
+[[ -z "$master" ]] && failexit "no master"
+stopped=()
+
+sql default "create table t1 (a int, b blob)" || failexit "create table"
+for i in $(seq 1 $nrows); do
+    sql default "insert into t1 values ($i, randomblob($rowmb * 1024 * 1024))" || failexit "insert $i"
+done
+
+echo "Always armed (lag_mb 0) with restricted rebuild threads"
+sql $master "put tunable sc_net_backpressure_lag_mb 0" || failexit "set lag_mb 0"
+arms_before=$(metric sc_bp_arms)
+drops_before=$(metric net_drops)
+timed_rebuild 600 || failexit "rebuild with lag_mb 0"
+drops_after=$(metric net_drops)
+sql $master "put tunable sc_net_backpressure_lag_mb 64" || failexit "reset lag_mb"
+[[ $(sql default "select count(*) from t1") -eq $nrows ]] || failexit "row count after rebuild"
+[[ $(metric sc_bp_reserved_bytes) -eq 0 ]] || failexit "reservation left after rebuild"
+if [[ -n "$CLUSTER" && "$drops_after" -ne "$drops_before" ]]; then
+    failexit "logputs dropped during rebuild: $drops_before -> $drops_after"
+fi
+if [[ -n "$CLUSTER" && $(metric sc_bp_arms) -le $arms_before ]]; then
+    failexit "lag_mb 0 did not arm back-pressure"
+fi
+wait_disarmed || failexit "still armed after the rebuild finished"
+
+echo "Rows bigger than half a write buffer arm it up front"
+sql default "create table t4 (a int, b blob)" || failexit "create t4"
+for i in $(seq 1 $bigrows); do
+    sql default "insert into t4 values ($i, randomblob($bigrowmb * 1024 * 1024))" || failexit "insert t4 $i"
+done
+arms_before=$(metric sc_bp_arms)
+drops_before=$(metric net_drops)
+timed_rebuild 600 t4 || failexit "rebuild with oversized rows"
+drops_after=$(metric net_drops)
+[[ $(metric sc_bp_reserved_bytes) -eq 0 ]] || failexit "reservation left after oversized rebuild"
+if [[ -n "$CLUSTER" ]]; then
+    [[ $(metric sc_bp_arms) -gt $arms_before ]] || failexit "oversized rows did not arm back-pressure"
+    [[ "$drops_after" -eq "$drops_before" ]] || failexit "logputs dropped with oversized rows: $drops_before -> $drops_after"
+    grep "back-pressure: armed (row bigger than half a write buffer)" $TESTDIR/logs/${DBNAME}.${master}.db ||
+        failexit "no oversized-row arm message"
+fi
+wait_disarmed || failexit "still armed after the oversized rebuild"
+
+echo "Cancel while waiting for admission"
+sql $master "put tunable sc_logbytes_per_second 1" || failexit "set sc_logbytes_per_second"
+$CDB2SQL_EXE $CDB2_OPTIONS $DBNAME default "rebuild t1" &
+rebuild_pid=$!
+sleep 5
+sql $master "exec procedure sys.cmd.send('scabort')" || failexit "scabort"
+for i in $(seq 1 30); do
+    kill -0 $rebuild_pid 2>/dev/null || break
+    sleep 1
+done
+if kill -0 $rebuild_pid 2>/dev/null; then
+    kill -9 $rebuild_pid
+    failexit "rebuild still waiting 30s after scabort"
+fi
+wait $rebuild_pid && failexit "aborted rebuild succeeded"
+sql $master "put tunable sc_logbytes_per_second 167772160" || failexit "reset sc_logbytes_per_second"
+[[ $(metric sc_bp_reserved_bytes) -eq 0 ]] || failexit "reservation left after abort"
+[[ $(sql default "select count(*) from t1") -eq $nrows ]] || failexit "row count after abort"
+
+echo "Small rows on a healthy cluster stay disarmed"
+sql default "create table t2 (a int, b blob)" || failexit "create t2"
+sql default "insert into t2 select value, randomblob(100) from generate_series(1, 10000)" || failexit "insert t2"
+wait_disarmed || failexit "armed before small-row rebuild"
+arms_before=$(metric sc_bp_arms)
+waits_before=$(metric sc_bp_waits)
+timed_rebuild 300 t2 || failexit "small-row rebuild"
+[[ $(metric sc_bp_arms) -eq $arms_before ]] || failexit "small-row rebuild armed back-pressure"
+[[ $(metric sc_bp_waits) -eq $waits_before ]] || failexit "small-row rebuild waited"
+
+if [[ -z "$CLUSTER" ]]; then
+    echo "Success"
+    exit 0
+fi
+
+replicants=()
+for node in $CLUSTER; do
+    [[ $node != $master ]] && replicants+=($node)
+done
+if [[ ${#replicants[@]} -lt 2 ]]; then
+    echo "Need 2 replicants for the stalled peer cases, skipping them"
+    echo "Success"
+    exit 0
+fi
+stall=${replicants[0]}
+healthy=${replicants[1]}
+
+echo "Slow replicant $stall arms by lag, disarms once it catches up"
+sql $master "put tunable sc_net_backpressure_lag_mb 1" || failexit "set lag_mb"
+sql default "create table t3 (a int, b blob)" || failexit "create t3"
+sql default "insert into t3 select value, randomblob(65536) from generate_series(1, 2000)" || failexit "insert t3"
+wait_disarmed || failexit "armed before slow-replicant rebuild"
+arms_before=$(metric sc_bp_arms)
+sql $stall "put tunable slow_rep_process_txn_minms 20" || failexit "slow down $stall"
+sql $stall "put tunable slow_rep_process_txn_maxms 20" || failexit "slow down $stall"
+timed_rebuild 900 t3 || failexit "rebuild with a slow replicant"
+sql $stall "put tunable slow_rep_process_txn_maxms 0"
+sql $stall "put tunable slow_rep_process_txn_minms 0"
+[[ $(metric sc_bp_arms) -gt $arms_before ]] || failexit "slow replicant did not arm back-pressure"
+grep "back-pressure: armed (" $TESTDIR/logs/${DBNAME}.${master}.db
+sql $master "put tunable sc_net_backpressure_lag_mb 64"
+wait_disarmed || failexit "still armed after the slow replicant caught up"
+
+echo "Stalled peer $stall, healthy peer $healthy"
+bypasses_before=$(metric sc_bp_bypasses)
+ssh $stall "kill -STOP \$(cat ${TMPDIR}/${DBNAME}.pid)" </dev/null
+stopped=($stall)
+timed_rebuild 900 || failexit "rebuild with a stalled peer"
+bypasses_after=$(metric sc_bp_bypasses)
+sql $healthy "select count(*) from t1" | grep -qx $nrows || failexit "healthy peer row count"
+ssh $stall "kill -CONT \$(cat ${TMPDIR}/${DBNAME}.pid)" </dev/null
+stopped=()
+echo "bypasses $bypasses_before -> $bypasses_after"
+grep "not draining" $TESTDIR/logs/${DBNAME}.${master}.db
+
+echo "Disable the gate while a rebuild waits"
+ssh $stall "kill -STOP \$(cat ${TMPDIR}/${DBNAME}.pid)" </dev/null
+stopped=($stall)
+$CDB2SQL_EXE $CDB2_OPTIONS $DBNAME default "rebuild t1" &
+rebuild_pid=$!
+sleep 3
+sql $master "put tunable sc_net_backpressure 0" || failexit "disable sc_net_backpressure"
+for i in $(seq 1 600); do
+    kill -0 $rebuild_pid 2>/dev/null || break
+    sleep 1
+done
+kill -0 $rebuild_pid 2>/dev/null && failexit "rebuild still running after disabling the gate"
+wait $rebuild_pid || failexit "rebuild after disabling the gate"
+sql $master "put tunable sc_net_backpressure 1"
+ssh $stall "kill -CONT \$(cat ${TMPDIR}/${DBNAME}.pid)" </dev/null
+stopped=()
+
+for i in $(seq 1 300); do
+    sql $stall "select count(*) from t1" 2>/dev/null | grep -qx $nrows && break
+    sleep 1
+done
+sql $stall "select count(*) from t1" | grep -qx $nrows || failexit "stalled peer did not catch up"
+
+echo "Success"

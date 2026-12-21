@@ -1,0 +1,301 @@
+#!/usr/bin/env bash
+bash -n "$0" || exit 1
+
+[[ $debug == "1" ]] && set -x
+
+source ${TESTSROOTDIR}/tools/cluster_utils.sh
+
+# A rebuild of big-blob rows runs while 4 clients write small rows (batches of
+# 10, insert/update/delete, autocommit).
+# Cases: no failure, then the master is lost by downgrade (clean) and kill -9
+# (no cleanup at all).
+# Per case it prints one RESULT line: client writes, the longest time with no
+# successful write, and how long nodes refused reads (incoherent).
+nrows=${nrows:-60}
+rowmb=6
+bigrows=${bigrows:-20}
+bigrowmb=32
+writers=${writers:-4}
+OUT=$TESTDIR/logs/scbp
+mkdir -p $OUT
+rm -f $OUT/results
+
+function failexit
+{
+    echo "Failed: $1"
+    touch $OUT/stop
+    exit 1
+}
+
+function sql
+{
+    typeset host=$1
+    shift
+    if [[ $host == "default" ]]; then
+        $CDB2SQL_EXE $CDB2_OPTIONS --tabs $DBNAME default "$@"
+    else
+        $CDB2SQL_EXE $CDB2_OPTIONS --tabs $DBNAME --host $host "$@"
+    fi
+}
+
+function sql_all
+{
+    for node in $CLUSTER; do
+        sql $node "$@"
+    done
+}
+
+function metric
+{
+    sql $1 "select value from comdb2_metrics where name = '$2'"
+}
+
+# Right after a downgrade the old master can still name itself, so every
+# reachable node has to agree
+function agreed_master
+{
+    typeset node m seen=""
+    for node in $CLUSTER; do
+        m=$(sql $node "select host from comdb2_cluster where is_master = 'Y'" 2>/dev/null)
+        [[ -z "$m" ]] && continue
+        [[ -n "$seen" && "$m" != "$seen" ]] && return 1
+        seen=$m
+    done
+    [[ -n "$seen" ]] && echo $seen
+}
+
+function wait_master
+{
+    typeset m
+    for i in $(seq 1 600); do
+        m=$(agreed_master)
+        if [[ -n "$m" ]] && [[ $(sql $m "select count(*) from comdb2_cluster where coherent_state != 'coherent'" 2>/dev/null) == "0" ]]; then
+            echo $m
+            return 0
+        fi
+        sleep 1
+    done
+    return 1
+}
+
+function sc_status
+{
+    sql $1 "select status from comdb2_sc_status where name = '$2' order by start desc limit 1" 2>/dev/null
+}
+
+function wait_sc_running
+{
+    for i in $(seq 1 240); do
+        [[ $(sc_status $1 $2) == "RUNNING" ]] && return 0
+        sleep 0.5
+    done
+    return 1
+}
+
+function wait_sc_done
+{
+    typeset m st
+    for i in $(seq 1 900); do
+        m=$(agreed_master)
+        if [[ -n "$m" ]]; then
+            st=$(sc_status $m $1)
+            [[ -n "$st" && "$st" != "RUNNING" ]] && { echo "$st"; return 0; }
+        fi
+        sleep 1
+    done
+    return 1
+}
+
+function writer
+{
+    typeset id=$1 out=$2 op base stmt ids t0 t1 rc j
+    while [[ ! -f $OUT/stop ]]; do
+        op=$((RANDOM % 3))
+        base=$(( (RANDOM * 32768 + RANDOM) % 100000 ))
+        ids=$base
+        for j in $(seq 1 9); do ids="$ids,$((base + j))"; done
+        case $op in
+        0) stmt="insert into w(id, val) values ($(echo $ids | sed 's/,/, 0), (/g'), 0) on conflict do nothing" ;;
+        1) stmt="update w set val = val + 1 where id in ($ids)" ;;
+        2) stmt="delete from w where id in ($ids)" ;;
+        esac
+        t0=$(date +%s%3N)
+        timeout 120 $CDB2SQL_EXE $CDB2_OPTIONS $DBNAME default "$stmt" >/dev/null 2>&1
+        rc=$?
+        t1=$(date +%s%3N)
+        echo "$t0 $t1 $rc" >> $out
+    done
+}
+
+# Once a second, the master's view of every node's coherent_state. Only the
+# node that is master answers with rows; a replicant's view of itself lags.
+function prober
+{
+    typeset out=$1 node ts
+    while [[ ! -f $OUT/stop ]]; do
+        ts=$(date +%s)
+        echo "$ts tick" >> $out
+        for node in $CLUSTER; do
+            ( timeout 2 $CDB2SQL_EXE $CDB2_OPTIONS --tabs $DBNAME --host $node \
+                "select host, coherent_state from comdb2_cluster where (select is_master from comdb2_cluster where host = comdb2_host()) = 'Y'" 2>/dev/null |
+              while read h st; do echo "$ts $h $st"; done >> $out ) &
+        done
+        sleep 1
+    done
+    wait
+}
+
+function start_load
+{
+    typeset name=$1
+    rm -f $OUT/stop
+    loadpids=()
+    for w in $(seq 1 $writers); do
+        writer $w $OUT/${name}.writes.$w &
+        loadpids+=($!)
+    done
+    prober $OUT/${name}.probe &
+    loadpids+=($!)
+}
+
+function stop_load
+{
+    touch $OUT/stop
+    # not $(jobs -p): a restarted node's ssh is a background job too
+    wait ${loadpids[@]} 2>/dev/null
+}
+
+function result
+{
+    typeset name=$1 sc_s=$2 coh_s=$3
+    cat $OUT/${name}.writes.* | sort -n | awk -v name=$name -v sc=$sc_s -v coh=$coh_s '
+        { n++; if ($3 == 0) { ok++; lat[ok] = $2 - $1; done[ok] = $2 } else err++
+          if (!first || $1 < first) first = $1; if ($2 > end) end = $2 }
+        END {
+            asort(lat); asort(done); secs = (end - first) / 1000
+            for (i = 2; i <= ok; i++) if (done[i] - done[i - 1] > gap) gap = done[i] - done[i - 1]
+            printf "RESULT case=%s sc_s=%s coherent_s=%s writes_ok=%d write_errors=%d writes_per_s=%.1f p50_ms=%d p99_ms=%d max_ms=%d max_no_write_s=%.1f",
+                name, sc, coh, ok, err, ok / secs, lat[int(ok * 0.5)], lat[int(ok * 0.99)], lat[ok], gap / 1000
+        }'
+    awk '$2 == "tick" { ticks[$1] = 1; next }
+         { seen[$1] = 1; if ($3 != "coherent") { inco++; c[$1]++ } }
+         END { for (t in ticks) if (!(t in seen)) nomaster++; for (t in c) if (c[t] > max) max = c[t]
+               printf " incoherent_node_s=%d max_incoherent=%d no_master_s=%d\n", inco, max, nomaster }' $OUT/${name}.probe
+}
+
+gate_metrics="sc_bp_arms sc_bp_armed_ms sc_bp_waits sc_bp_wait_ms sc_bp_bypasses net_drops"
+
+function gate_snapshot
+{
+    typeset node m
+    for node in $CLUSTER; do
+        echo -n "$node"
+        for m in $gate_metrics; do echo -n " $(metric $node $m)"; done
+        echo
+    done > $1
+}
+
+# Counters live in each process, so a node restarted during the case starts
+# again from 0: its delta is just the new value
+function gate_delta
+{
+    awk -v names="$gate_metrics" 'NR == FNR { for (i = 2; i <= NF; i++) b[$1, i] = $i; next }
+        { for (i = 2; i <= NF; i++) { d = $i - b[$1, i]; s[i] += (d < 0) ? $i : d } }
+        END { n = split(names, nm, " "); for (i = 1; i <= n; i++) printf " %s=%d", nm[i], s[i + 1]; print "" }' $1 $2
+}
+
+function check_after
+{
+    typeset name=$1 m=$2 table=$3 rows=$4 node
+    for node in $CLUSTER; do
+        typeset r=$(metric $node sc_bp_reserved_bytes)
+        [[ -z "$r" || "$r" -eq 0 ]] || failexit "$name: $node holds a back-pressure reservation"
+        [[ $(sql $node "select count(*) from $table") -eq $rows ]] || failexit "$name: row count on $node"
+    done
+    sql default "exec procedure sys.cmd.verify('$table')" | grep -q "Verify succeeded" || failexit "$name: verify $table"
+}
+
+# $1 case name, $2 table, $3 rows, $4 function taking the master down (or none)
+function run_case
+{
+    typeset name=$1 table=$2 rows=$3 fail=$4 old new st t0 tsc pid
+    old=$(wait_master) || failexit "$name: no master before"
+    echo "=== $name: master $old"
+    gate_snapshot $OUT/${name}.gate.before
+    start_load $name
+    sleep 10
+    t0=$(date +%s)
+    timeout 1200 $CDB2SQL_EXE $CDB2_OPTIONS $DBNAME default "rebuild $table" > $OUT/${name}.rebuild 2>&1 &
+    pid=$!
+    if [[ $fail != none ]]; then
+        wait_sc_running $old $table || failexit "$name: rebuild never started on $old"
+        sleep 3
+        echo "$name: taking $old down"
+        $fail $old
+    fi
+    wait $pid
+    echo "$name: client rebuild rc $?: $(tail -1 $OUT/${name}.rebuild)"
+    st=$(wait_sc_done $table) || failexit "$name: rebuild still running after 15 minutes"
+    tsc=$(( $(date +%s) - t0 ))
+    new=$(wait_master) || failexit "$name: cluster not coherent 10 minutes after the rebuild"
+    typeset coh=$(( $(date +%s) - t0 ))
+    echo "$name: rebuild $st, master $new"
+    sleep 10
+    stop_load
+    gate_snapshot $OUT/${name}.gate.after
+    echo "$(result $name $tsc $coh)$(gate_delta $OUT/${name}.gate.before $OUT/${name}.gate.after)" | tee -a $OUT/results
+    check_after $name $new $table $rows
+}
+
+function fail_downgrade
+{
+    sql $1 "exec procedure sys.cmd.send('downgrade')" >/dev/null
+}
+
+function fail_kill9
+{
+    # The pidfile name changes once a node is restarted, so match the process
+    ssh -o StrictHostKeyChecking=no $1 "pkill -9 -f '[c]omdb2 ${DBNAME} '" </dev/null
+    sleep 10
+    kill_restart_node $1 0 1 >/dev/null 2>&1
+}
+
+if [[ -z "$CLUSTER" ]] || [[ $(echo $CLUSTER | wc -w) -lt 3 ]]; then
+    echo "Needs a cluster of 3 or more nodes, skipping"
+    echo "Success"
+    exit 0
+fi
+
+bp=$(sql default "select value from comdb2_tunables where name = 'sc_net_backpressure'")
+echo "sc_net_backpressure: ${bp:-not in this build}"
+
+sql default "create table w (id int primary key, val int)" || failexit "create w"
+sql default "create table t1 (a int, b blob)" || failexit "create t1"
+sql default "create table t2 (a int, b blob)" || failexit "create t2"
+for i in $(seq 1 $nrows); do
+    sql default "insert into t1 values ($i, randomblob($rowmb * 1024 * 1024))" || failexit "insert t1 $i"
+done
+for i in $(seq 1 $bigrows); do
+    sql default "insert into t2 values ($i, randomblob($bigrowmb * 1024 * 1024))" || failexit "insert t2 $i"
+done
+
+# No failure, rebuild at the default rate: does the cluster keep serving?
+sql_all "put tunable sc_logbytes_per_second 167772160" >/dev/null
+run_case nofail t2 $bigrows none
+# Slower rebuild so the master goes down mid-rebuild
+sql_all "put tunable sc_logbytes_per_second 20971520" >/dev/null
+run_case swing t1 $nrows fail_downgrade
+run_case kill9 t1 $nrows fail_kill9
+
+echo
+echo "=== summary (sc_net_backpressure ${bp:-not in this build}) ==="
+awk 'BEGIN { split("case sc_s coherent_s writes_per_s p99_ms max_no_write_s incoherent_node_s sc_bp_arms sc_bp_armed_ms sc_bp_waits sc_bp_bypasses net_drops", col, " ")
+             for (i = 1; i <= 12; i++) printf "%-*s", (i == 1 ? 8 : length(col[i]) + 2), col[i]; print "" }
+     { delete v; for (i = 2; i <= NF; i++) { split($i, kv, "="); v[kv[1]] = kv[2] }
+       for (i = 1; i <= 12; i++) printf "%-*s", (i == 1 ? 8 : length(col[i]) + 2), v[col[i]]; print "" }' $OUT/results
+echo
+echo "Gate counters are summed over all nodes; a node killed mid-case loses its own."
+echo "sc_bp_bypasses > 0 = some replicant stopped draining for 10s and was not waited on."
+echo "net_drops > 0 = log records were dropped and replicants had to re-request them."
+
+echo "Success"

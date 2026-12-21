@@ -1,0 +1,8 @@
+dtastripe 8
+blobstripe
+setattr SC_USE_NUM_THREADS 2
+setattr SC_DECREASE_THRDS_ON_DEADLOCK 1
+sc_net_backpressure on
+sc_logbytes_per_second 20971520
+# the Space disk is shared with other Spaces; only a full disk should stop the SC
+sc_headroom 2
