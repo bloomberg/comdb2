@@ -52,6 +52,7 @@ void physrep_cleanup(void);
 void physrep_fanout_override(const char *dbname, int fanout);
 int physrep_fanout_get(const char *dbname);
 void physrep_fanout_dump(void);
+void physrep_minlog_refresh(void);
 int physrep_add_alternate_metadb(char *dbname, char *host);
 void physrep_alt_metadb_print(void);
 void physrep_metadb_cached_connections(void);
