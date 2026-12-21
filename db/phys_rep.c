@@ -82,6 +82,8 @@ int gbl_physrep_check_minlog_freq_sec = 600;      /* 0 disables */
 int gbl_physrep_minlog_keepalive_age_sec = 21600; /* ignore physreps silent for longer */
 int gbl_physrep_minlog_max_files = 0;             /* most files a physrep may hold back; 0 = no cap */
 static unsigned int physrep_min_logfile;          /* oldest file a live physrep needs; 0 = none */
+static time_t physrep_min_logfile_time;           /* when that bound was last confirmed */
+static int physrep_minlog_refreshed;              /* first refresh attempted */
 int gbl_physrep_hung_replicant_check_freq_sec = 60;
 int gbl_physrep_hung_replicant_threshold = 60;
 int gbl_physrep_revconn_check_interval = 60;
@@ -2081,11 +2083,11 @@ static void am_i_hung(time_t cur_time) {
     cdb2_close(repl_metadb);
 }
 
-/* Oldest log file a live physrep replicating from us still needs, according to one metadb; 0 if none */
-static unsigned int min_logfile_from(cdb2_hndl_tp *metadb)
+/* Oldest log file a live physrep replicating from us still needs, according to one metadb; 0 if none, -1 on error */
+static int min_logfile_from(cdb2_hndl_tp *metadb)
 {
     char cmd[512];
-    unsigned int minfile = 0;
+    int minfile = 0;
     int rc;
 
     /* State casing varies across metadbs; a physrep silent past the keepalive age no longer holds logs */
@@ -2095,44 +2097,53 @@ static unsigned int min_logfile_from(cdb2_hndl_tp *metadb)
                   "lower(p.state) = 'active' AND p.file > 0 AND p.last_keepalive > now() - cast(%d as second)",
                   gbl_dbname, gbl_physrep_minlog_keepalive_age_sec);
     if (rc < 0 || rc >= sizeof(cmd))
-        return 0;
+        return -1;
     if (gbl_physrep_debug)
         physrep_logmsg(LOGMSG_USER, "%s:%d Executing: %s\n", __func__, __LINE__, cmd);
     ATOMIC_ADD64(gbl_physrep_metadb_sql_count, 1);
     if ((rc = cdb2_run_statement(metadb, cmd)) != CDB2_OK) {
         physrep_logmsg(LOGMSG_ERROR, "%s:%d Failed to execute (rc: %d) %s\n", __func__, __LINE__, rc,
                        cdb2_errstr(metadb));
-        return 0;
+        return -1;
     }
-    while (cdb2_next_record(metadb) == CDB2_OK) {
+    while ((rc = cdb2_next_record(metadb)) == CDB2_OK) {
         int64_t *f = (int64_t *)cdb2_column_value(metadb, 0);
         if (f && *f > 0)
-            minfile = (unsigned int)*f;
+            minfile = (int)*f;
     }
-    return minfile;
+    return rc == CDB2_OK_DONE ? minfile : -1;
 }
 
 /* Refresh the oldest file our physreps need: the minimum across the metadb and any alternate metadbs */
 static void update_min_logfile(void)
 {
     cdb2_hndl_tp *metadb;
-    unsigned int minfile = 0, f;
+    unsigned int minfile = 0;
+    int f, failed = 0;
 
     if (gbl_ready == 0)
         return;
-    if (physrep_get_metadb_or_local_hndl(&metadb) == 0) {
-        minfile = min_logfile_from(metadb);
-        cdb2_close(metadb);
-    }
-    for (int i = 0; i < gbl_altmetadb_count; i++) {
-        if (get_alt_metadb_hndl(&metadb, i) != 0)
+    for (int i = -1; i < gbl_altmetadb_count; i++) {
+        if ((i < 0 ? physrep_get_metadb_or_local_hndl(&metadb) : get_alt_metadb_hndl(&metadb, i)) != 0) {
+            failed = 1;
             continue;
+        }
         f = min_logfile_from(metadb);
         cdb2_close(metadb);
-        if (f > 0 && (minfile == 0 || f < minfile))
+        if (f < 0)
+            failed = 1;
+        else if (f > 0 && (minfile == 0 || f < minfile))
             minfile = f;
     }
+    /* A metadb we couldn't ask may still have a lagging physrep: keep the old bound, not just the answers we got */
+    if (failed && physrep_min_logfile > 0) {
+        if (minfile == 0 || physrep_min_logfile < minfile)
+            minfile = physrep_min_logfile;
+    } else {
+        physrep_min_logfile_time = time(NULL);
+    }
     physrep_min_logfile = minfile;
+    physrep_minlog_refreshed = 1;
 }
 
 /* 'send physrep_minlog': refresh now (the watcher only starts for sources set up at startup) and print */
@@ -2147,15 +2158,25 @@ void physrep_update_low_file_num(int *lowfilenum, int *local_lowfilenum)
 {
     static time_t lastwarn;
     unsigned int minfile = physrep_min_logfile;
+    time_t now = time(NULL);
 
-    if (gbl_physrep_check_minlog_freq_sec <= 0 || minfile == 0 || (int)minfile - 1 >= *lowfilenum)
+    if (gbl_physrep_check_minlog_freq_sec <= 0)
+        return;
+    /* A source with a metadb keeps everything until it has asked which logs its physreps need */
+    if (!physrep_minlog_refreshed && gbl_physrep_metadb_name) {
+        *lowfilenum = *local_lowfilenum = 0;
+        return;
+    }
+    /* Don't trust a bound the watcher hasn't confirmed recently */
+    if (now - physrep_min_logfile_time > gbl_physrep_minlog_keepalive_age_sec)
+        minfile = 0;
+    if (minfile == 0 || (int)minfile - 1 >= *lowfilenum)
         return;
     int keep = (int)minfile - 1, capped = 0;
     if (gbl_physrep_minlog_max_files > 0 && *lowfilenum - keep > gbl_physrep_minlog_max_files) {
         keep = *lowfilenum - gbl_physrep_minlog_max_files;
         capped = 1;
     }
-    time_t now = time(NULL);
     if (now - lastwarn >= 60) {
         physrep_logmsg(LOGMSG_WARN, "log deletion keeps files after %d for a physrep at log file %u%s\n", keep, minfile,
                        capped ? " (capped by physrep_minlog_max_files)" : "");
@@ -2171,8 +2192,8 @@ static void *physrep_watcher(void *args) {
     static int physrep_keepalive_last_sent;
     static int physrep_hung_replicant_last_checked;
     static int physrep_minlog_last_checked;
-    /* Jitter the metadb minlog query: first within a minute of startup, then freq plus up to 10% */
-    int minlog_wait = random() % 60;
+    /* First minlog query right away (log deletion waits for it), then freq plus up to 10% jitter */
+    int minlog_wait = 0;
     physrep_minlog_last_checked = time(NULL);
 
     while (!gbl_exit && stop_physrep_watcher == 0) {
