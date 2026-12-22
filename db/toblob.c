@@ -63,6 +63,7 @@
 #include "debug_switches.h"
 #include "logmsg.h"
 #include "reqlog.h"
+#include <db_access.h>
 
 /* ****************************************************************************
  *
@@ -557,6 +558,10 @@ int toblobask(struct ireq *iq)
     }
     table[req.tblnamelen] = '\0';
     iq->usedb = get_dbtable_by_name(table);
+    int bdberr = 0; /* unused */
+    rc = access_control_check_read_legacy(iq, NULL, &bdberr);
+    if (rc)
+        return rc;
 
     if (iq->usedb == NULL) {
         if (iq->debug)
