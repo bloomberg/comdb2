@@ -9,11 +9,17 @@ DBNAME=$1
 shift
 
 ${CDB2SQL_EXE} ${CDB2_OPTIONS} ${DBNAME} default "create table t { $(cat t.csc2) }"
+# IAM allows anonymous Write on t, but tagged requests without authdata must still be refused
+${CDB2SQL_EXE} ${CDB2_OPTIONS} ${DBNAME} default "insert into comdb2_simple_auth(cluster, user, bpkg, verb, resourcetype, resourcename) values('*', '*', '*', 'Write', 'table', 't')" || exit 1
 ${CDB2SQL_EXE} ${CDB2_OPTIONS} ${DBNAME} default "delete from comdb2_simple_auth where verb='*'"
 master=$(${CDB2SQL_EXE} ${CDB2_OPTIONS} --tabs ${DBNAME} default "select host from comdb2_cluster where is_master='Y'")
 
-${TESTSBUILDDIR}/gen_all_blockops ${DBNAME} ${master} > $output 2>&1
+# errstr carries the client pid; keep only its prefix
+normalize() { sed -e 's/errstr="Tag access denied for table t from .*/errstr="Tag access denied"/' -e '/^"$/d' "$@"; }
+
+${TESTSBUILDDIR}/gen_all_blockops ${DBNAME} ${master} > raw.log 2>&1
 rc=$?
+normalize raw.log > $output
 
 if [ $rc -ne 0 ]; then
     echo "gen_all_blockops exited with rc=$rc"
@@ -21,7 +27,7 @@ if [ $rc -ne 0 ]; then
     exit 1
 fi
 
-diff $output expected
+diff $output expected || exit 1
 
 echo "All blockops processed successfully"
 cat $output
