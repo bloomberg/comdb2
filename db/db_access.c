@@ -495,6 +495,35 @@ int access_control_check_read(struct ireq *iq, tran_type *trans, int *bdberr)
     return 0;
 }
 
+/* Read access check for the legacy tagged reads that used to skip it (count,
+ * blobask, stored/rangeextract, fndrrnx naming a table other than the
+ * luxref's).  Unless enforce_legacy_read_access is on, a denial is only
+ * logged, so the clients relying on the old behaviour can be found before
+ * it's enforced. */
+int access_control_check_read_legacy(struct ireq *iq, tran_type *trans, int *bdberr)
+{
+    int rc = access_control_check_read(iq, trans, bdberr);
+    if (rc == 0 || gbl_enforce_legacy_read_access)
+        return rc;
+
+    static int last_warn = 0;
+    static int64_t nwarn = 0;
+    int now = comdb2_time_epoch();
+    int64_t n = ATOMIC_ADD64(nwarn, 1);
+    if (now != last_warn) {
+        last_warn = now;
+        logmsg(LOGMSG_WARN,
+               "%s read access would be denied for table %s: identity %s origin %s task %s (%" PRId64 " so far), "
+               "set enforce_legacy_read_access to deny\n",
+               req2a(iq->opcode), iq->usedb ? iq->usedb->tablename : "???", iq->identity ? iq->identity : "none",
+               iq->corigin[0] ? iq->corigin : (iq->frommach ? iq->frommach : "???"),
+               iq->origin_argv0 ? iq->origin_argv0 : "???", n);
+    }
+    /* the denied check left an error string for the client; it isn't getting one */
+    errstat_clr(&iq->errstat);
+    return 0;
+}
+
 int comdb2_check_vtab_access(sqlite3 *db, sqlite3_module *module)
 {
     HashElem *current;
