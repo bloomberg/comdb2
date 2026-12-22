@@ -2049,6 +2049,15 @@ int participant_resolve(const char *dist_txnid, const char *dbname, const char *
         Pthread_mutex_lock(&dtran->lk);
     Pthread_mutex_unlock(&active_transactions_lk);
 
+    /* my own sql thread asks (coordinator_sql_resolve): the outcome, never a vote; a commit only once durable */
+    if (dtran && !strcmp(dbname, gbl_dbname)) {
+        int committed = is_committed(dtran), aborted = is_aborted(dtran);
+        Pthread_mutex_unlock(&dtran->lk);
+        if (!committed)
+            return aborted ? HAS_ABORTED : IS_PENDING;
+        return (transaction_has_committed(dist_txnid) == HAS_COMMITTED) ? HAS_COMMITTED : IS_PENDING;
+    }
+
     if (!dtran) {
         int committed = transaction_has_committed(dist_txnid);
         if (gbl_debug_disttxn_trace) {
@@ -2105,6 +2114,15 @@ int participant_resolve(const char *dist_txnid, const char *dbname, const char *
                tier, dtran_state_str(state), rcode);
     }
     return rcode;
+}
+
+int coordinator_sql_resolve(const char *dist_txnid)
+{
+    /* the tier this coordinator names to its participants (fdb_2pc_set) */
+    const char *tier = gbl_machine_class ? gbl_machine_class : gbl_myhostname;
+    /* synchronous: the answer is the rcode */
+    int rc = send_2pc_message_find_master(dist_txnid, gbl_dbname, tier, CDB2_DIST__RESOLVE, 0, 0, NULL, 0);
+    return (rc == HAS_COMMITTED || rc == HAS_ABORTED) ? rc : IS_PENDING;
 }
 
 /* Participant master tells me (coordinator master) it has prepared */

@@ -3429,8 +3429,9 @@ function test_pending_table_wait_stops_for_client
     local q="$CDB2SQL_EXE --tabs $QUATERNARY_CDB2_OPTIONS $QUATERNARY_DBNAME $host"
 
     set_tunable $DBNAME "$CDB2_OPTIONS" debug_exit_coordinator_before_commit 1
-    $C_SQL "drop table t" 2>&1
-    echo "drop rc $?"
+    # its client waits for the outcome, which a new coordinator master decides
+    ( $C_SQL "drop table t" > pending_wait_drop.out 2>&1; echo "rc $?" >> pending_wait_drop.out ) &
+    local drop_pid=$!
     sleep 2
 
     timeout 60 $q > pending_wait_maxquerytime.out 2>&1 <<EOT &
@@ -3445,6 +3446,8 @@ EOT
     local waiting=$($q "select count(*) from comdb2_connections where sql = 'select count(*) from t'" 2>&1)
     restart_db $DBNAME $DBDIR "$CDB2_OPTIONS"
     set_tunable $DBNAME "$CDB2_OPTIONS" debug_exit_coordinator_before_commit 0
+    wait $drop_pid
+    echo "drop: $(cat pending_wait_drop.out)"
     echo "while the drop was undecided: maxquerytime read rc ${mqt_rc} ($(cat pending_wait_maxquerytime.out)); sql threads still waiting: ${waiting}"
     verify_ddl_outcome drop 0
     [[ -f $stopfile ]] && return
@@ -3481,8 +3484,10 @@ function move_coordinator_mastership
 # another node (other), or it is downgraded and later elected again (same, as
 # in TEST 35, where that upgrade freed the dist-txn under the waiting
 # coordinator and the node aborted).  The coordinator must stop waiting, every
-# coordinator node stay up, and the outcome reach every shard: the drop (ddl)
-# or the insert (dml).  Needs replicants.
+# coordinator node stay up, the outcome reach every shard: the drop (ddl) or
+# the insert (dml), and the client be told it succeeded: its sql thread asks
+# the coordinator master for the outcome when its master changes.  Needs
+# replicants.
 ########################################
 function coordinator_loses_mastership_in_propagate_wait
 {
@@ -3563,8 +3568,12 @@ function coordinator_loses_mastership_in_propagate_wait
 
     set_tunable $QUATERNARY_DBNAME "$QUATERNARY_CDB2_OPTIONS" debug_remote_2pc_fault off
     wait $cpid
-    # what the client is told about a master change is not settled here
     echo "$kind: $(cat $out)"
+    # the dist-txn committed: the client is told so, though its master changed
+    if grep -q "failed with rc" $out || ! grep -q "^rc 0$" $out; then
+        fail_exit "$name: the client was not told its committed $kind succeeded: $(cat $out)"
+        return
+    fi
 
     if ! block_until_cluster_is_up $DBNAME "$CDB2_OPTIONS" 60; then
         fail_exit "$name: a coordinator node went down"
@@ -3675,8 +3684,8 @@ function test_coordinator_loses_mastership_collecting_votes
 # the coordinator waiting on the dist-txn, as in TEST 35, where it freed the
 # dist-txn under the coordinator and the node aborted.  The cleanup must leave
 # it to the coordinator, which, released, sees the new generation and frees
-# it.  Every coordinator node must stay up and the drop reach every shard.
-# Needs replicants.
+# it.  Every coordinator node must stay up, the drop reach every shard, and
+# the client be told it succeeded.  Needs replicants.
 ########################################
 function test_upgrade_leaves_waiting_coordinator_dtran
 {
@@ -3745,8 +3754,12 @@ function test_upgrade_leaves_waiting_coordinator_dtran
     done
     set_tunable $QUATERNARY_DBNAME "$QUATERNARY_CDB2_OPTIONS" debug_remote_2pc_fault off
     wait $cpid
-    # what the client is told about a master change is not settled here
     echo "ddl: $(cat $out)"
+    # the dist-txn committed: the client is told so, though its master changed
+    if grep -q "failed with rc" $out || ! grep -q "^rc 0$" $out; then
+        fail_exit "$name: the client was not told its committed drop succeeded: $(cat $out)"
+        return
+    fi
 
     if ! block_until_cluster_is_up $DBNAME "$CDB2_OPTIONS" 60; then
         fail_exit "$name: a coordinator node went down"
