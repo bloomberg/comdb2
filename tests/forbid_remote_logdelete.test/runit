@@ -1,0 +1,34 @@
+#!/usr/bin/env bash
+bash -n "$0" || exit 1
+
+# logdelete stops log deletion for as long as the connection stays open.  Only
+# comdb2ar, running on the database's own machine, should be able to send it.
+
+. ${TESTSROOTDIR}/tools/runit_common.sh
+
+[[ -z "$CLUSTER" ]] && failexit "This test requires a cluster"
+
+# Script that sends "logdelete" to host $0, port $1, and prints the first reply line.
+send_logdelete='exec 3<>/dev/tcp/$0/$1 || exit 1; echo logdelete >&3; read -t 5 reply <&3; echo "$reply"'
+accepted="log file deletion disabled"
+
+myhost=$(hostname)
+node=$($CDB2SQL_EXE --tabs $CDB2_OPTIONS $DBNAME default "select host from comdb2_cluster where host != '$myhost' limit 1")
+port=$($CDB2SQL_EXE --tabs $CDB2_OPTIONS $DBNAME --host $node "select comdb2_port()")
+log=$TESTDIR/logs/$DBNAME.$node.db
+
+echo "Send logdelete to $node:$port from $myhost"
+reply=$(bash -c "$send_logdelete" $node $port)
+[[ "$reply" == "$accepted" ]] && failexit "$node accepted logdelete from remote host $myhost"
+
+for i in $(seq 1 10); do
+    grep -q "rejecting remote logdelete request" $log && break
+    sleep 1
+done
+grep -q "rejecting remote logdelete request" $log || failexit "no rejection message in $log"
+
+echo "Send logdelete to $node:$port from $node itself"
+reply=$(ssh -o StrictHostKeyChecking=no $node "bash -c '$send_logdelete' localhost $port" </dev/null)
+[[ "$reply" == "$accepted" ]] || failexit "$node refused logdelete from itself, reply '$reply'"
+
+echo "Success"

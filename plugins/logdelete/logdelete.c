@@ -26,6 +26,7 @@
 
 #include <bdb_api.h>
 #include <bdbglue.h>
+#include <net.h>
 
 /* For testcase demonstrating that file-delete cannot occur during a copy */
 int gbl_debug_block_comdb2ar = 0;
@@ -92,6 +93,14 @@ static int handle_logdelete_request(comdb2_appsock_arg_t *arg)
 
     thr_self = arg->thr_self;
     sb = arg->sb;
+
+    /* Only comdb2ar sends this, and it runs on the database's own machine.
+     * From anywhere else it would just stop log deletion and block recovery. */
+    if (!is_connection_local(sb)) {
+        logmsg(LOGMSG_ERROR, "%s: rejecting remote logdelete request\n", __func__);
+        arg->error = -1;
+        return APPSOCK_RETURN_ERR;
+    }
 
     /* v3+ hands back recovery options; v4 additionally holds the copy's read
      * locks against recovery and answers the copy_complete handshake. */
