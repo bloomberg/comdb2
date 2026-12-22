@@ -46,6 +46,7 @@ int access_control_check_sql_read(struct BtCursor *pCur, struct sql_thread *thd,
 
 int access_control_check_write(struct ireq *iq, tran_type *trans, int *bdberr);
 int access_control_check_read(struct ireq *iq, tran_type *trans, int *bdberr);
+int access_control_check_read_legacy(struct ireq *iq, tran_type *trans, int *bdberr);
 
 /* Returns the current user for the session */
 char *get_current_user(struct sqlclntstate *clnt);

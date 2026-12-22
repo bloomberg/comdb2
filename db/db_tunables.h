@@ -2885,6 +2885,10 @@ REGISTER_TUNABLE("foreign_metadb_config", "Cdb2api config file for fdb metadb; s
 
 REGISTER_TUNABLE("allow_unauthenticated_tag_access", NULL, TUNABLE_BOOLEAN, &gbl_unauth_tag_access, NOARG | READEARLY,
                  NULL, NULL, NULL, NULL);
+REGISTER_TUNABLE("enforce_legacy_read_access",
+                 "Deny legacy tagged reads that used to skip the read access check and now fail it, instead of "
+                 "warning (Default: off)",
+                 TUNABLE_BOOLEAN, &gbl_enforce_legacy_read_access, NOARG, NULL, NULL, NULL, NULL);
 REGISTER_TUNABLE("admin_mode", "Fail non-admin client requests (Default: False)", TUNABLE_BOOLEAN, &gbl_server_admin_mode, NOARG | READEARLY,
                  NULL, NULL, NULL, NULL);
 
