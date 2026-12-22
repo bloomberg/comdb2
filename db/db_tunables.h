@@ -2261,6 +2261,10 @@ REGISTER_TUNABLE("revsql_connect_freq_sec", "This node will attempt to (reverse)
                  NULL, NULL, NULL, NULL);
 REGISTER_TUNABLE("revsql_force_rte", "Force reverse sql connections to use rte. (Default: on)", TUNABLE_BOOLEAN,
                  &gbl_revsql_force_rte, 0, NULL, NULL, NULL, NULL);
+REGISTER_TUNABLE("revsql_verify_host",
+                 "Check that a 'reversesql' request comes from the host it claims: 0 off, 1 log a mismatch, "
+                 "2 reject it. (Default: 1)",
+                 TUNABLE_INTEGER, &gbl_revsql_verify_host, 0, NULL, NULL, NULL, NULL);
 REGISTER_TUNABLE("revsql_fake_connect_failure", "Fake a connect-failure on a new revsql connection.  (Default: off)",
                  TUNABLE_BOOLEAN, &gbl_revsql_fake_connect_failure, EXPERIMENTAL | INTERNAL, NULL, NULL, NULL, NULL);
 REGISTER_TUNABLE("connect_remote_rte", "Connect to remote nodes using rte. (Default: off)", TUNABLE_BOOLEAN,
