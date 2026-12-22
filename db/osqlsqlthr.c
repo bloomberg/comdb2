@@ -37,6 +37,7 @@
 #include <unistd.h>
 #include "sql.h"
 #include "osqlsqlthr.h"
+#include "disttxn.h"
 #include "osqlshadtbl.h"
 #include "osqlcomm.h"
 #include "osqlcheckboard.h"
@@ -1037,6 +1038,27 @@ static inline int sock_restart_retryable_rcode(int restart_rc)
     }
 }
 
+/* Ask the coordinator master for the outcome of this coordinator's dist-txn until it answers or the bplog restart
+ * budget runs out.  This node may be the one changing role: don't hold the bdb lock while waiting, or the master
+ * refuses to answer while it wants the lock. */
+static int coordinator_resolve_outcome(struct sqlclntstate *clnt)
+{
+    int start = comdb2_time_epochms(), budget_ms = gbl_allow_bplog_restarts * gbl_master_retry_poll_ms;
+    int outcome;
+    while ((outcome = coordinator_sql_resolve(clnt->dist_txnid)) == IS_PENDING &&
+           comdb2_time_epochms() - start < budget_ms) {
+        if (clnt_check_bdb_lock_desired(clnt))
+            clnt->recover_deadlock_rcode = 0; /* a commit needs no curtran */
+        poll(NULL, 0, gbl_master_retry_poll_ms);
+    }
+    logmsg(LOGMSG_INFO, "%s: dist-txn %s %s after %d ms\n", __func__, clnt->dist_txnid,
+           outcome == HAS_COMMITTED ? "committed"
+           : outcome == HAS_ABORTED ? "aborted"
+                                    : "has no outcome yet",
+           comdb2_time_epochms() - start);
+    return outcome;
+}
+
 int osql_sock_retry_dispatch(struct sqlclntstate *clnt)
 {
     int rc = -1;
@@ -1241,6 +1263,26 @@ retry:
                  * retry */
                 sql_debug_logf(clnt, __func__, __LINE__,
                                "returns xerr.errval=%d\n", osql->xerr.errval);
+                /* a coordinator is not replayed: its master changed or could not make the decision durable, so
+                 * ask the coordinator master for the outcome rather than fail a dist-txn that may have committed */
+                if (clnt->is_coordinator && clnt->dist_txnid &&
+                    (osql->xerr.errval == ERR_NOMASTER || osql->xerr.errval == ERR_NOT_DURABLE ||
+                     osql->xerr.errval == 999)) {
+                    int outcome = coordinator_resolve_outcome(clnt);
+                    /* decided: the generation change must not make this statement's commit check replay it */
+                    if (outcome == HAS_COMMITTED || outcome == HAS_ABORTED)
+                        clnt->start_gen = bdb_get_rep_gen(thedb->bdb_env);
+                    if (outcome == HAS_COMMITTED) {
+                        bzero(&osql->xerr, sizeof(osql->xerr));
+                        goto err;
+                    }
+                    if (outcome == HAS_ABORTED) {
+                        errstat_set_rcstrf(&osql->xerr, ERR_BLOCK_FAILED + ERR_DIST_ABORT,
+                                           "distributed transaction aborted: its master changed before deciding");
+                        rcout = SQLITE_ABORT;
+                        goto err;
+                    }
+                }
                 if (osql->xerr.errval == ERR_NOMASTER ||
                     osql->xerr.errval == ERR_NOT_DURABLE ||
                     osql->xerr.errval == 999) {
