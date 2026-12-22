@@ -443,6 +443,13 @@ int access_control_check_sql_read(struct BtCursor *pCur, struct sql_thread *thd,
 }
 
 static int check_tag_access(struct ireq *iq) {
+    struct sqlclntstate *clnt = iq->setup_data; /* only set for tagged requests via cdb2api */
+
+    if (!iq->authdata && clnt && clnt->secure && !gbl_allow_anon_id_for_spmux) {
+        reqerrstr(iq, ERR_ACCESS, "Use of Anonymous ID is disallowed from %s\n", iq->corigin);
+        return ERR_ACCESS;
+    }
+
     if ((gbl_uses_password || gbl_uses_externalauth) && !gbl_unauth_tag_access && !iq->authdata) {
         reqerrstr(iq, ERR_ACCESS, "Tag access denied for table %s from %s\n", iq->usedb ? iq->usedb->tablename : "???",
                   iq->corigin);
@@ -453,22 +460,23 @@ static int check_tag_access(struct ireq *iq) {
         reqerrstr(iq, ERR_ACCESS, "The database requires SSL connections\n");
         return ERR_ACCESS;
     }
+
+    if ((gbl_uses_externalauth || gbl_uses_externalauth_connect) && externalComdb2AuthenticateUserMakeRequest &&
+        externalComdb2AuthenticateUserMakeRequest(iq->authdata, iq->corigin)) {
+        reqerrstr(iq, ERR_ACCESS, "Connect access denied from %s\n", iq->corigin);
+        return ERR_ACCESS;
+    }
     return 0;
 }
 
 int access_control_check_write(struct ireq *iq, tran_type *trans, int *bdberr)
 {
-    int rc = 0;
-
-    if (gbl_uses_externalauth && iq->usedb && externalComdb2AuthenticateUserWrite) {
-        rc = externalComdb2AuthenticateUserWrite(iq->authdata, iq->usedb->tablename, iq->corigin);
-        if (rc)
-            rc = ERR_ACCESS;
-        return rc;
-    }
-
-    rc = check_tag_access(iq);
+    int rc = check_tag_access(iq);
     if (rc)
+        return ERR_ACCESS;
+
+    if (gbl_uses_externalauth && iq->usedb && externalComdb2AuthenticateUserWrite &&
+        externalComdb2AuthenticateUserWrite(iq->authdata, iq->usedb->tablename, iq->corigin))
         return ERR_ACCESS;
 
     return 0;
@@ -476,17 +484,12 @@ int access_control_check_write(struct ireq *iq, tran_type *trans, int *bdberr)
 
 int access_control_check_read(struct ireq *iq, tran_type *trans, int *bdberr)
 {
-    int rc = 0;
-
-    if (gbl_uses_externalauth && iq->usedb && externalComdb2AuthenticateUserRead) {
-        rc = externalComdb2AuthenticateUserRead(iq->authdata, iq->usedb->tablename, iq->corigin);
-        if (rc)
-            rc = ERR_ACCESS;
-        return rc;
-    }
-
-    rc = check_tag_access(iq);
+    int rc = check_tag_access(iq);
     if (rc)
+        return ERR_ACCESS;
+
+    if (gbl_uses_externalauth && iq->usedb && externalComdb2AuthenticateUserRead &&
+        externalComdb2AuthenticateUserRead(iq->authdata, iq->usedb->tablename, iq->corigin))
         return ERR_ACCESS;
 
     return 0;

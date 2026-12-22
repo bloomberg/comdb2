@@ -11,12 +11,12 @@ BLOCK2_ADDKEY                  opcode=131  rc=220 num_completed=2 errcode=10
 BLOCK2_DELDTA                  opcode=132  rc=220 num_completed=2 errcode=10
 BLOCK2_DELKEY                  opcode=133  rc=220 num_completed=2 errcode=10
 BLOCK2_UPDATE                  opcode=134  rc=220 num_completed=2 errcode=10
-BLOCK2_ADDKL                   opcode=135  rc=220 numerrs=1 blockop=0 errcode=10 ixnum=0 errstr=""
-BLOCK2_DELKL                   opcode=136  rc=220 numerrs=1 blockop=0 errcode=10 ixnum=0 errstr=""
-BLOCK2_UPDKL                   opcode=137  rc=220 numerrs=1 blockop=0 errcode=10 ixnum=0 errstr=""
-BLOCK2_ADDKL_POS               opcode=138  rc=220 numerrs=1 blockop=0 errcode=10 ixnum=0 errstr=""
-BLOCK2_UPDKL_POS               opcode=139  rc=220 numerrs=1 blockop=0 errcode=10 ixnum=0 errstr=""
-BLOCK2_UPDBYKEY                opcode=818  rc=220 numerrs=1 blockop=0 errcode=10 ixnum=0 errstr=""
+BLOCK2_ADDKL                   opcode=135  rc=220 numerrs=1 blockop=0 errcode=10 ixnum=0 errstr="Tag access denied"
+BLOCK2_DELKL                   opcode=136  rc=220 numerrs=1 blockop=0 errcode=10 ixnum=0 errstr="Tag access denied"
+BLOCK2_UPDKL                   opcode=137  rc=220 numerrs=1 blockop=0 errcode=10 ixnum=0 errstr="Tag access denied"
+BLOCK2_ADDKL_POS               opcode=138  rc=220 numerrs=1 blockop=0 errcode=10 ixnum=0 errstr="Tag access denied"
+BLOCK2_UPDKL_POS               opcode=139  rc=220 numerrs=1 blockop=0 errcode=10 ixnum=0 errstr="Tag access denied"
+BLOCK2_UPDBYKEY                opcode=818  rc=220 numerrs=1 blockop=0 errcode=10 ixnum=0 errstr="Tag access denied"
 BLOCK_DEBUG                    opcode=777  rc=0
 BLOCK_SEQ                      opcode=800  rc=0
 BLOCK2_SEQV2                   opcode=824  rc=0
