@@ -1,0 +1,49 @@
+#!/usr/bin/env bash
+bash -n "$0" || exit 1
+
+# A 'reversesql' request must come from the host it claims (revsql_verify_host 2 rejects it otherwise).
+
+db=$1
+set -e
+
+function fail
+{
+    echo "FAILED: $*"
+    exit 1
+}
+
+if [[ -n "$CLUSTER" ]]; then
+    node=$(cdb2sql --tabs ${CDB2_OPTIONS} $db default "select comdb2_host()")
+    log=$TESTDIR/logs/$db.$node.db
+else
+    node=$(hostname)
+    log=$TESTDIR/logs/$db.db
+fi
+port=$(cdb2sql --tabs ${CDB2_OPTIONS} $db --host $node "select port from comdb2_cluster where host='$node'")
+[[ -n "$port" ]] || port=$(cdb2sql --tabs ${CDB2_OPTIONS} $db --host $node "select port from comdb2_cluster limit 1")
+cdb2sql ${CDB2_OPTIONS} $db --host $node "exec procedure sys.cmd.send('revsql_verify_host 2')"
+cdb2sql ${CDB2_OPTIONS} $db --host $node "exec procedure sys.cmd.send('revsql_debug 1')"
+
+# reversesql <claimed-host>: send a request claiming to be $db@<claimed-host>, then hang up
+function reversesql
+{
+    exec 5<>/dev/tcp/$node/$port || fail "cannot connect to $node:$port"
+    printf 'reversesql\n%s\n%s\n\n' "$db" "$1" >&5
+    sleep 2
+    exec 5>&-
+}
+
+echo "== a request claiming another host is rejected"
+reversesql nosuchhost.example
+grep -q "claims $db@nosuchhost.example but comes from .*, rejecting" $log ||
+    fail "no rejection for nosuchhost.example in $log"
+
+echo "== a request from the host it claims passes"
+me=$(hostname)
+reversesql $me
+if grep -q "claims $db@$me but comes from" $log; then
+    fail "request from $me was flagged: $(grep "claims $db@$me" $log)"
+fi
+grep -q "Received 'reversesql' request from $db@$me" $log || fail "request from $me was not accepted"
+
+echo "Testcase passed."
