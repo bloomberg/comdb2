@@ -1005,12 +1005,13 @@ void *_view_cron_phase1(struct cron_event *event, struct errstat *err)
     if (run && (thedb->master != gbl_myhostname || gbl_is_physical_replicant))
         run = 0;
 
-    if (run) {
-        /* phase 1 creates the next shard from the current schema; abort the
-         * schema changes on this partition, and keep new ones out until we
-         * are done */
-        sc_timepart_rollout_begin(name);
+    /* phase 1 creates the next shard from the current schema; abort the
+     * schema changes on this partition, and keep new ones out until we are
+     * done; nothing to do if the db is exiting */
+    if (run && sc_timepart_rollout_begin(name))
+        run = 0;
 
+    if (run) {
         bdb_thread_event(thedb->bdb_env, BDBTHR_EVENT_START);
 
         BDB_READLOCK(__func__);
@@ -1184,11 +1185,13 @@ void *_view_cron_phase2(struct cron_event *event, struct errstat *err)
     if (run && (thedb->master != gbl_myhostname || gbl_is_physical_replicant))
         run = 0;
 
-    if (run) {
-        /* phase 2 changes the shards of the partition; abort the schema
-         * changes on it, and keep new ones out until we are done */
-        sc_timepart_rollout_begin(name);
+    /* phase 2 changes the shards of the partition; abort the schema changes
+     * on it, and keep new ones out until we are done; nothing to do if the db
+     * is exiting */
+    if (run && sc_timepart_rollout_begin(name))
+        run = 0;
 
+    if (run) {
         bdb_thread_event(thedb->bdb_env, BDBTHR_EVENT_START);
         BDB_READLOCK(__func__);
         rdlock_schema_lk();
@@ -3649,8 +3652,10 @@ void *_view_cron_new_rollout(struct cron_event *event, struct errstat *err)
 
         /* abort the schema changes running on this partition, and keep new
          * ones out until we are done; must be done before taking the locks
-         * the schema changes need to back out */
-        sc_timepart_rollout_begin(name);
+         * the schema changes need to back out; nothing to do if the db is
+         * exiting */
+        if (sc_timepart_rollout_begin(name))
+            return NULL;
 
         bdb_thread_event(thedb->bdb_env, BDBTHR_EVENT_START);
         BDB_READLOCK(__func__);
@@ -3683,7 +3688,9 @@ void *_view_cron_new_rollout(struct cron_event *event, struct errstat *err)
                 shard[0] = '\0';
                 name_dup = strdup(name);
                 period = view->period;
-                rolltime = comdb2_time_epoch() + 1;
+                /* a manual partition rolls on its logical clock, not on time:
+                 * retry at the value that fired us, which is already due */
+                rolltime = (period == VIEW_PARTITION_MANUAL) ? event->epoch : comdb2_time_epoch() + 1;
                 comdb2uuidcpy(source_id, view->source_id);
                 retry = 1;
                 goto done;
@@ -3728,6 +3735,12 @@ void *_view_cron_new_rollout(struct cron_event *event, struct errstat *err)
         bdb_thread_event(thedb->bdb_env, BDBTHR_EVENT_DONE);
 
         sc_timepart_rollout_end(name);
+
+        /* a due event runs right away: give the shard a moment to be freed
+         * instead of spinning; a manual partition has its own scheduler, so
+         * this delays nothing else */
+        if (retry && period == VIEW_PARTITION_MANUAL && !gbl_exit)
+            sleep(1);
 
         if ((rc == VIEW_NOERR || retry) && !bdb_attr_get(thedb->bdb_attr, BDB_ATTR_TIMEPART_NO_ROLLOUT)) {
             rc = _view_new_rollout_lkless(name_dup, period, rolltime,
