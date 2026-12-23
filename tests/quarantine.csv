@@ -28,3 +28,4 @@ snapshot_during_truncate,UNKNOWN,181344241
 scupdates_logicalsc_generated,UNKNOWN,181484749
 sc_resume_logicalsc_generated,UNKNOWN,181484807
 autoanalyze,UNKNOWN,181657299
+replay_trans,DB_BUG,187885066
