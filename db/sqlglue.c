@@ -2484,9 +2484,13 @@ int sql_syntax_check(struct ireq *iq, struct dbtable *db)
     sql_get_query_id(sqlthd);
     sqlthd->clnt = &clnt;
 
-    get_copy_rootpages_custom(sqlthd, ents, nents);
+    rc = get_copy_rootpages_custom(sqlthd, ents, nents);
 
     destroy_sqlite_master(ents, nents);
+    if (rc) {
+        logmsg(LOGMSG_ERROR, "%s: failed to copy master entries\n", __func__);
+        goto done;
+    }
 
     struct sqlthdstate thd = {0};
     rc = sqlite3_open_serial("db", &hndl, &thd);
@@ -2525,6 +2529,90 @@ done:
     done_sql_thread();
     sql_mem_shutdown(NULL);
     return rc;
+}
+
+/* Does an expression key or a partial index WHERE of this table read a blob column (1 yes, 0 no, -1 the parse
+ * failed)?  sqlite answers
+ * while it parses the table's CREATE INDEX statements, see is_comdb2_index_blob().  The table is parsed
+ * alone, in a private schema with no sqlite_stat table, so sqlite loads no stats and the parse needs no
+ * cursor transaction: it can run at startup and while a replicant applies a schema change. */
+static int index_reads_blob(struct dbtable *db)
+{
+    if (!(db->ix_expr || db->ix_partial) || db->schema->numblobs == 0)
+        return 0;
+
+    int nents = 0;
+    master_entry_t *ents = create_master_entry_array(&db, 1, NULL, &nents);
+    if (!ents) {
+        logmsg(LOGMSG_ERROR, "%s: table %s: no master entries, assume its indexes read blobs\n", __func__,
+               db->tablename);
+        return -1;
+    }
+
+    void *oldm = NULL;
+    sql_mem_init_with_save(NULL, &oldm);
+    struct sqlclntstate clnt;
+    start_internal_sql_clnt_named(&clnt, 0, "index_reads_blob");
+    clnt.sql = (char *)"select 1 from sqlite_master limit 1";
+
+    /* is_comdb2_index_blob() marks a copy, so sql threads never see the live schema's ix_blob
+     * cleared.  A DATACOPY payload column is copied from the row as is, so it needs no blob. */
+    struct schema copy = *db->schema;
+    copy.ix_blob = 0;
+    struct schema_mem sm = {.sc = &copy, .ix_blob_parse = 1};
+    clnt.verify_indexes = 1;
+    clnt.schema_mems = &sm;
+
+    int rc = -1;
+    struct sql_thread *sqlthd = start_sql_thread();
+    if (sqlthd) {
+        sql_get_query_id(sqlthd);
+        sqlthd->clnt = &clnt;
+        rc = get_copy_rootpages_custom(sqlthd, ents, nents);
+    }
+    destroy_sqlite_master(ents, nents);
+
+    sqlite3 *hndl = NULL;
+    char *err = NULL;
+    struct sqlthdstate thd = {0};
+    if (rc == 0)
+        rc = sqlite3_open_serial("db", &hndl, &thd);
+    if (rc == 0)
+        rc = sqlite3_exec(hndl, clnt.sql, NULL, NULL, &err);
+    /* publish 0 only if sqlite parsed the table, and with it its indexes */
+    if (rc == 0 && !sqlite3FindTable(hndl, db->sqlaliasname ? db->sqlaliasname : db->tablename, NULL))
+        rc = SQLITE_NOTFOUND;
+    if (rc) {
+        logmsg(LOGMSG_ERROR, "%s: table %s: rc %d %s, assume its indexes read blobs\n", __func__, db->tablename, rc,
+               err ? err : "");
+        copy.ix_blob = -1;
+    }
+    sqlite3_free(err);
+    if (hndl)
+        sqlite3_close_serial(&hndl);
+    end_internal_sql_clnt(&clnt);
+    if (sqlthd)
+        done_sql_thread();
+    sql_mem_shutdown_and_restore(NULL, &oldm);
+    return copy.ix_blob;
+}
+
+/* A schema change holds its table's write lock while it rebuilds sqlite_master, so that table's value changes
+ * with no writer running.  Writers of other tables may read their value meanwhile, hence the atomic store.  It
+ * changes only when a parse fails (to 1) or succeeds again (back to 0), and a writer that reads the old value
+ * at most reads one blob it does not need. */
+void set_ix_blob_for_db(void)
+{
+    for (int i = 0; i < thedb->num_dbs; i++) {
+        struct dbtable *db = thedb->dbs[i];
+        /* the answer depends only on the table's csc2: parse only tables that changed or failed last time */
+        if (db->ix_blob_csc2 && db->csc2_schema && strcmp(db->ix_blob_csc2, db->csc2_schema) == 0)
+            continue;
+        int ix_blob = index_reads_blob(db);
+        free(db->ix_blob_csc2);
+        db->ix_blob_csc2 = (ix_blob >= 0 && db->csc2_schema) ? strdup(db->csc2_schema) : NULL;
+        ATOMIC_STORE32_REL(db->ix_blob, ix_blob != 0);
+    }
 }
 
 /*
@@ -3384,9 +3472,13 @@ static int cursor_move_compressed(BtCursor *pCur, int *pRes, int how)
     return rc;
 }
 
-/* sqlite_master hides the tables of undecided 2pc schema changes */
+/* sqlite_master hides the tables of undecided 2pc schema changes, but not from index_reads_blob(): a rolled
+ * back 2pc schema change rebuilds sqlite_master while its tables are still undecided */
 static int master_entry_pending(struct sql_thread *thd, int pos)
 {
+    struct schema_mem *sm = thd->clnt ? thd->clnt->schema_mems : NULL;
+    if (sm && sm->ix_blob_parse)
+        return 0;
     const char *tblname = (pos >= 0 && pos < thd->rootpage_nentries) ? get_sqlite_entry_tblname(thd, pos) : NULL;
     return tblname && disttxn_ddl_table_pending(tblname);
 }
@@ -12633,11 +12725,14 @@ int is_comdb2_index_expression(const char *dbname)
     return 0;
 }
 
-int is_comdb2_index_blob(const char *dbname, int icol)
+int is_comdb2_index_blob(const char *dbname, int icol, int datacopy_col)
 {
     struct sql_thread *thd = pthread_getspecific(query_info_key);
     struct sqlclntstate *clnt = thd->clnt;
     struct schema_mem *sm = clnt ? clnt->schema_mems : NULL;
+
+    if (datacopy_col && sm && sm->ix_blob_parse)
+        return 0;
 
     struct dbtable *db = get_dbtable_by_name(dbname);
     struct schema *schema = NULL;
@@ -14184,11 +14279,8 @@ unsigned long long verify_indexes(struct dbtable *db, uint8_t *rec,
         return -1ULL;
     }
 
-    if (db->ix_blob && !blobs) {
-        logmsg(LOGMSG_ERROR, "%s: invalid input, no blobs\n", __func__);
-        return -1ULL;
-    }
-
+    /* No blobs read as NULL.  The caller asked ix_keys_need_blobs() whether to load them: reading ix_blob again
+     * here could see a value a concurrent parse failure just set. */
     sc = db->schema;
     sql = strbuf_new();
 
@@ -14607,7 +14699,7 @@ static int run_check_constraints(struct dbtable *table, uint8_t *rec, blob_buffe
     for (int i = 0; i < table->n_check_constraints; i++) {
 
         struct sqlclntstate clnt;
-        struct schema_mem sm;
+        struct schema_mem sm = {0};
 
         sm.sc = sc;
         sm.min = m;

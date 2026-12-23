@@ -6260,6 +6260,7 @@ void freedb_int(dbtable *db, dbtable *replace)
     free(db->ixuse);
     free(db->sqlixuse);
     free(db->csc2_schema);
+    free(db->ix_blob_csc2);
     free(db->ixschema);
     if (db->sc_genids)
         free(db->sc_genids);

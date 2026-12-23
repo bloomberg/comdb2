@@ -1939,6 +1939,7 @@ void cleanup_newdb(dbtable *tbl)
 
     unlink_reverse_constraints(tbl);
     free(tbl->sqlaliasname);
+    free(tbl->ix_blob_csc2);
 
     if (tbl->tablename) {
         free(tbl->tablename);

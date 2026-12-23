@@ -20,6 +20,7 @@ struct schema_mem {
     Mem *min;
     Mem *mout;
     int old_col0_overwrite; /* copy each result's type onto min[0], as builds before the CHECK fix did */
+    int ix_blob_parse; /* index_reads_blob(): ignore DATACOPY payload columns, and show tables sqlite_master hides */
 };
 
 struct mem_info {
