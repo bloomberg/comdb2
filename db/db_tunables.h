@@ -2418,9 +2418,6 @@ REGISTER_TUNABLE("abort_on_dirty_ireq_release",
 REGISTER_TUNABLE("msgwaittime", "Network timeout for pushnext & queue changes.  (Default: 10000)", TUNABLE_INTEGER,
                  &gbl_msgwaittime, 0, NULL, NULL, NULL, NULL);
 
-REGISTER_TUNABLE("scwaittime", "Network timeout for schema changes.  (Default: 1000)", TUNABLE_INTEGER, &gbl_scwaittime,
-                 0, NULL, NULL, NULL, NULL);
-
 REGISTER_TUNABLE("debug_children_lock",
                  "Stacktrace when database acquires or releases children lock."
                  "  (Default: off)",

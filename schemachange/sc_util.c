@@ -85,6 +85,29 @@ int check_sc_ok(struct schema_change_type *s)
         return -1;
     }
 
+    /* Every other node must be connected and rtcpu up.  This used to be asked
+     * of each node with NET_CHECK_SC_OK; check it from here instead. */
+    const char *all[REPMAX], *connected[REPMAX];
+    int nall = net_get_all_nodes(thedb->handle_sibling, all);
+    int nconnected = net_get_all_nodes_connected(thedb->handle_sibling, connected);
+    int bad = 0;
+    for (int i = 0; i < nall; i++) {
+        int found = 0;
+        for (int j = 0; j < nconnected && !found; j++)
+            found = (strcmp(all[i], connected[j]) == 0);
+        if (!found) {
+            sc_errf(s, "cannot perform schema change; %s is not connected\n", all[i]);
+            bad = 1;
+        } else if (!is_node_up(all[i])) {
+            sc_errf(s, "cannot perform schema change; %s is rtcpu'd down\n", all[i]);
+            bad = 1;
+        }
+    }
+    if (bad) {
+        sc_errf(s, "check that all nodes are connected ('send bdb cluster')\n");
+        return -1;
+    }
+
     /* ok */
     return 0;
 }
