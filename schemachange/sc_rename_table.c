@@ -25,6 +25,7 @@
 #include "sc_callbacks.h"
 
 int gbl_lightweight_rename = 0;
+int gbl_authorize_rename_new_name = 1;
 int gbl_transactional_drop_plus_rename = 1;
 
 int do_rename_table(struct ireq *iq, struct schema_change_type *s,

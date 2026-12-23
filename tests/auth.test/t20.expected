@@ -1,0 +1,3 @@
+[alter table t_rn rename to t_rn2] failed with rc -3 User does not have OP credentials
+(tablename='t_rn')
+(tablename='t_rn3')

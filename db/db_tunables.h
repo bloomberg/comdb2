@@ -2797,6 +2797,11 @@ REGISTER_TUNABLE(
     "Replaces the ondisk file rename with an aliasing at llmeta level",
     TUNABLE_BOOLEAN, &gbl_lightweight_rename, 0, NULL, NULL, NULL, NULL);
 
+REGISTER_TUNABLE("authorize_rename_new_name",
+                 "ALTER TABLE RENAME requires the permission CREATE TABLE would need for the new name.  "
+                 "(Default: on)",
+                 TUNABLE_BOOLEAN, &gbl_authorize_rename_new_name, 0, NULL, NULL, NULL, NULL);
+
 REGISTER_TUNABLE("alternate_normalize",
                  "Use alternate SQL normalization algorithm.  (Default: on)",
                  TUNABLE_BOOLEAN, &gbl_alternate_normalize,

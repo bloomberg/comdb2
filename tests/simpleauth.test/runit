@@ -464,6 +464,52 @@ run_expect_output "$MARK" "select comdb2_user()" \
     "comdb2_user() returns mark principal"
 
 #---------------------------------------------------------------
+echo "Test: renaming a table needs DDL on the new name"
+#---------------------------------------------------------------
+run_expect_success "$OP" "create table if not exists t_rn(i int)" \
+    "create t_rn"
+run_expect_success "$OP" "insert into comdb2_simple_auth(cluster, user, bpkg, verb, resourcetype, resourcename) values('*', 'op', '*', 'Write', 'table', 'comdb2_simple_auth') on conflict do nothing" \
+    "grant op write on auth table"
+run_expect_success "$OP" "insert into comdb2_simple_auth(cluster, user, bpkg, verb, resourcetype, resourcename) values('*', 'op', '*', 'Read', 'table', 'comdb2_simple_auth') on conflict do nothing" \
+    "grant op read on auth table"
+run_expect_success "$OP" "insert into comdb2_simple_auth(cluster, user, bpkg, verb, resourcetype, resourcename) values('*', 'op', '*', 'OP', '*', '*') on conflict do nothing" \
+    "grant op OP"
+run_expect_success "$OP" "delete from comdb2_simple_auth where cluster='*' and user='*' and bpkg='*' and verb='*' and resourcetype='*' and resourcename='*'" \
+    "remove wildcard rule"
+run_expect_success "$OP" "insert into comdb2_simple_auth(cluster, user, bpkg, verb, resourcetype, resourcename) values('*', 'mk', '*', 'DDL', 'table', 't_rn') on conflict do nothing" \
+    "grant mk DDL on t_rn"
+
+run_expect_failure "$MARK" "alter table t_rn rename to t_rn2" \
+    "mk cannot rename t_rn to t_rn2 (no DDL on t_rn2)"
+run_expect_output "$OP" "select tablename from comdb2_tables where tablename like 't_rn%' order by 1" \
+    "(tablename='t_rn')" \
+    "t_rn is not renamed"
+
+run_expect_success "$OP" "insert into comdb2_simple_auth(cluster, user, bpkg, verb, resourcetype, resourcename) values('*', 'mk', '*', 'DDL', 'table', 't_rn2') on conflict do nothing" \
+    "grant mk DDL on t_rn2"
+run_expect_success "$MARK" "alter table t_rn rename to t_rn2" \
+    "mk can rename t_rn to t_rn2 (DDL on both)"
+run_expect_success "$MARK" "alter table t_rn2 rename to t_rn" \
+    "mk can rename t_rn2 back to t_rn (DDL on both)"
+
+# put tunable is per node, so set it, rename and restore it on one connection.
+run_multi_expect_success "$OP" \
+    "mk can rename t_rn to t_rn3 without DDL on t_rn3 when authorize_rename_new_name is off" \
+    "put tunable authorize_rename_new_name 0" \
+    "@id=$MARK" "alter table t_rn rename to t_rn3" \
+    "@id=$OP" "put tunable authorize_rename_new_name 1"
+run_expect_output "$OP" "select tablename from comdb2_tables where tablename like 't_rn%' order by 1" \
+    "(tablename='t_rn3')" \
+    "t_rn is renamed to t_rn3"
+
+run_expect_success "$OP" "insert into comdb2_simple_auth(cluster, user, bpkg, verb, resourcetype, resourcename) values('*', '*', '*', '*', '*', '*') on conflict do nothing" \
+    "restore wildcard rule"
+run_expect_success "$OP" "delete from comdb2_simple_auth where user = 'op' or user = 'mk'" \
+    "clean up user-specific rules"
+run_expect_success "$OP" "drop table if exists t_rn3" \
+    "drop t_rn3"
+
+#---------------------------------------------------------------
 echo "Test: cleanup"
 #---------------------------------------------------------------
 run_expect_success "$OP" "drop table if exists t_par1" \

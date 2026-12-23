@@ -45,6 +45,7 @@ extern int gbl_ddl_cascade_drop;
 extern int gbl_legacy_schema;
 extern int gbl_permit_small_sequences;
 extern int gbl_lightweight_rename;
+extern int gbl_authorize_rename_new_name;
 extern int gbl_transactional_drop_plus_rename;
 extern int gbl_gen_shard_verbose;
 extern int gbl_retro_tpt_start;
@@ -134,7 +135,7 @@ static inline int chkAndCopyTable(Parse *pParse, char *dst, const char *name,
                                   size_t name_len, enum table_chk_flags error_flag,
                                   int check_shard, int *table_exists,
                                   char **partition_first_shard, int check_for_illegal_chars,
-                                  int preserve_name)
+                                  int preserve_name, int check_auth)
 {
     int rc = 0;
     char *table_name;
@@ -199,7 +200,7 @@ static inline int chkAndCopyTable(Parse *pParse, char *dst, const char *name,
     }
 
     // Check whether the user is allowed perform this schema change.
-    if (authenticateSC(dst, pParse))
+    if (check_auth && authenticateSC(dst, pParse))
         goto cleanup;
 
     char *firstshard = timepart_shard_name(dst, 0, 0, NULL);
@@ -310,7 +311,7 @@ static inline int chkAndCopyTableTokens(Parse *pParse, char *dst, Token *t1,
         return rc;
 
     if ((rc = chkAndCopyTable(pParse, dst, t1->z, t1->n, error_flag, check_shard,
-                              table_exists, partition_first_shard, check_for_illegal_chars, 0))) {
+                              table_exists, partition_first_shard, check_for_illegal_chars, 0, 1))) {
         return rc;
     }
 
@@ -327,7 +328,7 @@ static inline int chkAndCopyTableTokensAnalyze(Parse *pParse, char *dst, Token *
     if (t2 && (rc = isRemote(pParse, &t1, &t2)))
         return rc;
 
-    if ((rc = chkAndCopyTable(pParse, dst, t1->z, t1->n, ERROR_ON_TBL_NOT_FOUND, 0, NULL, NULL, 0, 1))) {
+    if ((rc = chkAndCopyTable(pParse, dst, t1->z, t1->n, ERROR_ON_TBL_NOT_FOUND, 0, NULL, NULL, 0, 1, 1))) {
         return rc;
     }
 
@@ -3102,10 +3103,11 @@ void sqlite3AlterRenameTable(Parse *pParse, Token *pSrcName, Token *pName)
         return;
     }
 
-    if (comdb2TokenToStr(pName, newTable, sizeof(newTable))) {
-        setError(pParse, SQLITE_MISUSE, "Table name is too long");
+    if (chkAndCopyTable(pParse, newTable, pName->z, pName->n, ERROR_IGNORE, 0,
+                        NULL, NULL, /* check_for_illegal_chars */ 1,
+                        /* preserve_name */ 1,
+                        /* check_auth */ gbl_authorize_rename_new_name))
         return;
-    }
 
     if (gbl_transactional_drop_plus_rename && gbl_lightweight_rename) {
         setError(pParse, SQLITE_MISUSE, "transactional_drop_plus_rename is not supported for lightweight_resume. Disable one of them.");
@@ -6339,7 +6341,7 @@ void comdb2CreateIndex(
 
     if ((chkAndCopyTable(pParse, sc->tablename, ctx->schema->name,
                          strlen(ctx->schema->name), ERROR_ON_TBL_NOT_FOUND, 1, 0,
-                         &ctx->partition_first_shardname, /* check_for_illegal_chars */ 0, 0)))
+                         &ctx->partition_first_shardname, /* check_for_illegal_chars */ 0, 0, 1)))
         goto cleanup;
 
     /*
@@ -7027,7 +7029,7 @@ void comdb2DropIndex(Parse *pParse, Token *pName1, Token *pName2, int ifExists)
         sqlite3Dequote(tbl_name);
 
         if ((chkAndCopyTable(pParse, sc->tablename, tbl_name, strlen(tbl_name),
-                             ERROR_ON_TBL_NOT_FOUND, 1, 0, &ctx->partition_first_shardname, /* check_for_illegal_chars */ 0, 0)))
+                             ERROR_ON_TBL_NOT_FOUND, 1, 0, &ctx->partition_first_shardname, /* check_for_illegal_chars */ 0, 0, 1)))
             goto cleanup;
 
         if (authenticateSC(sc->tablename, pParse))
@@ -7091,7 +7093,7 @@ void comdb2DropIndex(Parse *pParse, Token *pName1, Token *pName2, int ifExists)
         }
 
         if ((chkAndCopyTable(pParse, sc->tablename, table->tablename,
-                             strlen(table->tablename), ERROR_ON_TBL_NOT_FOUND, 1, 0, NULL, /* check_for_illegal_chars */ 0, 0)))
+                             strlen(table->tablename), ERROR_ON_TBL_NOT_FOUND, 1, 0, NULL, /* check_for_illegal_chars */ 0, 0, 1)))
             goto cleanup;
 
         if (authenticateSC(sc->tablename, pParse))

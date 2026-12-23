@@ -198,6 +198,28 @@ alter table tr rename to tr2\$\$
 commit
 EOF
 
+# Startup refuses to load a table whose name has illegal characters, so the
+# rename must reject such a name up front.
+cdb2sql ${CDB2_OPTIONS} $dbnm default "create table tbadname(i int)"
+err=$(cdb2sql ${CDB2_OPTIONS} $dbnm default "alter table tbadname rename to 'tbad-x'" 2>&1)
+if (( $? == 0 )) ; then
+   echo "FAILURE renaming to an illegal name was allowed"
+   exit 1
+fi
+if [[ "$err" != *"illegal characters"* ]] ; then
+   echo "FAILURE unexpected error renaming to an illegal name: $err"
+   exit 1
+fi
+names=$(cdb2sql --tabs ${CDB2_OPTIONS} $dbnm default "select tablename from comdb2_tables where tablename like 'tbad%' order by 1")
+if [[ "$names" != "tbadname" ]] ; then
+   echo "FAILURE tables after rejected rename: $names"
+   exit 1
+fi
+cdb2sql ${CDB2_OPTIONS} $dbnm default "alter table tbadname rename to tbad_x"
+if (( $? != 0 )) ; then
+   echo "FAILURE renaming to a legal name with an underscore"
+   exit 1
+fi
 
 df=$(diff $OUT $EXP)
 if [ $? -ne 0 ] ; then
