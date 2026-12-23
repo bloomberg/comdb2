@@ -101,6 +101,23 @@ for firstfile in 0 1; do
     fi
 done
 
+echo "== register_replicant offers a source behind the requester when none is at or ahead of it"
+build_chain 1
+# src@s1 truncated back into file 99; src@s2 has deleted file 100
+sql "update comdb2_physreps set file = 99 where dbname = 'src' and host = 's1'"
+sql "update comdb2_physreps set firstfile = 101, file = 120 where dbname = 'src' and host = 's2'"
+out=$(sql "exec procedure sys.physrep.register_replicant('mid', 'm1', '100:0', 'src', \"'s1', 's2'\")")
+echo "$out"
+echo "$out" | grep -qw s1 || fail "register_replicant did not offer src@s1, which overlaps mid@m1: $out"
+! echo "$out" | grep -qw s2 || fail "register_replicant offered src@s2, which no longer has file 100: $out"
+
+echo "== register_replicant prefers a source at or ahead of the requester"
+sql "update comdb2_physreps set firstfile = 1 where dbname = 'src' and host = 's2'"
+out=$(sql "exec procedure sys.physrep.register_replicant('mid', 'm1', '100:0', 'src', \"'s1', 's2'\")")
+echo "$out"
+echo "$out" | grep -qw s2 || fail "register_replicant did not offer src@s2: $out"
+! echo "$out" | grep -qw s1 || fail "register_replicant offered src@s1, which is behind, alongside src@s2: $out"
+
 echo "== update_registry refuses to link a node to itself or its own descendant"
 build_chain 0
 for src in "leaf', 'l1" "mid', 'm1"; do
