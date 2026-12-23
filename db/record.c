@@ -1268,7 +1268,9 @@ int upd_record(struct ireq *iq, void *trans, void *primkey, int rrn,
         }
     }
 
-    if (iq->usedb->ix_blob ||
+    /* the new row keeps the old value of every blob the update doesn't set */
+    if (ix_keys_need_blobs(iq->usedb, iq->idxDelete, del_keys) ||
+        ix_keys_need_blobs(iq->usedb, iq->idxInsert, ins_keys) ||
         (iq->usedb->sc_from == iq->usedb && iq->usedb->sc_to->ix_blob)) {
         if (!got_oldblobs) {
             rc = save_old_blobs(iq, trans, ".ONDISK", old_dta, rrn, vgenid,
@@ -1753,6 +1755,7 @@ err:
         iq->usedb->deadlock_count++;
     }
     free_blob_buffers(add_blobs_buf, MAXBLOBS);
+    free_blob_buffers(del_blobs_buf, MAXBLOBS);
     free_blob_status_data(&oldblobs);
     if (iq->debug)
         reqpopprefixes(iq, prefixes);
@@ -1925,7 +1928,7 @@ int del_record(struct ireq *iq, void *trans, void *primkey, int rrn,
         goto err;
     }
 
-    if (iq->usedb->ix_blob ||
+    if (ix_keys_need_blobs(iq->usedb, iq->idxDelete, del_keys) ||
         (iq->usedb->sc_from == iq->usedb && iq->usedb->sc_to->ix_blob)) {
         if (!got_oldblobs) {
             rc = save_old_blobs(iq, trans, ".ONDISK", od_dta, rrn, genid,
@@ -2079,6 +2082,7 @@ err:
     if (!retrc && iq->__limits.maxcost && iq->cost > iq->__limits.maxcost)
         retrc = ERR_LIMIT;
 
+    free_blob_buffers(blobs_buf, MAXBLOBS);
     free_blob_status_data(&oldblobs);
     if (iq->debug)
         reqpopprefixes(iq, prefixes);
@@ -2735,6 +2739,15 @@ static int check_blob_sizes(struct ireq *iq, blob_buffer_t *blobs, int maxblobs)
         }
     }
     return 0;
+}
+
+/* Does forming a row's index keys need its blobs?  Only if an expression key or a partial index WHERE
+ * reads a blob (ix_blob).  Most writes bring both from the replicant: the expression keys (sent_keys)
+ * and the partial indexes the row is in (ixmask).  A cascade brings neither, so the master works them
+ * out from the row and its blobs. */
+int ix_keys_need_blobs(const struct dbtable *db, uint8_t **sent_keys, unsigned long long ixmask)
+{
+    return ATOMIC_LOAD32(db->ix_blob) && ((db->ix_expr && !sent_keys) || (db->ix_partial && ixmask == -1ULL));
 }
 
 /* find and remember the blobs for an rrn/genid. */

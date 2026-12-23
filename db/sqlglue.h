@@ -20,6 +20,7 @@ struct schema_mem {
     Mem *min;
     Mem *mout;
     int old_col0_overwrite; /* copy each result's type onto min[0], as builds before the CHECK fix did */
+    int skip_datacopy_cols; /* is_comdb2_index_blob(): ignore DATACOPY payload columns */
 };
 
 struct mem_info {

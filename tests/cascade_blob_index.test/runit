@@ -1,0 +1,237 @@
+#!/usr/bin/env bash
+bash -n "$0" || exit 1
+source ${TESTSROOTDIR}/tools/runit_common.sh
+source ${TESTSROOTDIR}/tools/cluster_utils.sh
+
+# A cascaded delete forms the child's index keys on the master.  When an index reads a vutf8 column whose
+# value is stored outside the row, the master must load it first, also after a restart or a master swing.
+
+dbnm=$1
+# All sql goes to the first master, so in a cluster the node that takes over from it never runs any
+master=$(get_master)
+master=${master:-$(hostname)}
+sql() { cdb2sql --tabs ${CDB2_OPTIONS} --host $master $dbnm "$1"; }
+
+sql 'create table p {schema{int id} keys{"PK" = id}}' > /dev/null || failexit "create p"
+# The two schemas from the bug report.  c: two expressions on one vutf8[109] column, plus a partial index
+sql 'create table c {
+    schema{int id int pid vutf8 e[109]}
+    keys{
+        "CK" = id
+        dup "FK" = pid
+        dup "EX" = (cstring[19])"json_extract(e, '"'"'$.type'"'"')" + (cstring[37])"json_extract(e, '"'"'$.id'"'"')"
+        dup "PART" = id {where json_extract(e, '"'"'$.type'"'"') = '"'"'b'"'"'}
+    }
+    constraints{"FK" -> <"p":"PK"> on delete cascade}}' > /dev/null || failexit "create c"
+# w: an int expression between two plain columns.  Also takes the update cascade and the leak check below
+sql 'create table w {
+    schema{int id int pid int updated vutf8 op[20]}
+    keys{
+        "CK" = id
+        dup "FK" = pid
+        dup "EX" = pid + (int)"json_extract(op, '"'"'$.batch.mode'"'"')" + updated
+    }
+    constraints{"FK" -> <"p":"PK"> on update cascade on delete cascade}}' > /dev/null || failexit "create w"
+# Only a partial index: a wrong key here leaves a stale index entry instead of failing the delete
+sql 'create table c2 {
+    schema{int id int pid vutf8 j[20]}
+    keys{
+        "CK" = id
+        dup "FK" = pid
+        dup "PART" = id {where json_extract(j, '"'"'$.t'"'"') = '"'"'b'"'"'}
+    }
+    constraints{"FK" -> <"p":"PK"> on delete cascade}}' > /dev/null || failexit "create c2"
+# An expression key that is only a column name: sqlite sees a plain column, but the key reads the blob
+sql 'create table c3 {
+    schema{int id int pid vutf8 j[20]}
+    keys{
+        "CK" = id
+        dup "FK" = pid
+        dup "PFX" = (cstring[64])"j"
+    }
+    constraints{"FK" -> <"p":"PK"> on delete cascade}}' > /dev/null || failexit "create c3"
+
+# Each table below has a vutf8 column and an expression or partial index that reads none, so a cascade into
+# it must not read old blobs.  They are created before the restart so the master parses them at startup
+sql 'create table ni {
+    schema{int id int pid int qty vutf8 note[20]}
+    keys{"CK" = id dup "FK" = pid dup "EX" = (int)"qty * 2" dup "PART" = id {where qty > 10}}
+    constraints{"FK" -> <"p":"PK"> on delete cascade}}' > /dev/null || failexit "create ni"
+# sqlite sees the datacopy index as one that lists every column, note too, but no expression reads note
+sql 'create table nd {
+    schema{int id int pid int qty vutf8 note[20]}
+    keys{"CK" = id dup "FK" = pid datacopy "DK" = qty dup "EX" = (int)"qty * 2"}
+    constraints{"FK" -> <"p":"PK"> on delete cascade}}' > /dev/null || failexit "create nd"
+# A vutf8 column named like the function the expression calls
+sql 'create table nf {
+    schema{int id int pid cstring code[10] vutf8 lower[20]}
+    keys{"CK" = id dup "FK" = pid dup "LC" = (cstring[10])"lower(code)"}
+    constraints{"FK" -> <"p":"PK"> on delete cascade}}' > /dev/null || failexit "create nf"
+# A lua function in the expression: the startup parse must know it, or it would assume blobs are read
+cdb2sql ${CDB2_OPTIONS} --host $master $dbnm - > /dev/null <<'EOF2' || failexit "create twice"
+create procedure twice version 'v1' {local function twice(x) return x * 2 end}$$
+create lua scalar function twice deterministic
+EOF2
+sql 'create table nl {
+    schema{int id int pid int qty vutf8 note[20]}
+    keys{"CK" = id dup "FK" = pid dup "TW" = (int)"twice(qty)"}
+    constraints{"FK" -> <"p":"PK"> on delete cascade}}' > /dev/null || failexit "create nl"
+
+# A JSON value for c of exactly $2 bytes.  vutf8[109] keeps up to 108 bytes in the row and stores longer
+# values outside it: in the report 108-byte rows cascaded and 122-byte rows failed
+e() {
+    local head="{\"type\":\"$1\",\"id\":\"0f8e2a64-6f6e-4c39-9d8c-1b2a3c4d5e6f\",\"pad\":\""
+    printf '%s%s"}' "$head" "$(printf '%*s' $(($2 - ${#head} - 2)) '' | tr ' ' x)"
+}
+# A JSON value for w, stored outside the row
+op() { echo "{\"batch\":{\"mode\":$1},\"pad\":\"xxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\"}"; }
+pad='"pad":"xxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"'
+
+sql "insert into p select value from generate_series(1, 4) union values(6), (7), (8)" > /dev/null || failexit "insert p"
+sql "insert into c values(1, 1, '$(e a 108)'), (2, 2, '$(e b 122)'), (3, 3, '$(e b 122)'), (4, 4, '$(e a 122)')" > /dev/null || failexit "insert c"
+sql "insert into w values(1, 7, 100, '$(op 0)'), (2, 7, 200, '$(op 1)')" > /dev/null || failexit "insert w"
+sql "insert into c2 values(6, 6, '{\"t\":\"b\",$pad}')" > /dev/null || failexit "insert c2"
+sql "insert into c3 values(8, 8, '{\"t\":\"b\",$pad}')" > /dev/null || failexit "insert c3"
+sql "insert into p values(21), (22), (23), (24)" > /dev/null || failexit "insert p 21-24"
+for t in ni:21 nd:22 nl:24; do
+    sql "insert into ${t%:*} values(${t#*:}, ${t#*:}, 20, '{$pad}')" > /dev/null || failexit "insert ${t%:*}"
+done
+sql "insert into nf values(23, 23, 'ABC', '{$pad}')" > /dev/null || failexit "insert nf"
+
+sql "delete from p where id = 1" || failexit "cascade of a 108-byte value failed before the restart"
+sql "delete from p where id = 2" || failexit "cascade of a 122-byte value failed before the restart"
+
+# The master that ran the CREATE knows from it which indexes read a blob.  A restarted master, or in a cluster
+# the replicant that takes over, never ran the CREATE
+sql 'exec procedure sys.cmd.send("bdb checkpoint")' > /dev/null # a single node must not lose these writes
+kill_restart_node $master 1
+for i in $(seq 1 60); do
+    sql 'exec procedure sys.cmd.send("bdb cluster")' 2> /dev/null | grep -q MASTER && break
+    sleep 1
+done
+echo "master was $master, now $(sql 'exec procedure sys.cmd.send("bdb cluster")' | grep MASTER | cut -f1 -d:)"
+
+sql "delete from p where id = 3" || failexit "cascade of a 122-byte value in the partial index failed after the restart"
+sql "delete from p where id = 4" || failexit "cascade of a 122-byte value failed after the restart"
+sql "delete from p where id = 7" || failexit "cascade through an int expression between plain columns failed after the restart"
+sql "delete from p where id = 6" || failexit "cascade into a partial index failed after the restart"
+sql "delete from p where id = 8" || failexit "cascade through a column-only expression key failed after the restart"
+
+n=$(sql "select (select count(*) from c) + (select count(*) from w) + (select count(*) from c2) + (select count(*) from c3)")
+[[ "$n" == "0" ]] || failexit "expected the cascades to empty c, w, c2 and c3, got $n rows"
+do_verify c
+do_verify w
+do_verify c2
+do_verify c3
+
+# Before any schema change parses again, make the restarted node master: it knows only what its startup parse
+# found.  No index of these tables reads a blob, so cascades into them must not read old blobs
+for i in 1 2 3 4 5 6; do
+    m=$(get_master)
+    [[ -z "$CLUSTER" || "$m" == "$master" ]] && break
+    downgrade_master 120 > /dev/null || failexit "downgrade $m"
+done
+[[ -z "$CLUSTER" || "$m" == "$master" ]] || failexit "could not make the restarted node $master master, it is $m"
+m=${m:-$master}
+msql() { cdb2sql --tabs ${CDB2_OPTIONS} --host $m $dbnm "$1"; }
+if [[ -n "$CLUSTER" ]]; then mlog=${TESTDIR}/logs/${dbnm}.${m}.db; else mlog=${TESTDIR}/logs/${dbnm}.db; fi
+[[ -f $mlog ]] || failexit "no master log $mlog"
+if grep -l "assume its indexes read blobs" ${TESTDIR}/logs/${dbnm}*.db; then
+    failexit "a node could not parse a table's indexes"
+fi
+msql 'exec procedure sys.cmd.send("debg 30")' > /dev/null
+nb0=$(grep -c "FIND OLD BLOBS" $mlog)
+for id in 21 22 23 24; do
+    msql "delete from p where id = $id" > /dev/null || failexit "cascade from p $id failed after the restart"
+done
+sleep 1
+nb1=$(grep -c "FIND OLD BLOBS" $mlog)
+msql 'exec procedure sys.cmd.send("debg 0")' > /dev/null
+(( nb1 == nb0 )) || failexit "after the restart a cascade into a table whose indexes read no blob read old blobs ($nb0 -> $nb1)"
+n=$(msql "select (select count(*) from ni) + (select count(*) from nd) + (select count(*) from nf) + (select count(*) from nl)")
+[[ "$n" == "0" ]] || failexit "expected the cascades to empty ni, nd, nf and nl, got $n rows"
+for t in ni nd nf nl; do do_verify $t; done
+
+# A TRUNCATE rebuilds c on the master without the CREATE, too.  In a cluster send it all through a replicant
+rep=$(get_master)
+rep=${rep:-$master}
+for n in $CLUSTER; do [[ "$n" != "$rep" ]] && rep=$n && break; done
+rsql() { cdb2sql --tabs ${CDB2_OPTIONS} --host $rep $dbnm "$1"; }
+rsql "truncate table c" > /dev/null || failexit "truncate c"
+rsql "insert into p values(5)" > /dev/null || failexit "insert p after truncate"
+rsql "insert into c values(5, 5, '$(e b 122)')" > /dev/null || failexit "insert c after truncate"
+rsql "delete from p where id = 5" || failexit "cascade of a 122-byte value failed after a truncate"
+n=$(rsql "select count(*) from c")
+[[ "$n" == "0" ]] || failexit "expected the cascade after the truncate to empty c, got $n rows"
+do_verify c
+
+# The master reads a row's old blobs only to form keys the request did not bring.  A normal write brings them
+# from the replicant, and a datacopy index copies the row, never a blob: none of these may read old blobs
+msql 'create table d {schema{int id vutf8 j[20]} keys{datacopy "DK" = id}}' > /dev/null || failexit "create d"
+msql "insert into d values(1, '{$pad}'), (2, '{$pad}')" > /dev/null || failexit "insert d"
+msql "insert into p values(9)" > /dev/null || failexit "insert p 9"
+msql "insert into c values(9, 9, '$(e b 122)')" > /dev/null || failexit "insert c 9"
+before=$(grep -c "FIND OLD BLOBS" $mlog)
+msql 'exec procedure sys.cmd.send("debg 30")' > /dev/null
+msql "update d set id = 3 where id = 1" > /dev/null || failexit "update d"
+msql "delete from d where id = 2" > /dev/null || failexit "delete d"
+msql "update c set id = 10 where id = 9" > /dev/null || failexit "update c"
+sleep 1
+mid=$(grep -c "FIND OLD BLOBS" $mlog)
+# Control: the cascade brings no keys for c, so it must read the old blob and print the trace
+msql "delete from p where id = 9" > /dev/null || failexit "cascade of a 122-byte value failed"
+msql 'exec procedure sys.cmd.send("debg 0")' > /dev/null
+sleep 1
+after=$(grep -c "FIND OLD BLOBS" $mlog)
+(( after > mid )) || failexit "no FIND OLD BLOBS trace in $mlog for the cascade: this check sees nothing"
+(( mid == before )) || failexit "a write that brought its keys read old blobs on the master ($before -> $mid)"
+n=$(msql "select count(*) from c")
+[[ "$n" == "0" ]] || failexit "expected the last cascade to empty c, got $n rows"
+do_verify c
+
+# An ALTER that adds an expression reading a blob must turn the old blob reads on, and one that drops it off
+na_schema() {
+    echo "schema{int id int pid int qty vutf8 j[20]}
+    keys{\"CK\" = id dup \"FK\" = pid dup \"EX\" = (int)\"qty * 2\" $1}
+    constraints{\"FK\" -> <\"p\":\"PK\"> on delete cascade}"
+}
+jx='dup "JX" = (cstring[20])"json_extract(j, '"'"'$.t'"'"')"'
+msql "create table na {$(na_schema)}" > /dev/null || failexit "create na"
+msql "insert into p values(31), (32)" > /dev/null || failexit "insert p 31-32"
+msql "insert into na values(31, 31, 20, '{\"t\":\"b\",$pad}'), (32, 32, 20, '{\"t\":\"b\",$pad}')" > /dev/null || failexit "insert na"
+msql 'exec procedure sys.cmd.send("debg 30")' > /dev/null
+msql "alter table na {$(na_schema "$jx")}" > /dev/null || failexit "alter na to read a blob"
+a0=$(grep -c "FIND OLD BLOBS" $mlog)
+msql "delete from p where id = 31" > /dev/null || failexit "cascade into na failed after the alter that reads a blob"
+sleep 1
+a1=$(grep -c "FIND OLD BLOBS" $mlog)
+msql "alter table na {$(na_schema)}" > /dev/null || failexit "alter na to read no blob"
+a2=$(grep -c "FIND OLD BLOBS" $mlog)
+msql "delete from p where id = 32" > /dev/null || failexit "cascade into na failed after the alter that reads no blob"
+sleep 1
+a3=$(grep -c "FIND OLD BLOBS" $mlog)
+msql 'exec procedure sys.cmd.send("debg 0")' > /dev/null
+(( a1 > a0 )) || failexit "a cascade read no old blob after an alter added an expression that reads one"
+(( a3 == a2 )) || failexit "a cascade read old blobs after an alter dropped the expression that read one ($a2 -> $a3)"
+n=$(msql "select count(*) from na")
+[[ "$n" == "0" ]] || failexit "expected the cascades to empty na, got $n rows"
+do_verify na
+
+# An update cascade changes pid, so the master forms w's old and new keys, both from the old blob.  The blobs
+# it reads must be freed: 4000 rows with 4 KB values would leak 16 MB
+msql "insert into p values(11)" > /dev/null || failexit "insert p 11"
+msql "insert into w select value, 11, value, '{\"batch\":{\"mode\":' || (value % 2) || '},\"pad\":\"' || hex(randomblob(2000)) || '\"}' from generate_series(1, 4000)" > /dev/null || failexit "insert w"
+mem() { msql 'select sum(used) from comdb2_memstats'; }
+leak_check() {
+    local before=$(mem)
+    msql "$1" > /dev/null || failexit "$1"
+    local after=$(mem)
+    echo "$1: master memory $before -> $after"
+    (( after - before < 4 * 1024 * 1024 )) || failexit "$1 leaked $((after - before)) bytes on the master"
+}
+leak_check "update p set id = 12 where id = 11"
+do_verify w
+leak_check "delete from p where id = 12"
+n=$(msql "select count(*) from w")
+[[ "$n" == "0" ]] || failexit "expected the cascade to empty w, got $n rows"
+echo "Success"

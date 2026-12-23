@@ -2527,6 +2527,78 @@ done:
     return rc;
 }
 
+/* Does an expression key or a partial index WHERE of this table read a blob column?  sqlite answers
+ * while it parses the table's CREATE INDEX statements, see is_comdb2_index_blob().  The table is parsed
+ * alone, in a private schema with no sqlite_stat table, so sqlite loads no stats and the parse needs no
+ * cursor transaction: it can run at startup and while a replicant applies a schema change. */
+static int index_reads_blob(struct dbtable *db)
+{
+    if (!(db->ix_expr || db->ix_partial) || db->schema->numblobs == 0)
+        return 0;
+
+    int nents = 0;
+    master_entry_t *ents = create_master_entry_array(&db, 1, NULL, &nents);
+    if (!ents) {
+        logmsg(LOGMSG_ERROR, "%s: table %s: no master entries, assume its indexes read blobs\n", __func__,
+               db->tablename);
+        return 1;
+    }
+
+    void *oldm = NULL;
+    sql_mem_init_with_save(NULL, &oldm);
+    struct sqlclntstate clnt;
+    start_internal_sql_clnt_named(&clnt, 0, "index_reads_blob");
+    clnt.sql = (char *)"select 1 from sqlite_master limit 1";
+
+    /* is_comdb2_index_blob() marks a copy, so sql threads never see the live schema's ix_blob
+     * cleared.  A DATACOPY payload column is copied from the row as is, so it needs no blob. */
+    struct schema copy = *db->schema;
+    copy.ix_blob = 0;
+    struct schema_mem sm = {.sc = &copy, .skip_datacopy_cols = 1};
+    clnt.verify_indexes = 1;
+    clnt.schema_mems = &sm;
+
+    int rc = -1;
+    struct sql_thread *sqlthd = start_sql_thread();
+    if (sqlthd) {
+        sql_get_query_id(sqlthd);
+        sqlthd->clnt = &clnt;
+        rc = get_copy_rootpages_custom(sqlthd, ents, nents);
+    }
+    destroy_sqlite_master(ents, nents);
+
+    sqlite3 *hndl = NULL;
+    char *err = NULL;
+    struct sqlthdstate thd = {0};
+    if (rc == 0)
+        rc = sqlite3_open_serial("db", &hndl, &thd);
+    if (rc == 0)
+        rc = sqlite3_exec(hndl, clnt.sql, NULL, NULL, &err);
+    if (rc) {
+        logmsg(LOGMSG_ERROR, "%s: table %s: rc %d %s, assume its indexes read blobs\n", __func__, db->tablename, rc,
+               err ? err : "");
+        copy.ix_blob = 1;
+    }
+    sqlite3_free(err);
+    if (hndl)
+        sqlite3_close_serial(&hndl);
+    end_internal_sql_clnt(&clnt);
+    if (sqlthd)
+        done_sql_thread();
+    sql_mem_shutdown_and_restore(NULL, &oldm);
+    return copy.ix_blob;
+}
+
+/* A schema change holds its table's write lock while it rebuilds sqlite_master, so that table's value changes
+ * with no writer running.  Writers of other tables may read their value meanwhile, hence the atomic store.  It
+ * changes only when a parse fails (to 1) or succeeds again (back to 0), and a writer that reads the old value
+ * at most reads one blob it does not need. */
+void set_ix_blob_for_db(void)
+{
+    for (int i = 0; i < thedb->num_dbs; i++)
+        ATOMIC_STORE32_REL(thedb->dbs[i]->ix_blob, index_reads_blob(thedb->dbs[i]));
+}
+
 /*
 ** Populates scalar functions for each db if used in index
 */
@@ -12633,11 +12705,14 @@ int is_comdb2_index_expression(const char *dbname)
     return 0;
 }
 
-int is_comdb2_index_blob(const char *dbname, int icol)
+int is_comdb2_index_blob(const char *dbname, int icol, int datacopy_col)
 {
     struct sql_thread *thd = pthread_getspecific(query_info_key);
     struct sqlclntstate *clnt = thd->clnt;
     struct schema_mem *sm = clnt ? clnt->schema_mems : NULL;
+
+    if (datacopy_col && sm && sm->skip_datacopy_cols)
+        return 0;
 
     struct dbtable *db = get_dbtable_by_name(dbname);
     struct schema *schema = NULL;
@@ -14184,7 +14259,7 @@ unsigned long long verify_indexes(struct dbtable *db, uint8_t *rec,
         return -1ULL;
     }
 
-    if (db->ix_blob && !blobs) {
+    if (ATOMIC_LOAD32(db->ix_blob) && !blobs) {
         logmsg(LOGMSG_ERROR, "%s: invalid input, no blobs\n", __func__);
         return -1ULL;
     }

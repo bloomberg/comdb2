@@ -20,7 +20,7 @@
 extern int gbl_strict_dbl_quotes;
 int sqlite3IsComdb2Rowid(Table *pTab, const char *);
 int sqlite3IsComdb2RowTimestamp(Table *pTab, const char *);
-int is_comdb2_index_blob(const char *dbname, int icol);
+int is_comdb2_index_blob(const char *dbname, int icol, int datacopy_col);
 #endif /* defined(SQLITE_BUILDING_FOR_COMDB2) */
 
 /*
@@ -431,7 +431,8 @@ static int lookupName(
      && pExpr->y.pTab
      && pExpr->iColumn>=0
     ){
-      is_comdb2_index_blob(pExpr->y.pTab->zName, pExpr->iColumn);
+      is_comdb2_index_blob(pExpr->y.pTab->zName, pExpr->iColumn,
+                           pParse->idxDatacopyCol);
     }
 #endif /* defined(SQLITE_BUILDING_FOR_COMDB2) */
 
