@@ -6918,6 +6918,11 @@ static int _process_single_table_sc_merge(struct ireq *iq)
             sc->partition.u.mergetable.tablename, NULL, &arg);
     sc->partition.type = old_part_type;
 
+    /* all started: a later failure is not resumable, and the abort has to
+     * free the schema changes and remove llmeta, like for any other alter */
+    if (rc == SC_OK)
+        iq->osql_flags |= OSQL_FLAGS_SCDONE;
+
 done:
     _signal_sc_done(status, rc);
     return rc;
@@ -7320,6 +7325,11 @@ static int _do_process_partitioned_table_merge(struct ireq *iq, struct schema_ch
 
     rc = timepart_foreach_shard(start_schema_change_tran_wrapper_merge, &arg);
     free(arg.part_name);
+
+    /* all started: a later failure is not resumable, and the abort has to
+     * free the schema changes and remove llmeta, like for any other alter */
+    if (rc == SC_OK)
+        iq->osql_flags |= OSQL_FLAGS_SCDONE;
 
     if (first_shard->sqlaliasname) {
         sc->partition.type = PARTITION_REMOVE; /* first shard is the collapsed table */
