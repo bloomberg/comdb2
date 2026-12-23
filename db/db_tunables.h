@@ -2143,6 +2143,14 @@ REGISTER_TUNABLE("tranlog_incoherent_timeout", "Timeout in seconds for incoheren
                  TUNABLE_INTEGER, &gbl_tranlog_incoherent_timeout, 0, NULL, NULL, NULL, NULL);
 REGISTER_TUNABLE("tranlog_maxpoll", "Tranlog timeout in seconds for blocking poll. (Default: 60)", TUNABLE_INTEGER,
                  &gbl_tranlog_maxpoll, 0, NULL, NULL, NULL, NULL);
+REGISTER_TUNABLE("tranlog_pin_logs",
+                 "Log deletion keeps the log files open comdb2_transaction_logs queries are reading. (Default: on)",
+                 TUNABLE_BOOLEAN, &gbl_tranlog_pin_logs, 0, NULL, NULL, NULL, NULL);
+REGISTER_TUNABLE(
+    "tranlog_pin_max_age_sec",
+    "Log deletion ignores a comdb2_transaction_logs reader that hasn't reached a new log file in this many "
+    "seconds; 0 = never. (Default: 600)",
+    TUNABLE_INTEGER, &gbl_tranlog_pin_max_age_sec, 0, NULL, NULL, NULL, NULL);
 REGISTER_TUNABLE("physrep_debug", "Print extended physrep trace. (Default: off)", TUNABLE_BOOLEAN, &gbl_physrep_debug,
                  0, NULL, NULL, NULL, NULL);
 REGISTER_TUNABLE("physrep_lag_trace_secs",
