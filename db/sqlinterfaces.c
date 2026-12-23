@@ -4909,6 +4909,7 @@ static void sqlengine_work_lua_thread(void *thddata, void *work)
 
 int gbl_debug_sqlthd_failures;
 int gbl_enable_internal_sql_stmt_caching = 1;
+int gbl_check_constraints_inline = 1;
 
 static int execute_verify_indexes(struct sqlthdstate *thd, struct sqlclntstate *clnt)
 {
@@ -4980,6 +4981,234 @@ static int execute_verify_indexes(struct sqlthdstate *thd, struct sqlclntstate *
         return 0;
     }
     return rc;
+}
+
+/* CHECK constraints can be evaluated on the thread applying the write instead
+ * of a sql pool thread. Each such thread keeps its own sqlite handle, and for
+ * every table it has checked, one prepared statement per CHECK constraint,
+ * prepared on first use and kept (not subject to the statement cache's LRU
+ * limit). Everything is dropped when the schema changes and when the thread
+ * reports COMDB2_THR_EVENT_DONE. A CHECK that doesn't prepare on this handle
+ * (one calling a Lua function) fails the write, as it does on a pool thread.
+ *
+ * The handle lives in its own allocator, switched in only while it is used:
+ * the thread's default sql allocator is not ours to keep, e.g. sql_syntax_check()
+ * and create_sqlmaster_records() destroy it when a schema change runs on a
+ * writer thread. */
+struct check_stmts {
+    struct dbtable *tbl; /* hash key */
+    unsigned long long tableversion;
+    char **queries; /* tbl->check_constraint_query the statements were prepared from */
+    int n;
+    sqlite3_stmt **stmts;
+};
+
+struct verify_thd {
+    struct sqlthdstate thd;
+    int dbopen_gen;
+    hash_t *check_stmts; /* struct check_stmts, by table */
+#ifdef PER_THREAD_MALLOC
+    comdb2ma mspace;
+#endif
+};
+static __thread struct verify_thd *verify_thd;
+
+static void *verify_mem_enter(struct verify_thd *v)
+{
+#ifdef PER_THREAD_MALLOC
+    void *old = sql_mspace;
+    sql_mspace = v->mspace;
+    return old;
+#else
+    return NULL;
+#endif
+}
+
+static void verify_mem_leave(void *old)
+{
+#ifdef PER_THREAD_MALLOC
+    sql_mspace = old;
+#endif
+}
+
+static void check_stmts_free(struct check_stmts *cs)
+{
+    for (int i = 0; i < cs->n; i++)
+        sqlite3_finalize(cs->stmts[i]); /* no-op on NULL */
+    free(cs->stmts);
+    free(cs);
+}
+
+static int check_stmts_free_cb(void *obj, void *arg)
+{
+    check_stmts_free(obj);
+    return 0;
+}
+
+static void verify_thd_close(struct verify_thd *v)
+{
+    hash_for(v->check_stmts, check_stmts_free_cb, NULL);
+    hash_clear(v->check_stmts);
+    sqlite3_close_serial(&v->thd.sqldb);
+}
+
+static struct verify_thd *verify_thd_create(void)
+{
+    struct verify_thd *v = calloc(1, sizeof(*v));
+    if (v == NULL)
+        return NULL;
+    v->check_stmts = hash_init(sizeof(struct dbtable *));
+#ifdef PER_THREAD_MALLOC
+    v->mspace = comdb2ma_create(0, 0, "SQLITE", COMDB2MA_MT_UNSAFE);
+#endif
+    struct sql_thread *saved = pthread_getspecific(query_info_key);
+    v->thd.sqlthd = start_sql_thread();
+    Pthread_setspecific(query_info_key, saved);
+    if (v->check_stmts == NULL || v->thd.sqlthd == NULL
+#ifdef PER_THREAD_MALLOC
+        || v->mspace == NULL
+#endif
+    ) {
+        if (v->thd.sqlthd) {
+            Pthread_setspecific(query_info_key, v->thd.sqlthd);
+            v->thd.sqlthd->prev_thd = saved;
+            done_sql_thread();
+        }
+        if (v->check_stmts)
+            hash_free(v->check_stmts);
+#ifdef PER_THREAD_MALLOC
+        if (v->mspace)
+            comdb2ma_destroy(v->mspace);
+#endif
+        free(v);
+        return NULL;
+    }
+    v->thd.sqlthd->prev_thd = NULL; /* we set and restore query_info_key ourselves */
+    return v;
+}
+
+/* The prepared statement for CHECK constraint 'idx' of 'tbl' on this thread's
+ * handle, preparing it if needed. */
+static sqlite3_stmt *check_stmt_get(struct verify_thd *v, struct sqlclntstate *clnt, struct dbtable *tbl, int idx)
+{
+    struct check_stmts *cs = hash_find(v->check_stmts, &tbl);
+    if (cs && (cs->tableversion != tbl->tableversion || cs->queries != tbl->check_constraint_query ||
+               cs->n != tbl->n_check_constraints)) {
+        hash_del(v->check_stmts, cs);
+        check_stmts_free(cs);
+        cs = NULL;
+    }
+    if (cs == NULL) {
+        cs = calloc(1, sizeof(*cs));
+        if (cs == NULL)
+            return NULL;
+        cs->stmts = calloc(tbl->n_check_constraints, sizeof(sqlite3_stmt *));
+        if (cs->stmts == NULL) {
+            free(cs);
+            return NULL;
+        }
+        cs->tbl = tbl;
+        cs->tableversion = tbl->tableversion;
+        cs->queries = tbl->check_constraint_query;
+        cs->n = tbl->n_check_constraints;
+        hash_add(v->check_stmts, cs);
+    }
+    if (cs->stmts[idx] == NULL) {
+        const char *tail;
+        clnt->prep_rc = sqlite3_prepare_v2(v->thd.sqldb, tbl->check_constraint_query[idx], -1, &cs->stmts[idx], &tail);
+        if (clnt->prep_rc != SQLITE_OK) {
+            sqlite3_finalize(cs->stmts[idx]);
+            cs->stmts[idx] = NULL;
+        }
+    }
+    return cs->stmts[idx];
+}
+
+/* Evaluate CHECK constraint 'idx' of 'tbl' on the calling thread. clnt is set
+ * up as for dispatch_sql_query(); on return the result is in its schema_mems,
+ * exactly as execute_verify_indexes() leaves it. */
+int run_check_constraint_inline(struct sqlclntstate *clnt, struct dbtable *tbl, int idx)
+{
+    struct verify_thd *v = verify_thd;
+    if (v == NULL && (v = verify_thd = verify_thd_create()) == NULL)
+        return dispatch_sql_query(clnt);
+    struct sqlthdstate *thd = &v->thd;
+
+    void *oldm = verify_mem_enter(v);
+    struct sql_thread *saved = pthread_getspecific(query_info_key);
+    Pthread_setspecific(query_info_key, thd->sqlthd);
+    thd->sqlthd->clnt = clnt;
+    clnt_set_thd(clnt, thd);
+
+    /* same as a pool thread: a schema change invalidates the handle and every
+     * statement prepared on it */
+    int gen = bdb_get_dbopen_gen();
+    if (thd->sqldb && v->dbopen_gen != gen)
+        verify_thd_close(v);
+    v->dbopen_gen = gen;
+
+    int rc = 0;
+    if (thd->sqldb == NULL) {
+        /* Opened without our sqlthdstate, so the handle has no Lua functions: a
+         * CHECK that calls one fails to prepare. On a pool thread such a CHECK
+         * never passes either, and one whose function runs SQL aborts the
+         * master (prepare_engine can't close the handle under the CHECK). */
+        rc = sqlite3_open_serial("db", &thd->sqldb, NULL);
+        if (rc != 0) {
+            logmsg(LOGMSG_ERROR, "%s: sqlite3_open_serial failed %d\n", __func__, rc);
+            sqlite3_close_serial(&thd->sqldb);
+        } else {
+            /* The btree took this thread's request logger, which a writer
+             * thread gives away with a request (handle_buf.c) and its new owner
+             * frees; the handle outlives it, so it logs nowhere. */
+            thd->sqldb->aDb[0].pBt->reqlogger = NULL;
+        }
+    }
+
+    /* A CHECK reads only the bound row (sqlite rejects subqueries in CHECKs), so
+     * unlike a pool query it runs without a cursor transaction. */
+    sqlite3_stmt *stmt = rc ? NULL : check_stmt_get(v, clnt, tbl, idx);
+    if (stmt) {
+        bind_verify_indexes_query(stmt, clnt->schema_mems);
+        clnt->isselect = sqlite3_stmt_readonly(stmt);
+        run_stmt_setup(clnt, stmt);
+        if ((clnt->step_rc = rc = sqlite3_step(stmt)) == SQLITE_ROW) {
+            clnt->has_sqliterow = 1;
+            rc = verify_indexes_column_value(clnt, stmt, clnt->schema_mems);
+        } else {
+            clnt->has_sqliterow = 0;
+            if (rc == SQLITE_DONE)
+                rc = 0;
+        }
+        sqlite3_reset(stmt);
+        sqlite3_clear_bindings(stmt);
+    }
+
+    thd->sqlthd->clnt = NULL;
+    clnt_set_thd(clnt, NULL);
+    Pthread_setspecific(query_info_key, saved);
+    verify_mem_leave(oldm);
+    return stmt ? rc : -1;
+}
+
+void verify_inline_thread_done(void)
+{
+    struct verify_thd *v = verify_thd;
+    if (v == NULL)
+        return;
+    verify_thd = NULL;
+    void *oldm = verify_mem_enter(v);
+    struct sql_thread *saved = pthread_getspecific(query_info_key);
+    Pthread_setspecific(query_info_key, v->thd.sqlthd);
+    verify_thd_close(v);
+    hash_free(v->check_stmts);
+    done_sql_thread(); /* frees v->thd.sqlthd */
+    Pthread_setspecific(query_info_key, saved);
+    verify_mem_leave(oldm);
+#ifdef PER_THREAD_MALLOC
+    comdb2ma_destroy(v->mspace);
+#endif
+    free(v);
 }
 
 static int preview_and_calc_fingerprint(struct sqlclntstate *clnt)
