@@ -4615,6 +4615,9 @@ int backend_close(struct dbenv *dbenv)
         views_signal(dbenv->timepart_views);
     }
 
+    /* prefault workers may still use the environment */
+    osqlpfthdpool_env_closing();
+
     return bdb_close_env(dbenv->bdb_env);
 }
 

@@ -58,6 +58,7 @@ static const char revid[] = "$Id: os_rw.c,v 11.30 2003/05/23 21:19:05 bostic Exp
 #include <poll.h>
 #include "logmsg.h"
 #include "sys_wrap.h"
+#include "dbinc/pfleaf.h"
 
 uint64_t bb_berkdb_fasttime(void);
 
@@ -567,6 +568,37 @@ err:	MUTEX_THREAD_UNLOCK(dbenv, fhp->mutexp);
 
 	return (ret);
 
+}
+
+/*
+ * __os_io_read_account --
+ *	Count a page read that did not go through __os_io (a batched prefetch
+ *	read, os_aio.c) as __os_io counts its reads.
+ */
+void
+__os_io_read_account(size_t pagesize, u_int64_t us, int ok)
+{
+	struct berkdb_thread_stats *p, *t;
+
+	if (!ok) {
+		if (failed_read_callback)
+			failed_read_callback(pagesize);
+		return;
+	}
+	if (__berkdb_read_alarm_ms && gbl_bb_berkdb_enable_thread_stats) {
+		t = bb_berkdb_get_thread_stats();
+		p = bb_berkdb_get_process_stats();
+		p->n_preads++;
+		p->pread_bytes += pagesize;
+		p->pread_time_us += us;
+		t->n_preads++;
+		t->pread_bytes += pagesize;
+		t->pread_time_us += us;
+	}
+	if (__berkdb_num_read_ios)
+		(*__berkdb_num_read_ios)++;
+	if (read_callback)
+		read_callback(pagesize);
 }
 
 static int __berkdb_read(DB_ENV *dbenv, int fd, void *buf, size_t bufsz, int direct) {

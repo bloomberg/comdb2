@@ -40,6 +40,7 @@
 #include <uuid/uuid.h>
 
 #include "comdb2.h"
+#include "comdb2_atomic.h"
 #include "osqlblockproc.h"
 #include "block_internal.h"
 #include "osqlsession.h"
@@ -87,7 +88,8 @@ struct blocksql_tran {
     int last_is_ins; /* 1 if processing INSERT, 0 for any other oql type */
 
     /* prefetch */
-    struct dbtable *last_db;
+    struct osqlpf_tbl pf_tbl; /* osql prefault: table of the last USEDB */
+    int *osql_step_ix;        /* osql prefault step slot, returned in osql_bplog_close */
 };
 
 typedef struct oplog_key {
@@ -345,6 +347,8 @@ int osql_bplog_commit(struct ireq *iq, void *iq_trans, int *nops,
     ckgenid_state_t cgstate = {.iq = iq, .trans = iq_trans, .err = err};
     int rc;
 
+    iq->osql_step_ix = tran->osql_step_ix;
+
     /* Pre-process selectv's, getting a writelock on rows that are later updated
      */
     if ((rc = osql_process_selectv(tran, pselectv_callback, &cgstate)) != 0) {
@@ -411,6 +415,11 @@ void osql_bplog_close(blocksql_tran_t **ptran)
     }
 
     Pthread_mutex_destroy(&tran->store_mtx);
+
+    if (tran->osql_step_ix) {
+        osqlpf_slot_put(tran->osql_step_ix);
+        tran->osql_step_ix = NULL;
+    }
 
     rc = bdb_temp_table_close(thedb->bdb_env, tran->db, &bdberr);
     if (rc != 0) {
@@ -715,11 +724,8 @@ int osql_bplog_saveop(osql_sess_t *sess, blocksql_tran_t *tran, char *rpl,
                __func__, tran->seq, rc, bdberr);
     } else {
         tran->seq++;
-        if (gbl_osqlpfault_threads) {
-            osql_page_prefault(rpl, rplen, &(tran->last_db),
-                               &sess->iq->osql_step_ix, sess->rqid, sess->uuid,
-                               tran->seq);
-        }
+        /* also when prefault is off: the lookahead records the ops it misses */
+        osql_page_prefault(rpl, rplen, &tran->pf_tbl, &tran->osql_step_ix, sess->rqid, tran->seq);
     }
 
     Pthread_mutex_unlock(&tran->store_mtx);
@@ -1034,6 +1040,12 @@ static int process_this_session(
     }
 #endif
 
+    /* osql prefault work for this transaction is useless from now on: the
+       block processor reads the pages itself, so a lookahead request that
+       runs now would come too late */
+    if (iq->osql_step_ix)
+        osqlpf_slot_applying(iq->osql_step_ix);
+
     /* go through each record */
     rc = bdb_temp_table_first(thedb->bdb_env, dbc, bdberr);
     if (rc && rc != IX_EMPTY && rc != IX_NOTFND) {
@@ -1087,10 +1099,15 @@ static int process_this_session(
 
         lastrcv = receivedrows;
 
+        /* osql prefault: the lookahead queued this op with the seq after its own (osql_bplog_saveop) */
+        oplog_key_t *pfkey = drain_adds ? opkey_ins : opkey;
+        iq->osqlpf_seq = pfkey ? pfkey->seq + 1 : 0;
+
         /* This call locks pages:func is osql_process_packet */
         rc_out = func(iq, sess->uuid, iq_tran, &data, datalen,
                       &flags, &updCols, blobs, step, err, &receivedrows);
         free(data);
+        iq->osqlpf_seq = 0;
 
         EVENTLOG_DEBUG(
             if (rc_out != 0 && rc_out != OSQL_RC_DONE) {
@@ -1114,9 +1131,6 @@ static int process_this_session(
         rc = get_next_merge_tmps(dbc, dbc_ins, &opkey, &opkey_ins, &drain_adds,
                                  bdberr, add_stripe);
     }
-
-    if (iq->osql_step_ix)
-        gbl_osqlpf_step[*(iq->osql_step_ix)].step = opkey->seq << 7;
 
     /* if for some reason the session has not completed correctly,
        this will free the eventually allocated buffers */
