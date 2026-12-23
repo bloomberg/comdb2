@@ -1,0 +1,102 @@
+#!/usr/bin/env bash
+bash -n "$0" || exit 1
+
+source ${TESTSROOTDIR}/tools/runit_common.sh
+source ${TESTSROOTDIR}/tools/cluster_utils.sh
+
+# With vote trailers every node must rank by one rule and pick the same winner, whatever its
+# elect_highest_committed_gen (off, mixed, on, across a restart); a node voting like an older build makes all fall back.
+
+[[ -z "$CLUSTER" ]] && { echo "Test requires a cluster"; exit 0; }
+
+function master
+{
+    $CDB2SQL_EXE --tabs ${CDB2_OPTIONS} $DBNAME default "select host from comdb2_cluster where is_master='Y'"
+}
+
+function on_all
+{
+    for n in $CLUSTER; do
+        $CDB2SQL_EXE ${CDB2_OPTIONS} $DBNAME --host $n "$1" >/dev/null || failexit "$n: $1"
+    done
+}
+
+# Downgrade the master and wait for a different one that accepts writes
+function swing
+{
+    local old new i
+    old=$(master)
+    $CDB2SQL_EXE ${CDB2_OPTIONS} $DBNAME --host $old "exec procedure sys.cmd.send('downgrade')" >/dev/null
+    for i in $(seq 1 90); do
+        new=$(master)
+        [[ -n "$new" && "$new" != "$old" ]] && break
+        sleep 1
+    done
+    [[ -n "$new" && "$new" != "$old" ]] || failexit "no new master after downgrading $old"
+    local ok=0
+    for i in $(seq 1 30); do
+        $CDB2SQL_EXE ${CDB2_OPTIONS} $DBNAME default "insert into t1 values($i)" >/dev/null 2>&1 && { ok=1; break; }
+        sleep 1
+    done
+    [[ $ok == 1 ]] || failexit "no write succeeded after $new became master"
+    SWING_MASTER=$new
+}
+
+# Check the egen the new master was elected in; a deposed master may start a later
+# egen that is abandoned once NEWMASTER arrives, so the highest egen is not the one.
+function check_election
+{
+    local want_rule=$1 want_winner=$2 egen n l voters=0 majority
+    majority=$(( $(echo $CLUSTER | wc -w) / 2 + 1 ))
+    sleep 2
+    egen=$(grep -o -E "elected master $want_winner (for egen|current-egen) [0-9]+" \
+        ${TESTDIR}/logs/${DBNAME}.${want_winner}.db | tail -1 | awk '{print $NF}')
+    [[ -n "$egen" ]] || failexit "no 'elected master $want_winner' line"
+    for n in $CLUSTER; do
+        l=$(grep "__rep_record_vote egen=$egen " ${TESTDIR}/logs/${DBNAME}.$n.db | tail -1)
+        [[ -z "$l" ]] && continue
+        echo "$n: $l"
+        # vote1s that arrive after a node reaches phase 2 aren't counted, so a majority is enough
+        local got=$(echo "$l" | grep -o -E ': [0-9]+ votes' | grep -o -E '[0-9]+')
+        [[ -n "$got" && $got -ge $majority && "$l" == *" $want_rule rule, winner $want_winner "* ]] ||
+            failexit "$n egen $egen: expected >= $majority votes, $want_rule rule and winner $want_winner"
+        let voters=voters+1
+    done
+    [[ $voters -ge 2 ]] || failexit "only $voters node(s) logged votes for egen $egen"
+}
+
+$CDB2SQL_EXE ${CDB2_OPTIONS} $DBNAME default "create table t1 (i int)" >/dev/null
+$CDB2SQL_EXE ${CDB2_OPTIONS} $DBNAME default "insert into t1 select * from generate_series(1, 100)" >/dev/null
+
+# Prod runs with elect_highest_committed_gen off: walk off -> mixed -> on, restarting a node on the way
+echo "== all off"
+on_all "put tunable elect_highest_committed_gen 0"
+swing; check_election trailer $SWING_MASTER
+
+echo "== restart a replicant while off"
+m=$(master)
+node=$(for n in $CLUSTER; do [[ $n != $m ]] && echo $n; done | head -1)
+kill_restart_node $node 1
+wait_for_cluster
+$CDB2SQL_EXE ${CDB2_OPTIONS} $DBNAME --host $node "put tunable elect_highest_committed_gen 0" >/dev/null || failexit "$node: put tunable"
+swing; check_election trailer $SWING_MASTER
+
+echo "== mixed: still one rule"
+first=$(echo $CLUSTER | awk '{print $1}')
+$CDB2SQL_EXE ${CDB2_OPTIONS} $DBNAME --host $first "put tunable elect_highest_committed_gen 1" >/dev/null
+swing; check_election trailer $SWING_MASTER
+swing; check_election trailer $SWING_MASTER
+
+echo "== all on"
+on_all "put tunable elect_highest_committed_gen 1"
+swing; check_election trailer $SWING_MASTER
+
+echo "== one node votes like an older build: everyone falls back"
+$CDB2SQL_EXE ${CDB2_OPTIONS} $DBNAME --host $first "put tunable elect_vote_trailer 0" >/dev/null
+swing; check_election legacy $SWING_MASTER
+on_all "put tunable elect_vote_trailer 1"
+
+echo "== trailers again"
+swing; check_election trailer $SWING_MASTER
+
+echo "Success"
