@@ -2592,9 +2592,9 @@ function test_gave_up_mastership_releases_names
     (( rc == 0 )) && $S3_SQL "drop table '${shard}'" >/dev/null 2>&1
 
     # whatever the outcome, '$shard' is no longer reserved: it may exist, but
-    # the create must not be refused as reserved or running (SC_CANT_SET_RUNNING, -99)
-    if (( rc != 0 )) && [[ "$out" == *"reserved by a pending distributed"* || "$out" == *"rc -99"* ||
-                           "$out" == *"already in progress on table"* ]]; then
+    # the create must not be refused as reserved (SC_CANT_SET_RUNNING, -99,
+    # whose message does not reach the client)
+    if (( rc != 0 )) && [[ "$out" == *"reserved by a pending distributed"* || "$out" == *"rc -99"* ]]; then
         fail_exit "test_gave_up_mastership_releases_names: ${QUATERNARY_DBNAME} master $old still refuses ${shard} after the 2pc drop was resolved: $out"
         return
     fi
