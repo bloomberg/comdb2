@@ -407,7 +407,6 @@ extern int gbl_disable_ckp;
 extern int gbl_abort_on_illegal_log_put;
 extern int gbl_sc_close_txn;
 extern int gbl_sc_current_version;
-extern int gbl_create_dba_user;
 extern int gbl_enforce_cluster_allow_list;
 extern int gbl_lock_dba_user;
 extern int gbl_dump_sql_on_repwait_sec;
