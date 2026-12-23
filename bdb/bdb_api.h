@@ -45,7 +45,6 @@
 #include <sqlresponse.pb-c.h>
 
 #define DEFAULT_DBA_USER "dba"
-#define DEFAULT_DBA_PASSWORD ""
 
 #define SIZEOF_SEQNUM (10 * sizeof(int))
 struct seqnum_t;
@@ -2406,7 +2405,6 @@ uint32_t bdb_tran_count_waiters(bdb_state_type *bdb_state, tran_type *tran);
 uint32_t bdb_tran_count_write_waiters(bdb_state_type *bdb_state, tran_type *tran);
 
 int bdb_user_exists(tran_type *tran, char *user);
-int bdb_create_dba_user(bdb_state_type *bdb_state);
 
 int bdb_check_user_tbl_access(bdb_state_type *bdb_state, char *user,
                               char *table, int access_type, int *bdberr);
