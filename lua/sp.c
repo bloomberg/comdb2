@@ -7147,6 +7147,13 @@ static int exec_procedure_int(struct sqlthdstate *thd,
     if ((rc = get_spname(clnt, spname, &end_ptr, err)) != 0)
         return rc;
 
+    /* A sys procedure gets a fresh VM, so nothing a user left in the old one
+     * can see the sys table (it is closed again in exec_procedure, and
+     * exec_trigger closes its VM when the trigger stops). Not done
+     * in setup_sp_int: UDFs called by the running procedure go through it. */
+    if (IS_SYS(spname))
+        close_sp(clnt);
+
     if ((rc = setup_sp_int(spname, thd, clnt, trigger, &new_vm, err)) != 0) return rc;
     SP sp = clnt->sp;
     Lua L = sp->lua;
@@ -7177,8 +7184,6 @@ static int exec_procedure_int(struct sqlthdstate *thd,
         update_tran_funcs(L, clnt);
     }
 
-    if (IS_SYS(spname)) init_sys_funcs(L);
-
     if (trigger)
         clnt->current_user.bypass_auth = 1;
 
@@ -7195,6 +7200,9 @@ static int exec_procedure_int(struct sqlthdstate *thd,
         (*err) = strdup("Read access denied for the stored procedure");
         return SQLITE_ACCESS;
     }
+
+    if (IS_SYS(spname))
+        init_sys_funcs(L);
 
     if (consumer)
         clnt->current_user.bypass_auth = 1;
@@ -7417,7 +7425,9 @@ int exec_procedure(struct sqlthdstate *thd, struct sqlclntstate *clnt, char **er
     setup_clnt_for_sp(clnt);
     int rc = exec_procedure_int(thd, clnt, err, 0);
     reset_clnt_after_sp(clnt, dohsql_disable, osql_max_trans);
-    if (clnt->sp) {
+    if (clnt->sp && IS_SYS(clnt->sp->spname)) {
+        close_sp(clnt);
+    } else if (clnt->sp) {
         reset_sp(clnt->sp);
     }
     return rc;

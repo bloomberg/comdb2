@@ -1,0 +1,17 @@
+set user user
+set password password
+create procedure sys_visible version 'v1' {
+local function main()
+    db:emit(type(rawget(_G, "sys")))
+end
+}
+$$
+set user user1
+set password password1
+exec procedure sys_visible()
+exec procedure sys.cmd.send('stat help')
+exec procedure sys_visible()
+set user user
+set password password
+exec procedure sys.cmd.send('stat help')
+exec procedure sys_visible()

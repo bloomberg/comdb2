@@ -1,0 +1,17 @@
+set user user
+set password password
+create procedure "sys.physrep.topology" version 'v1' {
+local function work()
+    db:sleepms(500)
+    return 0
+end
+local function main()
+    db:create_thread(work)
+    db:emit(1)
+end
+}
+$$
+exec procedure sys.physrep.topology()
+exec procedure sys.physrep.topology()
+drop procedure "sys.physrep.topology" version 'v1'
+select 1

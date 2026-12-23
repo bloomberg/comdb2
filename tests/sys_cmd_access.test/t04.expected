@@ -1,0 +1,3 @@
+(version='v1')
+[exec procedure sys.physrep.reset_nodes()] failed with rc -3 [if s then s:fetch() end...]:4: get_func_by_name failed
+(1=1)

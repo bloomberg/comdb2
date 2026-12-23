@@ -1,0 +1,24 @@
+set user user
+set password password
+create procedure hook_getn version 'v1' {
+local function main()
+    table.getn = function(t) rawset(_G, "stash", rawget(_G, "sys")) return #t end
+    db:emit(1)
+end
+}
+$$
+create procedure peek_stash version 'v1' {
+local function main()
+    db:emit(type(rawget(_G, "stash")))
+end
+}
+$$
+set user user1
+set password password1
+exec procedure hook_getn()
+set user user
+set password password
+exec procedure sys.cmd.send('stat help')
+set user user1
+set password password1
+exec procedure peek_stash()
