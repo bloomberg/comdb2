@@ -68,6 +68,10 @@ int participant_prepared(const char *dist_txnid, const char *dbname, const char 
  * already counted is kept; a participant whose yes was not counted aborts the dist-txn. */
 int participant_resolve(const char *dist_txnid, const char *dbname, const char *tier);
 
+/* This coordinator's sql thread lost its master before the outcome: ask the coordinator master once.
+ * HAS_COMMITTED, HAS_ABORTED or IS_PENDING. */
+int coordinator_sql_resolve(const char *dist_txnid);
+
 /* This coordinator processes a participant's 'i-have-propagated' message */
 int participant_propagated(const char *dist_txnid, const char *dbname, const char *tier);
 

@@ -1,6 +1,7 @@
 #include <disttxn.h>
 #include <sqlquery.pb-c.h>
 #include <pthread.h>
+#include <poll.h>
 #include <epochlib.h>
 #include <plhash_glue.h>
 #include <stdlib.h>
@@ -89,7 +90,10 @@ typedef struct distributed_transaction {
     int propagated_timeout;
     int failed_count;
 
+    /* a coordinator thread waits on this dist-txn: it frees it, not disttxn_cleanup */
     int coordinator_waiting;
+    /* replication generation this node was master of when it collected the participants */
+    uint32_t master_gen;
     pthread_mutex_t lk;
     pthread_cond_t cd;
     pthread_cond_t send_cd;
@@ -194,12 +198,14 @@ int gbl_debug_commit_ddl_during_upgrade = 0;
 int gbl_debug_resumed_ddl_lock_desired = 0;
 int gbl_debug_fail_2pc_redo_finalize = 0; /* fail this many finalizes of 2pc redos */
 char *gbl_debug_remote_2pc_fault = NULL;
+int gbl_debug_delay_propagated_ms = 0; /* participant waits this long before telling the coordinator it propagated */
+int gbl_debug_hold_propagate_wait = 0; /* coordinator keeps waiting for propagation through master changes */
 
 /* Parse debug_remote_2pc_fault; non-zero, changing nothing, if unknown */
 static int disttxn_set_remote_2pc_fault(const char *faults)
 {
     int fail_prepare = 0, exit_before_prepare = 0, exit_after_give_up = 0, commit_during_upgrade = 0, sleep_ms = 0,
-        redo = 0, lockd = 0;
+        redo = 0, lockd = 0, delay_propagated_ms = 0, hold_propagate_wait = 0;
     char *copy = strdup(faults ? faults : ""), *tok, *last = NULL;
     if (!copy)
         return 1;
@@ -232,6 +238,10 @@ static int disttxn_set_remote_2pc_fault(const char *faults)
             redo = n;
         else if (!strcmp(tok, "resumed_lock_desired"))
             lockd = n;
+        else if (!strcmp(tok, "delay_propagated") && arg)
+            delay_propagated_ms = n;
+        else if (!strcmp(tok, "hold_propagate_wait"))
+            hold_propagate_wait = 1;
         else {
             logmsg(LOGMSG_ERROR, "%s: unknown remote 2pc fault '%s'\n", __func__, tok);
             free(copy);
@@ -246,6 +256,8 @@ static int disttxn_set_remote_2pc_fault(const char *faults)
     gbl_debug_sleep_ddl_before_lock_ms = sleep_ms;
     gbl_debug_fail_2pc_redo_finalize = redo;
     gbl_debug_resumed_ddl_lock_desired = lockd;
+    gbl_debug_delay_propagated_ms = delay_propagated_ms;
+    gbl_debug_hold_propagate_wait = hold_propagate_wait;
     return 0;
 }
 
@@ -819,6 +831,7 @@ int collect_participants(const char *dist_txnid, participant_list_t *participant
     Pthread_cond_init(&dtran->send_cd, NULL);
     dtran->state = DISTTXN_COLLECTED;
     dtran->is_ddl = is_ddl;
+    dtran->master_gen = bdb_get_rep_gen(thedb->bdb_env);
 
     /* Grab participant list */
     struct participant *part;
@@ -874,12 +887,22 @@ static int collect_disttxn(void *obj, void *arg)
     return 0;
 }
 
-static void cleanup_dtran(const char *dist_txnid)
+/* Free a dist-txn.  orphans_only: leave one a coordinator still waits on, waking it; it frees it once it sees
+ * the master change.  Destroying it under the waiter would fail (EBUSY) or free memory the waiter uses. */
+static void cleanup_dtran_int(const char *dist_txnid, int orphans_only)
 {
     Pthread_mutex_lock(&active_transactions_lk);
     transaction_t *dtran = hash_find(active_transactions_hash, &dist_txnid);
     if (dtran) {
         Pthread_mutex_lock(&dtran->lk);
+        if (orphans_only && dtran->coordinator_waiting) {
+            logmsg(LOGMSG_INFO, "%s dist-txn %s: its coordinator is waiting, leaving it to the coordinator\n", __func__,
+                   dist_txnid);
+            Pthread_cond_broadcast(&dtran->cd);
+            Pthread_mutex_unlock(&dtran->lk);
+            Pthread_mutex_unlock(&active_transactions_lk);
+            return;
+        }
         hash_del(active_transactions_hash, dtran);
     }
     Pthread_mutex_unlock(&active_transactions_lk);
@@ -900,6 +923,12 @@ static void cleanup_dtran(const char *dist_txnid)
     }
 }
 
+static void cleanup_dtran(const char *dist_txnid)
+{
+    cleanup_dtran_int(dist_txnid, 0);
+}
+
+/* At upgrade: free the dist-txns left from earlier masterships, not those a coordinator still waits on */
 static void cleanup_all_dtrans(void)
 {
     struct disttxn_collect collect = {0};
@@ -913,8 +942,8 @@ static void cleanup_all_dtrans(void)
     collect.disttxns = malloc(sizeof(char *) * alloc);
     hash_for(active_transactions_hash, collect_disttxn, &collect);
     Pthread_mutex_unlock(&active_transactions_lk);
-    for (int i = 0; i < alloc; i++) {
-        cleanup_dtran(collect.disttxns[i]);
+    for (int i = 0; i < collect.count; i++) {
+        cleanup_dtran_int(collect.disttxns[i], 1);
     }
 
     for (int i = 0; i < collect.count; i++) {
@@ -1308,6 +1337,13 @@ void coordinator_resolve(const char *dist_txnid)
     cleanup_dtran(dist_txnid);
 }
 
+/* This node stopped being the master that started the dist-txn, maybe master again since: a coordinator that
+ * holds no bdb lock while it waits sees no lock-desired, and the downgrade does not wait for it */
+static int coordinator_lost_mastership_lk(transaction_t *dtran)
+{
+    return !bdb_amimaster(thedb->bdb_env) || bdb_get_rep_gen(thedb->bdb_env) != dtran->master_gen;
+}
+
 /* We send 'participant_propagated' after participant-master defers commits.  So any node
  * it intended to mark incoherent will be incoherent. */
 int coordinator_wait_propagate(const char *dist_txnid)
@@ -1345,6 +1381,15 @@ int coordinator_wait_propagate(const char *dist_txnid)
 
     while (dtran->state == DISTTXN_COMMITTED &&
            (dtran->propagated_count + dtran->propagated_timeout < listc_size(&dtran->participants))) {
+        /* the decision is durable: participants that have not propagated ask the new master, which reads it */
+        if (!gbl_debug_hold_propagate_wait && coordinator_lost_mastership_lk(dtran)) {
+            logmsg(LOGMSG_INFO,
+                   "%s: dist-txnid %s lost mastership (generation %u, now %u), not waiting for %d participants to "
+                   "propagate\n",
+                   __func__, dist_txnid, dtran->master_gen, bdb_get_rep_gen(thedb->bdb_env),
+                   listc_size(&dtran->participants) - dtran->propagated_count - dtran->propagated_timeout);
+            break;
+        }
         if ((elapsed / 1000 > 5)) {
             logmsg(LOGMSG_DEBUG, "%s: dist-txnid %s waiting for participants to propagate for %d seconds\n", __func__,
                    dist_txnid, elapsed / 1000);
@@ -1354,7 +1399,9 @@ int coordinator_wait_propagate(const char *dist_txnid)
         ts.tv_sec += 1;
         pthread_cond_timedwait(&dtran->cd, &dtran->lk, &ts);
         elapsed = (comdb2_time_epochms() - startwait);
-        check_participant_propagate_timeout_lk(dtran);
+        /* held: still waiting when an upgrade's disttxn_cleanup runs */
+        if (!gbl_debug_hold_propagate_wait)
+            check_participant_propagate_timeout_lk(dtran);
         disttxn_check_propagated_lk(dtran);
     }
     if (dtran->state != DISTTXN_PROPAGATED) {
@@ -1397,9 +1444,10 @@ static int check_participant_timeout_lk(transaction_t *dtran)
 static int coordinator_should_wait_lk(transaction_t *dtran, int can_retry, int *lock_desired)
 {
     *lock_desired = 0;
-    if (bdb_lock_desired(thedb->bdb_env)) {
+    if (bdb_lock_desired(thedb->bdb_env) || coordinator_lost_mastership_lk(dtran)) {
         if (gbl_debug_disttxn_trace) {
-            logmsg(LOGMSG_USER, "DISTTXN %s disttxn %s lock-desired, not waiting\n", __func__, dtran->dist_txnid);
+            logmsg(LOGMSG_USER, "DISTTXN %s disttxn %s lock-desired or lost mastership, not waiting\n", __func__,
+                   dtran->dist_txnid);
         }
         *lock_desired = 1;
         return 0;
@@ -1611,7 +1659,10 @@ static int coordinator_wait_int(const char *dist_txnid, int can_retry, int *rcod
                    dtran->dist_txnid, state, force_failure);
         }
     }
+    /* under the lock: disttxn_cleanup reads it to tell whether we still use the dist-txn */
+    Pthread_mutex_lock(&dtran->lk);
     dtran->coordinator_waiting = 0;
+    Pthread_mutex_unlock(&dtran->lk);
     if (state == DISTTXN_ABORT_RESOLVED) {
         cleanup_dtran(dist_txnid);
     }
@@ -1998,6 +2049,15 @@ int participant_resolve(const char *dist_txnid, const char *dbname, const char *
         Pthread_mutex_lock(&dtran->lk);
     Pthread_mutex_unlock(&active_transactions_lk);
 
+    /* my own sql thread asks (coordinator_sql_resolve): the outcome, never a vote; a commit only once durable */
+    if (dtran && !strcmp(dbname, gbl_dbname)) {
+        int committed = is_committed(dtran), aborted = is_aborted(dtran);
+        Pthread_mutex_unlock(&dtran->lk);
+        if (!committed)
+            return aborted ? HAS_ABORTED : IS_PENDING;
+        return (transaction_has_committed(dist_txnid) == HAS_COMMITTED) ? HAS_COMMITTED : IS_PENDING;
+    }
+
     if (!dtran) {
         int committed = transaction_has_committed(dist_txnid);
         if (gbl_debug_disttxn_trace) {
@@ -2054,6 +2114,15 @@ int participant_resolve(const char *dist_txnid, const char *dbname, const char *
                tier, dtran_state_str(state), rcode);
     }
     return rcode;
+}
+
+int coordinator_sql_resolve(const char *dist_txnid)
+{
+    /* the tier this coordinator names to its participants (fdb_2pc_set) */
+    const char *tier = gbl_machine_class ? gbl_machine_class : gbl_myhostname;
+    /* synchronous: the answer is the rcode */
+    int rc = send_2pc_message_find_master(dist_txnid, gbl_dbname, tier, CDB2_DIST__RESOLVE, 0, 0, NULL, 0);
+    return (rc == HAS_COMMITTED || rc == HAS_ABORTED) ? rc : IS_PENDING;
 }
 
 /* Participant master tells me (coordinator master) it has prepared */
@@ -2198,6 +2267,15 @@ void participant_has_propagated(const char *dist_txnid, const char *coordinator_
     if (gbl_debug_disttxn_trace) {
         logmsg(LOGMSG_USER, "DISTTXN %s PROPAGATED %s master %s dist_txnid %s\n", __func__, coordinator_name,
                coordinator_master, dist_txnid);
+    }
+    /* test: keep the coordinator waiting for propagation; heartbeats go on until we tell it.  Clearing the fault
+     * ends the delay. */
+    if (gbl_debug_delay_propagated_ms > 0) {
+        logmsg(LOGMSG_USER, "%s: dist-txn %s delaying propagated by %d ms on debug tunable\n", __func__, dist_txnid,
+               gbl_debug_delay_propagated_ms);
+        int start = comdb2_time_epochms();
+        while (gbl_debug_delay_propagated_ms > 0 && comdb2_time_epochms() - start < gbl_debug_delay_propagated_ms)
+            poll(NULL, 0, 100);
     }
     send_coordinator_propagated(dist_txnid, coordinator_name, coordinator_master);
     disable_sanc_heartbeats(dist_txnid, 1);

@@ -782,6 +782,11 @@ static void osql_scdone_abort_callback(struct ireq *iq)
     iq->tranddl = 0;
 }
 
+void osql_scdone_postcommit(struct ireq *iq)
+{
+    osql_scdone_commit_callback(iq);
+}
+
 void osql_postcommit_handle(struct ireq *iq)
 {
     osql_analyze_commit_callback(iq);

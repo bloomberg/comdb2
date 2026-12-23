@@ -85,6 +85,8 @@ int osql_checkboard_master_changed(void *obj, void *arg);
 int selectv_range_commit(struct sqlclntstate *clnt);
 
 void osql_postcommit_handle(struct ireq *iq);
+/* the schema change part of osql_postcommit_handle */
+void osql_scdone_postcommit(struct ireq *iq);
 void osql_postabort_handle(struct ireq *iq);
 
 int osql_is_index_reorder_on(int osql_flags);
