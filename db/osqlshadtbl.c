@@ -65,6 +65,7 @@ typedef struct index_key {
 typedef struct rec_flags {
     unsigned long long seq;
     int flags;
+    uint64_t check_bits; /* clnt->check_bits when the row was saved */
 } rec_flags_t;
 
 extern int gbl_osql_send_fingerprint;
@@ -909,6 +910,7 @@ static int save_rec_flags(struct sqlclntstate *clnt, shad_tbl_t *tbl,
 
     rec_flags->seq = seq;
     rec_flags->flags = flags;
+    rec_flags->check_bits = clnt->check_bits;
     hash_add(h, rec_flags);
 
     return 0;
@@ -929,6 +931,29 @@ static int get_rec_flags(struct sqlclntstate *clnt, shad_tbl_t *tbl,
     if (rec_flags)
         return rec_flags->flags;
 
+    return 0;
+}
+
+/* Send the CHECK constraints this row passes, saved with its flags. A row updated after it was inserted in this
+ * transaction may have them saved as an update's; it goes out as an insert without them, and the master checks it.
+ * Not when the ops are reordered, see osql_send_checks_logic(). */
+static int process_local_shadtbl_checks(struct sqlclntstate *clnt, shad_tbl_t *tbl, unsigned long long seq, int ins)
+{
+    osqlstate_t *osql = &clnt->osql;
+    if (osql->is_reorder_on)
+        return 0;
+    rec_flags_t tmp = {.seq = seq};
+    rec_flags_t *rec_flags = hash_find(ins ? tbl->ins_rec_hash : tbl->upd_rec_hash, &tmp);
+    if (rec_flags == NULL || rec_flags->check_bits == 0)
+        return 0;
+    int rc = osql_send_checks(osql->target_host, osql->rqid, osql->uuid, rec_flags->check_bits,
+                              tran2netrpl(clnt->dbtran.mode));
+    if (rc) {
+        logmsg(LOGMSG_ERROR, "%s: error writing checks to master rc %d\n", __func__, rc);
+        return SQLITE_INTERNAL;
+    }
+    osql->replicant_numops++;
+    DEBUG_PRINT_NUMOPS();
     return 0;
 }
 
@@ -2139,6 +2164,10 @@ static int process_local_shadtbl_add(struct sqlclntstate *clnt, shad_tbl_t *tbl,
             break;
         }
 
+        rc = process_local_shadtbl_checks(clnt, tbl, key, 1);
+        if (rc)
+            break;
+
         rc = process_local_shadtbl_qblob(clnt, tbl, NULL, bdberr, key, data);
         if (rc) {
             break;
@@ -2270,6 +2299,10 @@ static int process_local_shadtbl_upd(struct sqlclntstate *clnt, shad_tbl_t *tbl,
             return SQLITE_INTERNAL;
         /* indexes to add */
         rc = process_local_shadtbl_index(clnt, tbl, bdberr, seq, 0);
+        if (rc)
+            return SQLITE_INTERNAL;
+
+        rc = process_local_shadtbl_checks(clnt, tbl, seq, 0);
         if (rc)
             return SQLITE_INTERNAL;
 

@@ -21,7 +21,7 @@ function create_tables
 {
     # check-constraints table
     $CDB2SQL_EXE $CDB2_OPTIONS $DBNAME default "create table if not exists c(a int, grade varchar(2), constraint valid_grade_check CHECK(LOWER(grade) IN ('a', 'b', 'c', 'd', 'f')))"
-    # partial-index table
+    # check-constraints table whose CHECK calls no function
     $CDB2SQL_EXE $CDB2_OPTIONS $DBNAME default "create table if not exists p(a int, constraint 'a_range' check (a >= 0 and a <= 100))"
     $CDB2SQL_EXE $CDB2_OPTIONS $DBNAME default "select * from comdb2_tables"
 }

@@ -1,0 +1,226 @@
+#!/usr/bin/env bash
+bash -n "$0" || exit 1
+
+# The same writes, sent from a replica, must give the same results whether the replica tells the master which CHECK
+# constraints each row passes (check_constraints_on_replica) or not, and in every isolation level.
+dbname=$1
+SQL="$CDB2SQL_EXE $CDB2_OPTIONS $dbname"
+master=$($SQL default --tabs "select host from comdb2_cluster where is_master='Y'")
+replica=$master
+for n in $CLUSTER; do
+    if [[ $n != "$master" ]]; then replica=$n; break; fi
+done
+
+set_all() {
+    for n in ${CLUSTER:-$master}; do
+        $SQL --host $n "exec procedure sys.cmd.send('$1')" > /dev/null || exit 1
+    done
+}
+skipped() {
+    $SQL --host $master --tabs "select value from comdb2_metrics where name = 'check_constraints_skipped'"
+}
+run_cases() { # $1 = output file, $2 = isolation level or empty
+    (if [[ -n $2 ]]; then echo "SET TRANSACTION $2"; fi; cat cases.sql) |
+        $SQL -s --host $replica - > $1 2>&1
+}
+failed=0
+fail() { echo "FAIL: $*"; failed=1; }
+
+# off: the master runs every CHECK, as before
+run_cases off.out
+diff cases.expected off.out || fail "off: unexpected results"
+
+# on: the master skips the CHECKs the replica says the row passes
+set_all "check_constraints_on_replica 1"
+set_all "check_constraints_master_recheck 0"
+s0=$(skipped)
+run_cases on.out
+s1=$(skipped)
+(( s1 > s0 )) || fail "master skipped no CHECKs ($s0 -> $s1)"
+diff off.out on.out || fail "results differ with check_constraints_on_replica"
+
+# recheck mode: the master still runs every CHECK
+set_all "check_constraints_master_recheck 1"
+run_cases recheck.out
+s2=$(skipped)
+(( s2 == s1 )) || fail "recheck mode skipped CHECKs ($s1 -> $s2)"
+diff off.out recheck.out || fail "results differ in recheck mode"
+set_all "check_constraints_on_replica 0"
+
+for level in "SNAPSHOT ISOLATION" "SERIALIZABLE"; do
+    run_cases off_snap.out "$level"
+    set_all "check_constraints_on_replica 1"
+    set_all "check_constraints_master_recheck 0"
+    s3=$(skipped)
+    run_cases on_snap.out "$level"
+    s4=$(skipped)
+    set_all "check_constraints_on_replica 0"
+    (( s4 > s3 )) || fail "$level: master skipped no CHECKs ($s3 -> $s4)"
+    diff off_snap.out on_snap.out || fail "$level: results differ with check_constraints_on_replica"
+done
+
+# a CHECK whose result can differ between replica and master is always run on the master: of the CHECKs below,
+# the master may skip only the one that calls no function (now() is registered as deterministic, so it must be
+# caught too)
+set_all "check_constraints_on_replica 1"
+set_all "check_constraints_master_recheck 0"
+$SQL --host $replica "CREATE TABLE nd(i INT, CONSTRAINT d CHECK (i > 0), CONSTRAINT r CHECK (random() IS NOT NULL), CONSTRAINT n CHECK (now() IS NOT NULL), CONSTRAINT g CHECK (guid() IS NOT NULL), CONSTRAINT h CHECK (comdb2_host() IS NOT NULL))" > /dev/null || fail "create nd"
+s5=$(skipped)
+for i in $(seq 50); do echo "INSERT INTO nd VALUES($i)"; done | $SQL -s --host $replica - > /dev/null || fail "nd inserts"
+s6=$(skipped)
+(( s6 - s5 == 50 )) || fail "non-deterministic CHECKs: master skipped $((s6 - s5)) CHECKs for 50 rows, expected 50"
+$SQL --host $replica "DROP TABLE nd" > /dev/null
+
+# a CHECK that calls only built-ins whose result depends on their arguments alone may be skipped on the master
+$SQL --host $replica "CREATE TABLE fa(i INT, s VARCHAR(10), CONSTRAINT l CHECK (lower(s) = s), CONSTRAINT a CHECK (abs(i) < 1000), CONSTRAINT n CHECK (length(s) < 10))" > /dev/null || fail "create fa"
+s5=$(skipped)
+for i in $(seq 50); do echo "INSERT INTO fa VALUES($i, 'x$i')"; done | $SQL -s --host $replica - > /dev/null || fail "fa inserts"
+s6=$(skipped)
+(( s6 - s5 == 150 )) || fail "input-only built-ins: master skipped $((s6 - s5)) CHECKs for 50 rows, expected 150"
+$SQL --host $replica "DROP TABLE fa" > /dev/null
+
+# a master with check_constraints_on_replica off runs every CHECK, whatever the replica sends
+if [[ $replica != "$master" ]]; then
+    $SQL --host $master "exec procedure sys.cmd.send('check_constraints_on_replica 0')" > /dev/null || fail "master off"
+    s7=$(skipped)
+    run_cases master_off.out
+    s8=$(skipped)
+    (( s8 == s7 )) || fail "master with check_constraints_on_replica off skipped CHECKs ($s7 -> $s8)"
+    diff off.out master_off.out || fail "results differ with check_constraints_on_replica off on the master"
+    $SQL --host $master "exec procedure sys.cmd.send('check_constraints_on_replica 1')" > /dev/null
+fi
+
+# reordered socksql: two updates of one row in a transaction; the second row's CHECKs must not go with the first
+reorder_case() { # $1 = output file
+    $SQL --host $replica "CREATE TABLE ro(i INT, CONSTRAINT c1 CHECK (i < 10))" > /dev/null || fail "create ro"
+    $SQL --host $replica "INSERT INTO ro VALUES(1)" > /dev/null || fail "insert ro"
+    printf 'SET TRANSACTION BLOCKSQL\nBEGIN\nUPDATE ro SET i = 20\nUPDATE ro SET i = 5\nCOMMIT\nSELECT * FROM ro\n' |
+        $SQL -s --host $replica - > $1 2>&1
+    $SQL --host $replica "DROP TABLE ro" > /dev/null
+}
+set_all "check_constraints_on_replica 0"
+set_all "reorder_socksql_no_deadlock 1"
+reorder_case reorder_off.out
+set_all "check_constraints_on_replica 1"
+s9=$(skipped)
+reorder_case reorder.out
+s10=$(skipped)
+(( s10 == s9 )) || fail "reorder: master skipped a CHECK the replica did not run on that row ($s9 -> $s10)"
+diff reorder_off.out reorder.out || fail "reorder: results differ with check_constraints_on_replica"
+set_all "reorder_socksql_no_deadlock 0"
+set_all "check_constraints_on_replica 0"
+
+# a CHECK that calls now() sees the time of each write, not the time its kept statement was prepared: each row
+# holds the time it was written, so a frozen clock rejects every row after the first on that thread (more rows
+# than write threads, so threads are reused)
+$SQL --host $master "CREATE TABLE tn(t DATETIME, CONSTRAINT c CHECK (t <= now()))" > /dev/null || fail "create tn"
+for inline in 1 0; do
+    set_all "check_constraints_inline $inline"
+    for i in $(seq 12); do
+        $SQL --host $master "INSERT INTO tn VALUES(now())" > /dev/null ||
+            { fail "now() CHECK, check_constraints_inline $inline: insert $i failed"; break; }
+        sleep 1
+    done
+done
+set_all "check_constraints_inline 1"
+$SQL --host $master "DROP TABLE tn" > /dev/null
+
+# every master writer thread that ran a CHECK inline frees its handle when it retires (thd_linger, 5s, idle)
+if [[ $replica != "$master" ]]; then
+    sqlite_allocs() { $SQL --host $master --tabs "SELECT COUNT(*) FROM comdb2_memstats WHERE name = 'SQLITE'"; }
+    $SQL --host $master "CREATE TABLE wt(i INT, CONSTRAINT c1 CHECK (i < 10))" > /dev/null || fail "create wt"
+    sleep 8
+    a0=$(sqlite_allocs)
+    for w in 1 2 3 4 5 6 7 8; do
+        for i in $(seq 30); do echo "INSERT INTO wt VALUES($(( i % 2 ? 1 : 20 )))"; done |
+            $SQL -s --host $replica - > out.wt$w 2>&1 &
+    done
+    wait
+    a1=$(sqlite_allocs)
+    sleep 12
+    a2=$(sqlite_allocs)
+    echo "writer threads: SQLITE allocators $a0 before, $a1 right after the writes, $a2 after they retire"
+    (( a1 > a0 )) || fail "writer threads: no new SQLITE allocator while they ran CHECKs ($a0 -> $a1), so a leak would not show"
+    (( a2 - a0 <= 1 )) || fail "writer threads: $((a2 - a0)) SQLITE allocators left after they retired ($a0 -> $a1 -> $a2)"
+    $SQL --host $master "DROP TABLE wt" > /dev/null
+fi
+
+# a CHECK that calls sleep() ticks the inline handle's client (sql_tick), which has no cursor transaction; with random
+# lock release on, the writer thread must not release or assert on locks it does not hold
+$SQL --host $master "CREATE TABLE sl(i INT, CONSTRAINT c1 CHECK (sleep(1) >= 0 AND i < 10))" > /dev/null || fail "create sl"
+set_all "random_lock_release_interval 1"
+for n in $master $replica; do
+    t0=$(date +%s)
+    $SQL --host $n "INSERT INTO sl VALUES(1)" > /dev/null 2>&1 || fail "sleep CHECK on $n: good row failed"
+    out=$($SQL --host $n "INSERT INTO sl VALUES(20)" 2>&1) && fail "sleep CHECK on $n: bad row stored"
+    grep -q "CHECK constraint failed for 'c1'" <<< "$out" || fail "sleep CHECK on $n: unexpected error: $out"
+    t1=$(date +%s)
+    (( t1 - t0 >= 2 )) || fail "sleep CHECK on $n: 2 rows took $((t1 - t0))s, so sleep() did not run"
+done
+set_all "random_lock_release_interval 0"
+for n in ${CLUSTER:-$master}; do
+    $SQL --host $n "SELECT 1" > /dev/null || fail "sleep CHECK: $n is down"
+done
+$SQL --host $master "DROP TABLE sl" > /dev/null
+
+# a default-level transaction cut by a master swing is resent from its shadow tables to the new master
+# (osql_sock_restart); with reordered socksql the resend sends no CHECK bits, as the direct send does not
+if [[ $replica != "$master" ]]; then
+    cur_master() { $SQL --host $replica --tabs "select host from comdb2_cluster where is_master='Y'" 2>/dev/null; }
+    $SQL --host $master "CREATE TABLE sw(k INT, i INT, CONSTRAINT c1 CHECK (i < 10), CONSTRAINT c2 CHECK (i > -100))" > /dev/null ||
+        fail "create sw"
+    swing_case() { # $1 = label, $2 = reorder, $3 = check_constraints_on_replica, $4 = sql before the swing, $5 = after
+                   # sets delta = CHECKs the new master skipped for the transaction
+        local out=swing.$1.out old new pid j s0 s1
+        set_all "reorder_socksql_no_deadlock $2"
+        set_all "check_constraints_on_replica $3"
+        set_all "check_constraints_master_recheck 0"
+        $SQL --host $replica "DELETE FROM sw" > /dev/null
+        $SQL --host $replica "INSERT INTO sw VALUES(1, 1)" > /dev/null
+        rm -f swing.fifo; mkfifo swing.fifo
+        $SQL -s --host $replica - < swing.fifo > $out 2>&1 &
+        pid=$!
+        exec 7> swing.fifo
+        printf 'BEGIN\n%s\nSELECT %s\n' "$4" "'swing_ready'" >&7
+        for j in $(seq 1 300); do grep -q swing_ready $out && break; sleep 0.1; done
+        grep -q swing_ready $out || fail "swing $1: transaction never got ready: $(cat $out)"
+        old=$(cur_master)
+        new=""
+        for j in $(seq 1 60); do
+            (( j % 20 == 1 )) && $SQL --host $old "exec procedure sys.cmd.send('downgrade')" > /dev/null 2>&1
+            sleep 1
+            new=$(cur_master)
+            [[ -n $new && $new != "$old" ]] && $SQL --host $new "select 1" > /dev/null 2>&1 && break
+            new=""
+        done
+        [[ -n $new ]] || { fail "swing $1: master $old did not change"; new=$old; }
+        master=$new
+        s0=$(skipped)
+        printf '%s\nCOMMIT\nSELECT * FROM sw ORDER BY k\n' "$5" >&7
+        exec 7>&-
+        wait $pid
+        s1=$(skipped)
+        delta=$((s1 - s0))
+        echo "swing $1: master $old -> $new, CHECKs skipped $delta: $(tr '\n' ' ' < $out)"
+    }
+    # control, no reorder: the resent row and the row sent after the swing both carry their CHECKs
+    swing_case insert_noreorder 0 1 "INSERT INTO sw VALUES(2, 2)" "INSERT INTO sw VALUES(3, 3)"
+    grep -q '(k=2, i=2)' swing.insert_noreorder.out || fail "swing insert_noreorder: the row from before the swing was not resent"
+    (( delta == 4 )) || fail "swing insert_noreorder: new master skipped $delta CHECKs, expected 4 (2 resent + 2 sent)"
+    swing_case insert_reorder 1 1 "INSERT INTO sw VALUES(2, 2)" "INSERT INTO sw VALUES(3, 3)"
+    grep -q '(k=2, i=2)' swing.insert_reorder.out || fail "swing insert_reorder: the row from before the swing was not resent"
+    (( delta == 0 )) || fail "swing insert_reorder: new master skipped $delta CHECKs with reorder on, expected 0"
+    # one row updated twice: the resend sends two UPDRECs for one genid
+    upd=$'UPDATE sw SET i = 50 WHERE k = 1\nUPDATE sw SET i = 5 WHERE k = 1'
+    swing_case update_twice_off 1 0 "$upd" "INSERT INTO sw VALUES(3, 3)"
+    swing_case update_twice_on 1 1 "$upd" "INSERT INTO sw VALUES(3, 3)"
+    (( delta == 0 )) || fail "swing update_twice_on: new master skipped $delta CHECKs with reorder on, expected 0"
+    diff swing.update_twice_off.out swing.update_twice_on.out ||
+        fail "swing update_twice: results differ with check_constraints_on_replica"
+    rm -f swing.fifo
+    set_all "reorder_socksql_no_deadlock 0"
+    set_all "check_constraints_on_replica 0"
+fi
+
+(( failed == 0 )) || exit 1
+echo "Testcase passed."

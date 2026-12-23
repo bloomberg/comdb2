@@ -1722,6 +1722,19 @@ osqlcomm_usedb_rpl_uuid_type_get(osql_usedb_rpl_uuid_t *p_osql_usedb_uuid_rpl,
     return p_buf;
 }
 
+/* OSQL_CHECKS: bit i set = the next row op's row passes CHECK constraint i (see check_constraints_replica_bits()) */
+typedef struct osql_checks {
+    uint64_t bits;
+} osql_checks_t;
+
+enum { OSQLCOMM_CHECKS_TYPE_LEN = 8 };
+
+BB_COMPILE_TIME_ASSERT(osqlcomm_checks_type_len, sizeof(osql_checks_t) == OSQLCOMM_CHECKS_TYPE_LEN);
+
+enum { OSQLCOMM_CHECKS_RPL_TYPE_LEN = OSQLCOMM_RPL_TYPE_LEN + OSQLCOMM_CHECKS_TYPE_LEN };
+
+enum { OSQLCOMM_CHECKS_RPL_UUID_TYPE_LEN = OSQLCOMM_UUID_RPL_TYPE_LEN + OSQLCOMM_CHECKS_TYPE_LEN };
+
 typedef struct osql_fingerprint {
     unsigned char fingerprint[FINGERPRINTSZ]; /* MD5 of normalized SQL */
 } osql_fingerprint_t;
@@ -3991,6 +4004,7 @@ int osql_comm_is_done(osql_sess_t *sess, int type, char *rpl, int rpllen,
     case OSQL_INSIDX:
     case OSQL_DELIDX:
     case OSQL_QBLOB:
+    case OSQL_CHECKS:
     case OSQL_STARTGEN:
     /* Diagnostic only: must not mark the session delayed, or every insert
      * loses the no-constraints fast path in osql_process_packet. */
@@ -4471,6 +4485,44 @@ int osql_send_usedb(const char *host, unsigned long long rqid, uuid_t uuid,
         usleep(1000 * d_ms);
     }
 
+    return rc;
+}
+
+/**
+ * Send OSQL_CHECKS op: which CHECK constraints the next row op's row passes.
+ */
+int osql_send_checks(const char *host, unsigned long long rqid, uuid_t uuid, uint64_t bits, int type)
+{
+    uint8_t buf[OSQLCOMM_CHECKS_RPL_UUID_TYPE_LEN > OSQLCOMM_CHECKS_RPL_TYPE_LEN ? OSQLCOMM_CHECKS_RPL_UUID_TYPE_LEN
+                                                                                 : OSQLCOMM_CHECKS_RPL_TYPE_LEN];
+    uint8_t *p_buf = buf;
+    int msglen;
+
+    if (check_master(host))
+        return OSQL_SEND_ERROR_WRONGMASTER;
+
+    if (rqid == OSQL_RQID_USE_UUID) {
+        osql_uuid_rpl_t hd = {0};
+        hd.type = OSQL_CHECKS;
+        comdb2uuidcpy(hd.uuid, uuid);
+        msglen = OSQLCOMM_CHECKS_RPL_UUID_TYPE_LEN;
+        p_buf = osqlcomm_uuid_rpl_type_put(&hd, p_buf, buf + msglen);
+        type = osql_net_type_to_net_uuid_type(type);
+    } else {
+        osql_rpl_t hd = {0};
+        hd.type = OSQL_CHECKS;
+        hd.sid = rqid;
+        msglen = OSQLCOMM_CHECKS_RPL_TYPE_LEN;
+        p_buf = osqlcomm_rpl_type_put(&hd, p_buf, buf + msglen);
+    }
+    if (!p_buf || !buf_put(&bits, sizeof(bits), p_buf, buf + msglen)) {
+        logmsg(LOGMSG_ERROR, "%s: failed to pack OSQL_CHECKS\n", __func__);
+        return -1;
+    }
+
+    int rc = offload_net_send(host, type, &buf, msglen, 0, NULL, 0);
+    if (rc)
+        logmsg(LOGMSG_ERROR, "%s offload_net_send returns rc=%d\n", __func__, rc);
     return rc;
 }
 
@@ -8663,6 +8715,12 @@ done_delete:
                    comdb2uuidstr(uuid, us), dt.start_gen, cur_gen);
             return ERR_VERIFY;
         }
+    } break;
+
+    case OSQL_CHECKS: {
+        if (p_buf + sizeof(osql_checks_t) > p_msg_end)
+            goto badmsg;
+        buf_get(&iq->check_bits, sizeof(iq->check_bits), p_buf, p_msg_end);
     } break;
 
     case OSQL_FINGERPRINT: {

@@ -4679,6 +4679,8 @@ void backend_cmd(struct dbenv *dbenv, char *line, int lline, int st)
 
 void backend_thread_event(struct dbenv *dbenv, int event)
 {
+    if (event == COMDB2_THR_EVENT_DONE)
+        verify_inline_thread_done();
     bdb_thread_event(dbenv->bdb_env, event);
 }
 

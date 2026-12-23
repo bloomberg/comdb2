@@ -10279,6 +10279,16 @@ int sqlite3BtreeInsert(
                 goto done;
             }
         }
+        /* ondisk_buf now holds the row whether it came in SQLite format or already converted (pData == NULL) */
+        int denied = 0;
+        clnt->check_bits = 0;
+        if (likely(pCur->cursor_class != CURSORCLASS_STAT24) && likely(pCur->bt == NULL || pCur->bt->is_remote == 0)) {
+            /* Write permission before any CHECK work; osql_insrec() and osql_updrec() find it cached on pCur.  If
+             * denied, the error is already set for the client and they are not called, so it is not reported twice. */
+            denied = access_control_check_sql_write(pCur, thd);
+            if (!denied)
+                clnt->check_bits = check_constraints_replica_bits(pCur->db, pCur->ondisk_buf, pblobs, MAXBLOBS);
+        }
 
         /* If it's a known invalid genid (see sqlite3BtreeNewRowid() for
          * rationale), don't bother actually looking for it. */
@@ -10326,13 +10336,16 @@ int sqlite3BtreeInsert(
             }
 
             if (is_update) { /* Updating an existing record. */
-                rc = osql_updrec(pCur, thd, pCur->ondisk_buf, getdatsize(pCur->db), pCur->vdbe->updCols, pblobs,
-                                 MAXBLOBS, rec_flags);
+                rc = denied ? denied
+                            : osql_updrec(pCur, thd, pCur->ondisk_buf, getdatsize(pCur->db), pCur->vdbe->updCols,
+                                          pblobs, MAXBLOBS, rec_flags);
                 clnt->effects.num_updated++;
                 clnt->log_effects.num_updated++;
                 clnt->nrows++;
             } else {
-                rc = osql_insrec(pCur, thd, pCur->ondisk_buf, getdatsize(pCur->db), pblobs, MAXBLOBS, rec_flags);
+                rc = denied
+                         ? denied
+                         : osql_insrec(pCur, thd, pCur->ondisk_buf, getdatsize(pCur->db), pblobs, MAXBLOBS, rec_flags);
                 clnt->effects.num_inserted++;
                 clnt->log_effects.num_inserted++;
                 clnt->nrows++;
@@ -14562,16 +14575,21 @@ int verify_dbstore_client_function(const char *dbstore)
 
 int gbl_warn_on_check_violation = 1;
 int gbl_err_on_check_violation = 0;
+int gbl_check_constraints_on_replica = 0;
+int gbl_check_constraints_master_recheck = 0;
+int64_t gbl_check_constraints_skipped;
 
-/* Run all CHECK constraints against this record.  With old_col0_overwrite, evaluate them the way builds before the
- * CHECK fix did: each CHECK's result type overwrote column 0's type for the CHECKs after it.
+/* Run the CHECK constraints against this record, skipping CHECK i if bit i of 'skip' is set, and setting bit i of
+ * '*trusted' (if not NULL) for each CHECK i < 64 it ran whose result is the same on every node (see stmt_nondet()).
+ * With old_col0_overwrite, evaluate them the way builds before the CHECK fix did: each CHECK's result type overwrote
+ * column 0's type for the CHECKs after it.
  * @return
  *     <1 : Internal error
  *     0  : Success
  *     >1 : (n+1)th CHECK constraint failed
  * */
 static int run_check_constraints(struct dbtable *table, uint8_t *rec, blob_buffer_t *blobs, size_t maxblobs,
-                                 int old_col0_overwrite)
+                                 int old_col0_overwrite, uint64_t skip, uint64_t *trusted)
 {
     struct schema *sc;
     Mem *m = NULL;
@@ -14615,14 +14633,20 @@ static int run_check_constraints(struct dbtable *table, uint8_t *rec, blob_buffe
     }
 
     for (int i = 0; i < table->n_check_constraints; i++) {
+        if (i < 64 && (skip & (1ULL << i)))
+            continue;
 
         struct sqlclntstate clnt;
         struct schema_mem sm;
+        int nondet = 1; /* stays 1 unless the inline path finds the CHECK calls only input-only built-ins */
 
         sm.sc = sc;
         sm.min = m;
         sm.mout = &mout;
         sm.old_col0_overwrite = old_col0_overwrite;
+        sm.nondet = trusted ? &nondet : NULL;
+        free(mout.zMalloc); /* the last CHECK's text/blob result */
+        mout.zMalloc = NULL;
 
         start_internal_sql_clnt_named(&clnt, 0, "internal_check_constraints");
         clnt.dbtran.mode = TRANLEVEL_SOSQL;
@@ -14631,8 +14655,9 @@ static int run_check_constraints(struct dbtable *table, uint8_t *rec, blob_buffe
         clnt.schema_mems = &sm;
         clnt.admin = gbl_force_writesql;
 
-        rc = dispatch_sql_query(&clnt);
+        rc = gbl_check_constraints_inline ? run_check_constraint_inline(&clnt, table, i) : dispatch_sql_query(&clnt);
         if (rc) {
+            end_internal_sql_clnt(&clnt);
             rc = -1;
             goto done;
         }
@@ -14656,6 +14681,9 @@ static int run_check_constraints(struct dbtable *table, uint8_t *rec, blob_buffe
 
         end_internal_sql_clnt(&clnt);
 
+        /* a CHECK that calls any other function (now(), random(), ...) may get another result on another node */
+        if (trusted && i < 64 && !nondet)
+            *trusted |= 1ULL << i;
         if (rc) {
             /* Check failed, no need to continue. */
             break;
@@ -14663,21 +14691,58 @@ static int run_check_constraints(struct dbtable *table, uint8_t *rec, blob_buffe
     }
 
 done:
+    free(mout.zMalloc);
     if (m)
         free(m);
     return rc;
 }
 
-/* Verify all CHECK constraints against this record (return values as run_check_constraints).
+/* The CHECK constraints of 'table' this record passes, as bits for verify_check_constraints(): the replica sends them
+ * with the row and the master skips those CHECKs.  The replica runs the master's code on the bytes the master will
+ * check, so a CHECK that passes here passes there, unless it calls a function other than a built-in whose result
+ * depends only on its arguments (lower(), abs(), ...; see stmt_nondet()): now(), random(), guid(), Lua functions and
+ * the like get no bit.  None for a table with an auto-increment column, whose value only the master assigns. */
+uint64_t check_constraints_replica_bits(struct dbtable *table, uint8_t *rec, blob_buffer_t *blobs, size_t maxblobs)
+{
+    uint64_t trusted = 0;
+    if (!gbl_check_constraints_on_replica || !gbl_check_constraints_inline || table->n_check_constraints <= 0 ||
+        table->schema->has_nextseq)
+        return 0;
+    int rc = run_check_constraints(table, rec, blobs, maxblobs, 0, 0, &trusted);
+    uint64_t failed = rc > 0 && rc <= 64 ? 1ULL << (rc - 1) : 0;
+    return trusted & ~failed;
+}
+
+/* Verify all CHECK constraints against this record (return values as run_check_constraints), except those whose bit
+ * is set in replica_passed (see check_constraints_replica_bits()); with check_constraints_master_recheck on, run
+ * those too, and log a row where one fails.
  * Builds before the CHECK fix accepted some rows that break a CHECK on tables with two or more CHECKs.  Until
  * err_on_check_violation is turned on, a row those builds accepted is still accepted, with a warning if
  * warn_on_check_violation is on.  Every other row gets the fixed result. */
-int verify_check_constraints(struct dbtable *table, uint8_t *rec, blob_buffer_t *blobs, size_t maxblobs, int is_alter)
+int verify_check_constraints(struct dbtable *table, uint8_t *rec, blob_buffer_t *blobs, size_t maxblobs,
+                             uint64_t replica_passed)
 {
-    int rc = run_check_constraints(table, rec, blobs, maxblobs, 0);
+    if (!gbl_check_constraints_on_replica)
+        replica_passed = 0; /* the feature is off here: run every CHECK whatever a replica says */
+    else if (table->n_check_constraints < 64)
+        replica_passed &= (1ULL << table->n_check_constraints) - 1; /* ignore bits for CHECKs the table lacks */
+    int recheck = replica_passed && gbl_check_constraints_master_recheck;
+    if (replica_passed && !recheck)
+        ATOMIC_ADD64(gbl_check_constraints_skipped, __builtin_popcountll(replica_passed));
+    int rc = run_check_constraints(table, rec, blobs, maxblobs, 0, recheck ? 0 : replica_passed, NULL);
+    /* Checks stop at the first CHECK that fails, so that is the only one known to contradict the replica. */
+    if (recheck && rc > 0 && rc <= 64 && (replica_passed & (1ULL << (rc - 1)))) {
+        /* ponytail: at most one line per second per node, as below. */
+        static int last_warn;
+        int now = comdb2_time_epoch();
+        if (XCHANGE32(last_warn, now) != now) {
+            logmsg(LOGMSG_ERROR, "CHECK constraint '%s' failed for a row in table %s that a replica said passes it\n",
+                   table->check_constraints[rc - 1].consname, table->tablename);
+        }
+    }
     if (rc <= 0 || gbl_err_on_check_violation || table->n_check_constraints < 2)
         return rc;
-    if (run_check_constraints(table, rec, blobs, maxblobs, 1) != 0)
+    if (run_check_constraints(table, rec, blobs, maxblobs, 1, 0, NULL) != 0)
         return rc; /* the old builds rejected it too */
     if (gbl_warn_on_check_violation) {
         /* ponytail: at most one line per second per node, so a busy table can't flood the log; a quiet table hit

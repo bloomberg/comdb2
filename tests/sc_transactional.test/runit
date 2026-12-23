@@ -347,4 +347,64 @@ else
     echo "TEST TRAN: TRUNCATE T; INSERT T skipped (rowlocks/SNAPISOL mode bypasses SOSQL DDL/DML conflict detection)"
 fi
 
+# The master applies the row ops of a transaction with DDL while it holds the schema write lock
+# (bplog_schemachange), so the CHECKs of a written table are evaluated under that lock.
+function assert_master_up
+{
+    local m
+    cdb2sql ${CDB2_OPTIONS} --host $master $dbnm "select 1" > /dev/null 2>&1 || failexit "$1: master $master is down"
+    m=`getmaster`
+    [[ "$m" == "$master" ]] || failexit "$1: master moved from $master to '$m'"
+}
+cdb2sql ${CDB2_OPTIONS} $dbnm default "drop table if exists tchk"
+cdb2sql ${CDB2_OPTIONS} $dbnm default "drop table if exists tchk_new1"
+cdb2sql ${CDB2_OPTIONS} $dbnm default "drop table if exists tchk_new2"
+cdb2sql ${CDB2_OPTIONS} $dbnm default "create table tchk(i int, constraint c1 check (i < 10))"
+master=`getmaster`
+
+echo "TEST TRAN: CREATE T; INSERT INTO CHECK TABLE (expected: success, master stays up)"
+out=$(timeout --kill-after=5s 60s cdb2sql ${CDB2_OPTIONS} $dbnm default - <<"EOF" 2>&1
+begin
+create table tchk_new1 {schema{int a}}$$
+insert into tchk values(1)
+commit
+EOF
+)
+rc=$?
+echo "$out"
+assert_master_up "CREATE T; INSERT INTO CHECK TABLE"
+[[ $rc == 0 ]] || failexit "CREATE T; INSERT INTO CHECK TABLE failed rc $rc: $out"
+assertcnt tchk 1
+assert_vers tchk_new1 0
+
+echo "TEST TRAN: CREATE T; INSERT INTO CHECK TABLE, CHECK fails (expected: fail with the CHECK error, DDL rolled back)"
+out=$(timeout --kill-after=5s 60s cdb2sql ${CDB2_OPTIONS} $dbnm default - <<"EOF" 2>&1
+begin
+create table tchk_new2 {schema{int a}}$$
+insert into tchk values(20)
+commit
+EOF
+)
+echo "$out"
+assert_master_up "CREATE T; CHECK violation"
+echo "$out" | grep -q "CHECK constraint failed for 'c1'" || failexit "CREATE T; CHECK violation: no CHECK error: $out"
+assertcnt tchk 1
+assert_vers tchk_new2 "NULL"
+
+if [[ x"$dbnm" != x*"rowlocks"* ]]; then
+echo "TEST TRAN: ALTER CHECK TABLE; INSERT INTO IT (expected: fail, overlapping tables)"
+out=$(timeout --kill-after=5s 60s cdb2sql ${CDB2_OPTIONS} $dbnm default - <<"EOF" 2>&1
+begin
+alter table tchk add column j int$$
+insert into tchk(i) values(2)
+commit
+EOF
+)
+echo "$out"
+assert_master_up "ALTER CHECK TABLE; INSERT"
+echo "$out" | grep -q "Transactional DDL Error" || failexit "ALTER CHECK TABLE; INSERT: no transactional DDL error: $out"
+assertcnt tchk 1
+fi
+do_verify tchk
+
 echo "Success"

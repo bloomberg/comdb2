@@ -67,6 +67,12 @@ int osql_send_usedb(const char *host, unsigned long long rqid, uuid_t uuid,
                     char *tablename, int type, unsigned long long version);
 
 /**
+ * Send CHECKS op
+ * Tells the master which CHECK constraints the next row op's row passes.
+ */
+int osql_send_checks(const char *host, unsigned long long rqid, uuid_t uuid, uint64_t bits, int type);
+
+/**
  * Send FINGERPRINT op
  * Carries the originating statement's SQL fingerprint to the master for
  * write-I/O accounting. It handles remote/local connectivity.

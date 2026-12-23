@@ -1,1 +1,3 @@
 force_writesql 0
+# inline CHECKs never use the sql pool, so only the pool path can fail here
+check_constraints_inline 0

@@ -543,6 +543,24 @@ int osql_updstat(struct BtCursor *pCur)
     return 0;
 }
 
+/* Tell the master which CHECK constraints the row passes. Sent where the blobs are, right before the row. Not when
+ * the ops are reordered: the master then sorts all ops of a genid before its row ops, so with two updates of one row
+ * in a transaction the second row's CHECKs would go with the first. */
+static int osql_send_checks_logic(struct sqlclntstate *clnt, int nettype)
+{
+    osqlstate_t *osql = &clnt->osql;
+    if (clnt->check_bits == 0 || osql->is_reorder_on)
+        return SQLITE_OK;
+    int rc = osql_send_checks(osql->target_host, osql->rqid, osql->uuid, clnt->check_bits, nettype);
+    if (rc) {
+        logmsg(LOGMSG_ERROR, "%s:%d %s - failed to send socksql checks rc=%d\n", __FILE__, __LINE__, __func__, rc);
+        return rc;
+    }
+    osql->replicant_numops++;
+    DEBUG_PRINT_NUMOPS();
+    return SQLITE_OK;
+}
+
 /**
  * Process the sending part for insrec
  */
@@ -580,6 +598,10 @@ static int osql_send_ins_logic(struct BtCursor *pCur, struct sql_thread *thd,
             return rc;
         }
     }
+
+    rc = osql_send_checks_logic(thd->clnt, NET_OSQL_SOCK_RPL);
+    if (rc != SQLITE_OK)
+        return rc;
 
     rc = osql_send_qblobs_logic(pCur, osql, NULL, blobs, NET_OSQL_SOCK_RPL);
     if (rc != SQLITE_OK) {
@@ -732,6 +754,10 @@ static int osql_send_upd_logic(struct BtCursor *pCur, struct sql_thread *thd,
             return rc;
         }
     }
+
+    rc = osql_send_checks_logic(thd->clnt, NET_OSQL_SOCK_RPL);
+    if (rc != SQLITE_OK)
+        return rc;
 
     rc = osql_send_qblobs_logic(pCur, osql, updCols, blobs, NET_OSQL_SOCK_RPL);
     if (rc != SQLITE_OK) {
