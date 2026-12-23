@@ -3996,6 +3996,14 @@ void sqlite3CreateIndex(
     const char *zColl;             /* Collation sequence name */
 
     sqlite3StringToId(pListItem->pExpr);
+#if defined(SQLITE_BUILDING_FOR_COMDB2)
+    /* The column with collation DATACOPY and every column after it are the
+    ** DATACOPY payload, not the key.  See "stop at collation DATACOPY". */
+    if( pListItem->pExpr->op==TK_COLLATE
+     && sqlite3StrICmp(pListItem->pExpr->u.zToken, "DATACOPY")==0 ){
+      pParse->idxDatacopyCol = 1;
+    }
+#endif /* defined(SQLITE_BUILDING_FOR_COMDB2) */
     sqlite3ResolveSelfReference(pParse, pTab, NC_IdxExpr, pListItem->pExpr, 0);
     if( pParse->nErr ) goto exit_create_index;
     pCExpr = sqlite3ExprSkipCollate(pListItem->pExpr);
@@ -4049,6 +4057,7 @@ void sqlite3CreateIndex(
   }
 
 #if defined(SQLITE_BUILDING_FOR_COMDB2)
+  pParse->idxDatacopyCol = 0;
   if (is_comdb2_index_expression(pTab->zName)) pTab->hasExprIdx = 1;
 #endif /* defined(SQLITE_BUILDING_FOR_COMDB2) */
   /* Append the table key to the end of the index.  For WITHOUT ROWID

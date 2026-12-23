@@ -795,8 +795,10 @@ typedef struct dbtable {
     unsigned has_datacopy_ix : 1; /* set to 1 if we have datacopy indexes */
     unsigned ix_partial : 1;      /* set to 1 if we have partial indexes */
     unsigned ix_expr : 1;         /* set to 1 if we have indexes on expressions */
-    unsigned ix_blob : 1;         /* set to 1 if blobs are involved in indexes */
     unsigned ix_func : 1;         /* set to 1 if sfuncs are involved in indexes */
+    int ix_blob;                  /* set to 1 if an expression key or partial index WHERE reads a blob; every node
+                                     sets it in create_sqlite_master() while writers may read it, so a live table's
+                                     value is read with ATOMIC_LOAD32 and written with ATOMIC_STORE32_REL */
 
     char ** lua_sfuncs;           /* The lua scalar functions used by indexes in this table*/
     int num_lua_sfuncs;           /* The number of lua scalar functions used by indexes in this table*/
@@ -2787,6 +2789,7 @@ master_entry_t *create_master_entry_array(struct dbtable **dbs, int num_dbs,
                                           hash_t *view_hash, int *nents);
 void cleanup_sqlite_master();
 void create_sqlite_master();
+void set_ix_blob_for_db(void);
 int destroy_sqlite_master(master_entry_t *, int);
 int sql_syntax_check(struct ireq *iq, struct dbtable *db);
 void sql_dump_running_statements(void);
@@ -3034,6 +3037,7 @@ int upd_new_record_add2indices(struct ireq *iq, void *trans,
                                int verify);
 
 void blob_status_to_blob_buffer(blob_status_t *bs, blob_buffer_t *bf);
+int ix_keys_need_blobs(const struct dbtable *db, uint8_t **sent_keys, unsigned long long ixmask);
 int save_old_blobs(struct ireq *iq, void *trans, const char *tag, const void *record,
                    int rrn, unsigned long long genid, blob_status_t *blobs);
 
