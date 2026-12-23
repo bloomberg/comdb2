@@ -109,7 +109,7 @@ static void trigger_hash_del(trigger_info_t *info)
 }
 
 #define TRIGGER_REG_MAX (sizeof(trigger_reg_t) + MAX_SPNAME + NI_MAXHOST)
-static inline int trigger_register_int(trigger_reg_t *t)
+static inline int trigger_register_int(trigger_reg_t *t, const char *sender)
 {
     GET_BDB_STATE(bdb_state);
     if (!bdb_amimaster(bdb_state)) {
@@ -120,6 +120,11 @@ static inline int trigger_register_int(trigger_reg_t *t)
     }
     uint8_t buf[TRIGGER_REG_MAX] = {0};
     t = trigger_recv(t, buf);
+    if (strcmp(trigger_hostname(t), sender) != 0) {
+        logmsg(LOGMSG_ERROR, "%s: %s may not register sp:%s for host:%s\n", __func__, sender, t->spname,
+               trigger_hostname(t));
+        return CDB2_TRIG_ASSIGNED_OTHER;
+    }
     trigger_info_t *info;
     time_t now = time(NULL);
     if ((info = hash_find(trigger_hash, t->spname)) == NULL) {
@@ -154,18 +159,18 @@ static inline int trigger_register_int(trigger_reg_t *t)
     return CDB2_TRIG_ASSIGNED_OTHER;
 }
 
-int trigger_register(trigger_reg_t *t)
+int trigger_register(trigger_reg_t *t, const char *sender)
 {
     GET_BDB_STATE(bdb_state);
     BDB_READLOCK("register trigger");
     Pthread_mutex_lock(&trighash_lk);
-    int rc = trigger_register_int(t);
+    int rc = trigger_register_int(t, sender);
     Pthread_mutex_unlock(&trighash_lk);
     BDB_RELLOCK();
     return rc;
 }
 
-static int trigger_unregister_int(trigger_reg_t *t)
+static int trigger_unregister_int(trigger_reg_t *t, const char *sender)
 {
     if (trigger_hash == NULL) {
         return CDB2_TRIG_REQ_SUCCESS;
@@ -173,6 +178,11 @@ static int trigger_unregister_int(trigger_reg_t *t)
     GET_BDB_STATE(bdb_state);
     uint8_t buf[TRIGGER_REG_MAX] = {0};
     t = trigger_recv(t, buf);
+    if (strcmp(trigger_hostname(t), sender) != 0) {
+        logmsg(LOGMSG_ERROR, "%s: %s may not unregister sp:%s for host:%s\n", __func__, sender, t->spname,
+               trigger_hostname(t));
+        return CDB2_TRIG_ASSIGNED_OTHER;
+    }
     trigger_info_t *info;
     if ((info = hash_find(trigger_hash, t->spname)) != NULL &&
         strcmp(info->host, trigger_hostname(t)) == 0 &&
@@ -185,19 +195,19 @@ static int trigger_unregister_int(trigger_reg_t *t)
     return CDB2_TRIG_ASSIGNED_OTHER;
 }
 
-static int trigger_unregister_lk(trigger_reg_t *t)
+static int trigger_unregister_lk(trigger_reg_t *t, const char *sender)
 {
     Pthread_mutex_lock(&trighash_lk);
-    int rc = trigger_unregister_int(t);
+    int rc = trigger_unregister_int(t, sender);
     Pthread_mutex_unlock(&trighash_lk);
     return rc;
 }
 
-int trigger_unregister(trigger_reg_t *t)
+int trigger_unregister(trigger_reg_t *t, const char *sender)
 {
     GET_BDB_STATE(bdb_state);
     BDB_READLOCK("unregister trigger");
-    int rc = trigger_unregister_lk(t);
+    int rc = trigger_unregister_lk(t, sender);
     BDB_RELLOCK();
     return rc;
 }
@@ -364,7 +374,7 @@ int trigger_register_req(trigger_reg_t *reg)
     reg->elect_cookie = ATOMIC_LOAD32(gbl_master_changes);
     trigger_reg_t *t = trigger_send(buf, reg, &sz);
     if (bdb_amimaster(bdb_state)) {
-        return trigger_register(t);
+        return trigger_register(t, gbl_myhostname);
     }
     const char *master = bdb_whoismaster(bdb_state);
     if (thedb->handle_sibling == NULL || master == NULL) {
@@ -380,7 +390,7 @@ int trigger_unregister_req(trigger_reg_t *reg)
     uint8_t buf[TRIGGER_REG_MAX];
     trigger_reg_t *t = trigger_send(buf, reg, &sz);
     if (bdb_amimaster(bdb_state)) {
-        return trigger_unregister(t);
+        return trigger_unregister(t, gbl_myhostname);
     }
     const char *master = bdb_whoismaster(bdb_state);
     if (thedb->handle_sibling == NULL || master == NULL) {

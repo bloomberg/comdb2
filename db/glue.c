@@ -3695,7 +3695,7 @@ static void net_trigger_register(void *hndl, void *uptr, char *fromnode,
         return;
     }
 
-    int rc = trigger_register(dtap);
+    int rc = trigger_register(dtap, fromnode);
     if (hndl)
         net_ack_message(hndl, rc);
 }
@@ -3712,15 +3712,34 @@ static void net_trigger_unregister(void *hndl, void *uptr, char *fromnode,
         return;
     }
 
-    int rc = trigger_unregister(dtap);
+    int rc = trigger_unregister(dtap, fromnode);
     if (hndl)
         rc = net_ack_message(hndl, rc);
+}
+
+static int valid_trigger_start_payload(const void *dtap, int dtalen)
+{
+    if (dtap == NULL || dtalen <= 0)
+        return 0;
+    size_t search_len = (size_t)dtalen < MAX_SPNAME + 1 ? (size_t)dtalen : MAX_SPNAME + 1;
+    const char *nul = memchr(dtap, '\0', search_len);
+    return nul != NULL && nul != dtap;
 }
 
 static void net_trigger_start(void *hndl, void *uptr, char *fromnode,
                               struct interned_string *frominterned,
                               int usertype, void *dtap, int dtalen, uint8_t _)
 {
+    const char *master = thedb->bdb_env ? bdb_whoismaster(thedb->bdb_env) : NULL;
+    if (master == NULL || strcmp(fromnode, master) != 0) {
+        logmsg(LOGMSG_ERROR, "%s: ignoring start from %s, master is %s\n", __func__, fromnode,
+               master ? master : "unknown");
+        return;
+    }
+    if (!valid_trigger_start_payload(dtap, dtalen)) {
+        logmsg(LOGMSG_ERROR, "%s: invalid trigger start payload length %d\n", __func__, dtalen);
+        return;
+    }
     trigger_start(dtap);
 }
 
