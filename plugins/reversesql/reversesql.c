@@ -38,6 +38,9 @@
 #include <comdb2.h>
 #include <comdb2_appsock.h>
 #include <unistd.h>
+#include <netdb.h>
+#include <arpa/inet.h>
+#include <hostname_support.h>
 
 #include "phys_rep.h"
 #include "reversesql.h"
@@ -49,6 +52,7 @@
 extern int gbl_revsql_debug;
 extern int gbl_revsql_cdb2_debug;
 extern int gbl_revsql_allow_command_exec;
+extern int gbl_revsql_verify_host;
 
 typedef LISTC_T(reverse_conn_handle_tp) reverse_conn_handle_list_tp;
 
@@ -166,6 +170,35 @@ static int execute_rev_command(const char *dbname, const char *fd, const char *c
     return 0;
 }
 
+/* Returns 1 if the socket's peer address is one of 'host's addresses, or its
+ * reverse lookup names 'host' (ignoring the domain). */
+static int peer_is_host(int fd, const char *host, char *peer, size_t peerlen)
+{
+    struct sockaddr_in saddr;
+    socklen_t len = sizeof(saddr);
+    snprintf(peer, peerlen, "unknown");
+    if (getpeername(fd, (struct sockaddr *)&saddr, &len) != 0 || saddr.sin_family != AF_INET)
+        return 0;
+    inet_ntop(AF_INET, &saddr.sin_addr, peer, peerlen);
+
+    struct addrinfo hints = {0}, *res = NULL;
+    hints.ai_family = AF_INET;
+    int match = 0;
+    if (getaddrinfo(host, NULL, &hints, &res) == 0) {
+        for (struct addrinfo *a = res; a && !match; a = a->ai_next)
+            match = ((struct sockaddr_in *)a->ai_addr)->sin_addr.s_addr == saddr.sin_addr.s_addr;
+        freeaddrinfo(res);
+    }
+    if (match)
+        return 1;
+
+    char *name = get_hostname_by_fileno(fd);
+    if (name == NULL)
+        return 0;
+    size_t hl = strcspn(host, "."), nl = strcspn(name, ".");
+    return hl == nl && strncmp(host, name, hl) == 0;
+}
+
 static int handle_reversesql_request(comdb2_appsock_arg_t *arg) {
     struct comdb2buf *sb;
     int rc = 0;
@@ -211,6 +244,19 @@ static int handle_reversesql_request(comdb2_appsock_arg_t *arg) {
                remote_dbname, remote_host);
         rc = -1;
         goto done;
+    }
+
+    if (gbl_revsql_verify_host) {
+        char peer[INET_ADDRSTRLEN + 8];
+        if (!peer_is_host(fd, remote_host, peer, sizeof(peer))) {
+            int reject = gbl_revsql_verify_host > 1;
+            logmsg(LOGMSG_WARN, "%s:%d 'reversesql' request claims %s@%s but comes from %s%s\n", __func__, __LINE__,
+                   remote_dbname, remote_host, peer, reject ? ", rejecting" : "");
+            if (reject) {
+                rc = -1;
+                goto done;
+            }
+        }
     }
 
     read_bytes = cdb2buf_gets(command, sizeof(command), sb);

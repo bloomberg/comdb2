@@ -92,6 +92,8 @@ enum {
 };
 
 int gbl_revsql_force_rte = 1;
+/* 0: off, 1: warn, 2: reject a reversesql request whose peer isn't the claimed host */
+int gbl_revsql_verify_host = 1;
 int gbl_revconn_rdtimeout = 100;
 
 /* Returns 1 if 'host' is up per rtcpu, 0 if it is rtcpu'd-down or
