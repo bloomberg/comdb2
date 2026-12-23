@@ -31,6 +31,7 @@
 #include "locks.h"
 #include "schemachange.h"
 #include "bdb_schemachange.h"
+#include "sc_global.h"
 #include "str0.h"
 #include "logmsg.h"
 #include "cron.h"
@@ -1004,6 +1005,12 @@ void *_view_cron_phase1(struct cron_event *event, struct errstat *err)
     if (run && (thedb->master != gbl_myhostname || gbl_is_physical_replicant))
         run = 0;
 
+    /* phase 1 creates the next shard from the current schema; abort the
+     * schema changes on this partition, and keep new ones out until we are
+     * done; nothing to do if the db is exiting */
+    if (run && sc_timepart_rollout_begin(name))
+        run = 0;
+
     if (run) {
         bdb_thread_event(thedb->bdb_env, BDBTHR_EVENT_START);
 
@@ -1069,6 +1076,8 @@ done:
         csc2_free_all();
         BDB_RELLOCK();
         bdb_thread_event(thedb->bdb_env, BDBTHR_EVENT_DONE);
+
+        sc_timepart_rollout_end(name);
 
         /* queue the next event, done with the mutex released to avoid
            racing against scheduler callback runs */
@@ -1176,6 +1185,12 @@ void *_view_cron_phase2(struct cron_event *event, struct errstat *err)
     if (run && (thedb->master != gbl_myhostname || gbl_is_physical_replicant))
         run = 0;
 
+    /* phase 2 changes the shards of the partition; abort the schema changes
+     * on it, and keep new ones out until we are done; nothing to do if the db
+     * is exiting */
+    if (run && sc_timepart_rollout_begin(name))
+        run = 0;
+
     if (run) {
         bdb_thread_event(thedb->bdb_env, BDBTHR_EVENT_START);
         BDB_READLOCK(__func__);
@@ -1243,6 +1258,8 @@ done:
         csc2_free_all();
         BDB_RELLOCK();
         bdb_thread_event(thedb->bdb_env, BDBTHR_EVENT_DONE);
+
+        sc_timepart_rollout_end(name);
 
         /*  schedule next */
         if (rc == VIEW_NOERR) {
@@ -3616,9 +3633,9 @@ void *_view_cron_new_rollout(struct cron_event *event, struct errstat *err)
     bdb_state_type *bdb_state = thedb->bdb_env;
     timepart_view_t *view;
     int rc = VIEW_NOERR;
-    char *name_dup;
-    int period;
-    int rolltime;
+    char *name_dup = NULL;
+    int period = 0;
+    int rolltime = 0;
     uuid_t source_id;
 
     char *name = (char *)event->arg1;
@@ -3630,6 +3647,15 @@ void *_view_cron_new_rollout(struct cron_event *event, struct errstat *err)
 
     if (!gbl_exit &&
         !(thedb->master != gbl_myhostname || gbl_is_physical_replicant)) {
+        char shard[MAXTABLELEN] = {0};
+        int retry = 0;
+
+        /* abort the schema changes running on this partition, and keep new
+         * ones out until we are done; must be done before taking the locks
+         * the schema changes need to back out; nothing to do if the db is
+         * exiting */
+        if (sc_timepart_rollout_begin(name))
+            return NULL;
 
         bdb_thread_event(thedb->bdb_env, BDBTHR_EVENT_START);
         BDB_READLOCK(__func__);
@@ -3647,6 +3673,29 @@ void *_view_cron_new_rollout(struct cron_event *event, struct errstat *err)
         if (view) {
             /* update the current shard */
             int next_shard = (view->current_shard + 1) % view->retention;
+
+            /* the truncate is a schema change on the shard, mark it running
+             * like any other, so nothing else can start a schema change on it;
+             * this cannot fail because of a partition schema change (we own
+             * the partition), but retry soon rather than skip the rollout */
+            struct dbtable *tbl = get_dbtable_by_name(view->shards[next_shard].tblname);
+            if (tbl)
+                strncpy0(shard, tbl->tablename, sizeof(shard));
+            if (!tbl || sc_set_running(NULL, NULL, shard, 1, gbl_myhostname, time(NULL), __func__, __LINE__) != 0) {
+                logmsg(LOGMSG_ERROR, "%s: shard %s of %s busy, retrying the rollout\n", __func__,
+                       view->shards[next_shard].tblname, name);
+                errstat_set_rcstrf(err, rc = VIEW_ERR_SC, "shard busy");
+                shard[0] = '\0';
+                name_dup = strdup(name);
+                period = view->period;
+                /* a manual partition rolls on its logical clock, not on time:
+                 * retry at the value that fired us, which is already due */
+                rolltime = (period == VIEW_PARTITION_MANUAL) ? event->epoch : comdb2_time_epoch() + 1;
+                comdb2uuidcpy(source_id, view->source_id);
+                retry = 1;
+                goto done;
+            }
+
             view->shards[next_shard].low =
                 view->shards[view->current_shard].high;
             view->shards[next_shard].high = rolltime = _view_get_next_rollout(
@@ -3677,13 +3726,23 @@ void *_view_cron_new_rollout(struct cron_event *event, struct errstat *err)
         }
 
     done:
+        if (shard[0])
+            sc_set_running(NULL, NULL, shard, 0, gbl_myhostname, time(NULL), __func__, __LINE__);
         Pthread_rwlock_unlock(&views_lk);
         if (rc != VIEW_NOERR)
             unlock_schema_lk();
         BDB_RELLOCK();
         bdb_thread_event(thedb->bdb_env, BDBTHR_EVENT_DONE);
 
-        if (rc == VIEW_NOERR && !bdb_attr_get(thedb->bdb_attr, BDB_ATTR_TIMEPART_NO_ROLLOUT)) {
+        sc_timepart_rollout_end(name);
+
+        /* a due event runs right away: give the shard a moment to be freed
+         * instead of spinning; a manual partition has its own scheduler, so
+         * this delays nothing else */
+        if (retry && period == VIEW_PARTITION_MANUAL && !gbl_exit)
+            sleep(1);
+
+        if ((rc == VIEW_NOERR || retry) && !bdb_attr_get(thedb->bdb_attr, BDB_ATTR_TIMEPART_NO_ROLLOUT)) {
             rc = _view_new_rollout_lkless(name_dup, period, rolltime,
                                           &source_id, err);
             if (rc != VIEW_NOERR) {
@@ -3815,6 +3874,34 @@ int timepart_is_partition(const char *name)
     view = _get_view(thedb->timepart_views, name);
     if (view)
         ret = 1;
+    Pthread_rwlock_unlock(&views_lk);
+
+    return ret;
+}
+
+/* Return the malloced name of the partition that owns table "name" as a
+ * shard, or NULL if it is not a shard */
+char *timepart_shard_partition_name(const char *name)
+{
+    timepart_views_t *views = thedb->timepart_views;
+    char *ret = NULL;
+    int i, j;
+
+    Pthread_rwlock_rdlock(&views_lk);
+    for (i = 0; i < views->nviews && !ret; i++) {
+        timepart_view_t *view = views->views[i];
+        for (j = 0; j < view->nshards; j++) {
+            const char *tblname = view->shards[j].tblname;
+            if (!tblname)
+                continue;
+            /* tblname can be an alias of the real table name */
+            struct dbtable *db = get_dbtable_by_name(tblname);
+            if (strcasecmp(tblname, name) == 0 || (db && strcasecmp(db->tablename, name) == 0)) {
+                ret = strdup(view->name);
+                break;
+            }
+        }
+    }
     Pthread_rwlock_unlock(&views_lk);
 
     return ret;

@@ -827,3 +827,216 @@ int list_running_schema_changes(struct running_sc_info **info, int *num_running_
     Pthread_mutex_unlock(&schema_change_in_progress_mutex);
     return 0;
 }
+
+/* Time partitions that have schema changes running, or a rollout in progress.
+ *
+ * A schema change transaction registers each time partition it touches,
+ * through its sc_tran_ctx, before it starts working on any shard; it is
+ * unregistered when the ctx is freed, i.e. once every schema change of the
+ * transaction has finalized or backed out.
+ *
+ * Like a table, a partition is schema changed by one transaction at a time:
+ * a schema change of another transaction is refused while it is registered.
+ *
+ * A rollout owns the partition while it runs: it refuses new registrations,
+ * aborts the registered transactions and waits for them to go away before it
+ * touches any shard.  The rollout wins because clients depend on the rollout
+ * timing for their data distribution, and a schema change can be retried.
+ */
+typedef struct tpt_busy {
+    struct tpt_busy *next;
+    int rollout; /* a rollout owns the partition */
+    pthread_t rollout_thd;
+    struct sc_tran_ctx *ctx; /* the transaction with schema changes on it */
+    char name[1];
+} tpt_busy_t;
+
+static pthread_mutex_t tpt_busy_lk = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t tpt_busy_cd = PTHREAD_COND_INITIALIZER;
+static tpt_busy_t *tpt_busy_list;
+
+static tpt_busy_t *_tpt_find(const char *name)
+{
+    tpt_busy_t *e;
+    for (e = tpt_busy_list; e; e = e->next) {
+        if (strcasecmp(e->name, name) == 0)
+            return e;
+    }
+    return NULL;
+}
+
+static tpt_busy_t *_tpt_get(const char *name)
+{
+    tpt_busy_t *e = _tpt_find(name);
+    if (e)
+        return e;
+    e = calloc(1, offsetof(tpt_busy_t, name) + strlen(name) + 1);
+    if (!e)
+        return NULL;
+    strcpy(e->name, name);
+    e->next = tpt_busy_list;
+    tpt_busy_list = e;
+    return e;
+}
+
+static void _tpt_free_if_idle(tpt_busy_t *e)
+{
+    tpt_busy_t **pe;
+
+    if (e->rollout || e->ctx)
+        return;
+    for (pe = &tpt_busy_list; *pe; pe = &(*pe)->next) {
+        if (*pe == e) {
+            *pe = e->next;
+            break;
+        }
+    }
+    free(e);
+}
+
+/* returns 0 if registered, -1 on malloc failure, 1 if the partition is in a
+ * rollout, 2 if another transaction is schema changing it */
+int sc_timepart_register(struct sc_tran_ctx *ctx, const char *tpt)
+{
+    tpt_busy_t *e;
+    int rc = 0;
+
+    Pthread_mutex_lock(&tpt_busy_lk);
+    e = _tpt_get(tpt);
+    if (!e) {
+        rc = -1;
+        goto done;
+    }
+    if (e->rollout) {
+        logmsg(LOGMSG_WARN, "%s: time partition %s is in a rollout, refusing schema change\n", __func__, tpt);
+        rc = 1;
+        goto done;
+    }
+    if (e->ctx && e->ctx != ctx) {
+        logmsg(LOGMSG_WARN, "%s: time partition %s is in a schema change, refusing schema change\n", __func__, tpt);
+        rc = 2;
+        goto done;
+    }
+    e->ctx = ctx; /* or another schema change of the same transaction */
+done:
+    Pthread_mutex_unlock(&tpt_busy_lk);
+    return rc;
+}
+
+/* the ctx is going away: all its schema changes are done */
+void sc_timepart_unregister_ctx(struct sc_tran_ctx *ctx)
+{
+    tpt_busy_t *e, *next;
+    int found = 0;
+
+    Pthread_mutex_lock(&tpt_busy_lk);
+    for (e = tpt_busy_list; e; e = next) {
+        next = e->next;
+        if (e->ctx == ctx) {
+            e->ctx = NULL;
+            found = 1;
+            _tpt_free_if_idle(e);
+        }
+    }
+    if (found)
+        Pthread_cond_broadcast(&tpt_busy_cd);
+    Pthread_mutex_unlock(&tpt_busy_lk);
+}
+
+static void _tpt_abort_ctx(struct sc_tran_ctx *ctx, const char *tpt)
+{
+    /* the client gets this error, unless a schema change failed already */
+    Pthread_mutex_lock(&ctx->lk);
+    if (!errstat_get_rc(&ctx->errstat)) {
+        errstat_set_rc(&ctx->errstat, ERR_SC);
+        errstat_set_strf(&ctx->errstat, "Schema change aborted by time partition %s rollout", tpt);
+    }
+    Pthread_mutex_unlock(&ctx->lk);
+    ATOMIC_STORE32_REL(ctx->aborted, 1);
+}
+
+/* Take ownership of the partition for a rollout: abort the schema changes
+ * touching it, and wait until they have backed out; gives up, returning -1,
+ * if the db starts exiting meanwhile, then the rollout must not run.
+ * Must be called without holding the schema lock, the bdb lock or views_lk,
+ * which the aborted schema changes need to back out.
+ */
+static int _tpt_db_exiting(void)
+{
+    return gbl_exit || db_is_exiting();
+}
+
+static void _tpt_wait_1s(void)
+{
+    struct timespec ts;
+    clock_gettime(CLOCK_REALTIME, &ts);
+    ts.tv_sec += 1;
+    pthread_cond_timedwait(&tpt_busy_cd, &tpt_busy_lk, &ts);
+}
+
+int sc_timepart_rollout_begin(const char *tpt)
+{
+    pthread_t self = pthread_self();
+    tpt_busy_t *e;
+    int start = comdb2_time_epoch();
+    int last_log = 0;
+
+    Pthread_mutex_lock(&tpt_busy_lk);
+    while ((e = _tpt_get(tpt)) == NULL) {
+        /* cannot run the rollout unprotected */
+        Pthread_mutex_unlock(&tpt_busy_lk);
+        if (_tpt_db_exiting())
+            return -1;
+        logmsg(LOGMSG_ERROR, "%s: malloc failed for %s, retrying\n", __func__, tpt);
+        sleep(1);
+        Pthread_mutex_lock(&tpt_busy_lk);
+    }
+    while (e->rollout && !pthread_equal(e->rollout_thd, self)) {
+        if (_tpt_db_exiting()) {
+            Pthread_mutex_unlock(&tpt_busy_lk);
+            return -1;
+        }
+        _tpt_wait_1s();
+    }
+    e->rollout = 1;
+    e->rollout_thd = self;
+
+    while (e->ctx) {
+        /* nothing can wait out an exit: a schema change that does not back
+         * out (or a leaked registration) must not hang it */
+        if (_tpt_db_exiting()) {
+            logmsg(LOGMSG_WARN, "Time partition %s rollout: db exiting, not rolling out\n", tpt);
+            e->rollout = 0;
+            Pthread_cond_broadcast(&tpt_busy_cd);
+            Pthread_mutex_unlock(&tpt_busy_lk);
+            return -1;
+        }
+        int now = comdb2_time_epoch();
+        if (now - last_log >= 10) {
+            logmsg(LOGMSG_WARN, "Time partition %s rollout: aborting its schema change, waiting %ds\n", tpt,
+                   now - start);
+            last_log = now;
+        }
+        _tpt_abort_ctx(e->ctx, tpt);
+        _tpt_wait_1s();
+    }
+    if (last_log)
+        logmsg(LOGMSG_WARN, "Time partition %s rollout: schema changes aborted after %ds\n", tpt,
+               comdb2_time_epoch() - start);
+    Pthread_mutex_unlock(&tpt_busy_lk);
+    return 0;
+}
+
+void sc_timepart_rollout_end(const char *tpt)
+{
+    tpt_busy_t *e;
+
+    Pthread_mutex_lock(&tpt_busy_lk);
+    e = _tpt_find(tpt);
+    if (e && e->rollout && pthread_equal(e->rollout_thd, pthread_self())) {
+        e->rollout = 0;
+        _tpt_free_if_idle(e);
+        Pthread_cond_broadcast(&tpt_busy_cd);
+    }
+    Pthread_mutex_unlock(&tpt_busy_lk);
+}
