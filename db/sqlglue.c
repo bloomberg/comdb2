@@ -14621,7 +14621,7 @@ static int run_check_constraints(struct dbtable *table, uint8_t *rec, blob_buffe
         clnt.schema_mems = &sm;
         clnt.admin = gbl_force_writesql;
 
-        rc = dispatch_sql_query(&clnt);
+        rc = gbl_check_constraints_inline ? run_check_constraint_inline(&clnt, table, i) : dispatch_sql_query(&clnt);
         if (rc) {
             rc = -1;
             goto done;

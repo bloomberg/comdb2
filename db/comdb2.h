@@ -3733,6 +3733,7 @@ unsigned long long verify_indexes(struct dbtable *db, uint8_t *rec,
 int verify_check_constraints(struct dbtable *table, uint8_t *rec,
                              blob_buffer_t *blobs, size_t maxblobs,
                              int is_alter);
+void verify_inline_thread_done(void);
 
 /* Blob mem. */
 extern comdb2bma blobmem; // blobmem for db layer
