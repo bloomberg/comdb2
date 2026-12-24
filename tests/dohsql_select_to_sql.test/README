@@ -1,0 +1,14 @@
+Compare the two ways dohsql builds the SQL of parallel sub-queries:
+the legacy converter (dohsql_select_to_sql 0) and sqlite3SelectToSql()
+(dohsql_select_to_sql 1).
+
+Each case in cases.sql runs on one node: non-parallel (dohsql_disable 1, the
+reference), parallel with the legacy converter, with the legacy converter and
+its fixes (dohsql_legacy_fixes 1), and with the new one.  The parallel request
+count of "stat dohsql" tells whether a case ran in parallel.
+
+The new converter must return what the reference returns, rows and column
+names, and must not fail where the reference does not.  The legacy converter
+with its fixes must return the reference's rows; its column names differ.
+Differences of the unfixed legacy converter, and cases that only some
+converters run in parallel, are reported but do not fail the test.
