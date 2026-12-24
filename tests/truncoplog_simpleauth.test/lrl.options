@@ -1,0 +1,3 @@
+simpleauth
+replicate_local
+table comdb2_oplog comdb2_oplog.csc2
