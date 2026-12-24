@@ -303,6 +303,13 @@ int srs_tran_replay_prepare(struct sqlclntstate *clnt)
     clnt->done_cb = NULL;
     clnt->verify_retries = 0;
 
+    /* A cancel by statement id, cnonce or cancel('running') that hit the client's own COMMIT:
+       COMMIT never looks at it, and the first retry's worker would clear it.  The flag was reset
+       when this COMMIT started, and signal_clnt_as_done has detached the thread, so it can only
+       be a cancel aimed at this COMMIT. */
+    if (clnt->thd && clnt->thd->sqlthd->stop_this_statement)
+        clnt->discard_this = 1;
+
     /* Distributed txns pause before every replay, the first one included. */
     int rc = (clnt->dist_timestamp > 0) ? srs_tran_redispatch(clnt) : srs_tran_requeue(clnt);
     if (rc == 0) {
@@ -312,6 +319,8 @@ int srs_tran_replay_prepare(struct sqlclntstate *clnt)
     // Dispatch failed - restore done_cb
     clnt->done_cb = clnt->save_cb;
     clnt->save_cb = NULL;
+    /* No retry will run: a cancel left pending for it must not stop the next statement */
+    clnt->discard_this = 0;
 
     if (!clnt->query_rc) {
         clnt->query_rc = clnt->osql.xerr.errval ? clnt->osql.xerr.errval : CDB2ERR_VERIFY_ERROR;
@@ -321,7 +330,7 @@ int srs_tran_replay_prepare(struct sqlclntstate *clnt)
     return rc;
 }
 
-static int srs_tran_replay_once(struct sqlclntstate *clnt, int(dispatch_fn)(struct sqlclntstate *))
+static int srs_tran_replay_once(struct sqlclntstate *clnt, int(dispatch_fn)(struct sqlclntstate *), int *cancelled)
 {
     osqlstate_t *osql = &clnt->osql;
     srs_tran_query_t *item = 0;
@@ -375,6 +384,15 @@ static int srs_tran_replay_once(struct sqlclntstate *clnt, int(dispatch_fn)(stru
             return rc;
         if (!osql->history)
             return 0; // normal completion - inner commit consumed history
+        /* A cancel or a client that left stopped this statement, or came after it ended.  A stopped
+           statement reports no error, so this replay would go on and commit only what ran.  Skip to
+           the COMMIT, which aborts, and end the retries.  A cancel that comes later still is caught
+           by the COMMIT itself (do_commitrollback). */
+        if (clnt->thd->sqlthd->stop_this_statement || clnt->discard_this) {
+            *cancelled = 1;
+            if (!clnt->early_retry && item != LISTC_BOT(&osql->history->lst))
+                clnt->early_retry = EARLY_ERR_CANCELLED;
+        }
         osql->num_queries++;
     }
 
@@ -461,9 +479,17 @@ int srs_tran_replay(struct sqlclntstate *clnt)
     }
 
     // replay all the stmts
-    rc = srs_tran_replay_once(clnt, run_sql_query);
+    int cancelled = 0;
+    rc = srs_tran_replay_once(clnt, run_sql_query, &cancelled);
+    /* Retries left over: tell the client the cancel ended them, not the last verify error.  This
+       also covers a single statement with no COMMIT, which a cancel rolls back. */
+    if (cancelled && osql->replay == OSQL_RETRY_DO)
+        errstat_set_rcstrf(&osql->xerr, ERR_BLOCK_FAILED + ERR_VERIFY, "transaction cancelled during verify retries");
 
-    int more = (rc == 0 && osql->replay == OSQL_RETRY_DO && clnt->verify_retries <= gbl_osql_verify_retries_max);
+    /* A cancel during this replay ends the retries now, without waiting out the backoff.
+       (A ucancel that came during the COMMIT is still pending in discard_this.) */
+    int more = (rc == 0 && osql->replay == OSQL_RETRY_DO && clnt->verify_retries <= gbl_osql_verify_retries_max &&
+                !cancelled && !clnt->discard_this);
 
     int dispatch_rc = 0;
     if (more) {
@@ -514,4 +540,6 @@ static void srs_tran_replay_end(struct sqlclntstate *clnt, int rc, int dispatch_
     clnt->done_cb = clnt->save_cb;
     clnt->save_cb = NULL;
     clnt->verify_retries = 0;
+    /* The retries are over: a cancel left pending for them must not stop the next statement */
+    clnt->discard_this = 0;
 }

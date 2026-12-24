@@ -230,6 +230,9 @@ static int rese_commit(struct sqlclntstate *clnt, struct sql_thread *thd,
     /* get_rep_gen & serial_check call into berkley */
     BDB_READLOCK("rese_commit");
 
+    /* A cancel during a verify replay: abort this COMMIT instead of sending it */
+    if (clnt->osql.in_replay_nested && !clnt->early_retry && (thd->stop_this_statement || clnt->discard_this))
+        clnt->early_retry = EARLY_ERR_CANCELLED;
     if (gbl_early_verify && !clnt->early_retry && gbl_osql_send_startgen &&
         clnt->start_gen) {
         if (clnt->start_gen != bdb_get_rep_gen(thedb->bdb_env))
@@ -264,6 +267,10 @@ static int rese_commit(struct sqlclntstate *clnt, struct sql_thread *thd,
         errstat_cat_str(&(clnt->osql.xerr), "verify error on master swing");
         rc = SQLITE_ABORT;
     } else if (clnt->early_retry == EARLY_ERR_REMOTE) {
+        rc = SQLITE_ABORT;
+    } else if (clnt->early_retry == EARLY_ERR_CANCELLED) {
+        errstat_set_rcstrf(&clnt->osql.xerr, ERR_BLOCK_FAILED + ERR_VERIFY,
+                           "transaction cancelled during verify retries");
         rc = SQLITE_ABORT;
     }
 

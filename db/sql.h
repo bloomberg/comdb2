@@ -350,7 +350,8 @@ enum early_verify_error {
     EARLY_ERR_VERIFY = 1,
     EARLY_ERR_SELECTV = 2,
     EARLY_ERR_GENCHANGE = 3,
-    EARLY_ERR_REMOTE = 4 /* osql.xerr holds the error */
+    EARLY_ERR_REMOTE = 4,   /* osql.xerr holds the error */
+    EARLY_ERR_CANCELLED = 5 /* a cancel stopped a statement of a verify replay */
 };
 
 enum connection_state {
