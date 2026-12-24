@@ -187,6 +187,38 @@ function run_test
     [[ "$x" != "1" ]] && failexit "ERROR: expected 1 distinct seqno, got $x"
 }
 
+# TRUNCOPLOG names no table, so it must check for OP itself.  DDL on
+# comdb2_oplog is not enough.
+function run_auth_test
+{
+    typeset out
+
+    $CDB2SQL_EXE $CDB2_OPTIONS $DBNAME default - <<'EOF' || failexit "ERROR: auth setup failed"
+put password 'opuser' for 'opuser'
+grant op to 'opuser'
+put password 'ddluser' for 'ddluser'
+grant ddl on comdb2_oplog to 'ddluser'
+set user opuser
+set password opuser
+put authentication on
+EOF
+
+    echo "TRUNCOPLOG as a non-OP user with DDL on comdb2_oplog should fail"
+    out=$(printf 'set user ddluser\nset password ddluser\ntruncoplog 5\n' |
+          $CDB2SQL_EXE $CDB2_OPTIONS $DBNAME default - 2>&1)
+    [[ $? -eq 0 ]] && failexit "ERROR: non-OP truncoplog succeeded: $out"
+    [[ "$out" != *"User does not have OP credentials"* ]] && failexit "ERROR: unexpected error for non-OP truncoplog: $out"
+
+    echo "TRUNCOPLOG as an OP user should succeed"
+    out=$(printf 'set user opuser\nset password opuser\ntruncoplog 5\n' |
+          $CDB2SQL_EXE $CDB2_OPTIONS $DBNAME default - 2>&1)
+    [[ $? -ne 0 ]] && failexit "ERROR: OP truncoplog failed: $out"
+
+    printf 'set user opuser\nset password opuser\nput authentication off\n' |
+        $CDB2SQL_EXE $CDB2_OPTIONS $DBNAME default - >/dev/null 2>&1
+}
+
 setup
 run_test
+run_auth_test
 echo "success"

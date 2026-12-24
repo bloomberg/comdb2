@@ -1051,6 +1051,11 @@ static inline void comdb2Rebuild(Parse *pParse, Token* nm, Token* lnm, int opt,
 
     /* TRUNCOPLOG rebuild */
     if (nm == NULL && lnm == NULL) {
+        /* comdb2_oplog isn't named by the client, so chkAndCopyTableTokens
+         * (and its authenticateSC) never runs here.  Discarding oplog history
+         * strands local replicants, so require OP rather than table DDL. */
+        if (comdb2AuthenticateUserOp(pParse))
+            goto out;
         if (oplog_count < 0) {
             setError(pParse, SQLITE_MISUSE, "oplog count is required");
             goto out;
