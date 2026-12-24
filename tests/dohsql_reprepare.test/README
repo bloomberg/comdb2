@@ -1,0 +1,14 @@
+A parallel (dohsql) query that ran non-parallel before runs in parallel next.
+
+A run that cannot go parallel (dohsql_disable here; also a connection that
+disables it, a transaction mode, ...) prepares a non-parallel plan.  Cached,
+that plan was reused: binding new parameter values re-prepared it inside
+sqlite3_step(), where the switch to parallel failed the query
+(SQLITE_SCHEMA_DOHSQL, "unknown error"), and without parameters the query
+silently stayed non-parallel.
+
+Each case runs non-parallel with some values, then twice with others, with
+parallel enabled: both must succeed and return what a non-parallel run
+returns, and the second must run in parallel (the "stat dohsql" request
+count).  The first may not: a plan prepared under dohsql_disable is cached,
+and its query runs non-parallel until the plan is evicted or re-prepared.

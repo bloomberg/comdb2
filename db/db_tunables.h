@@ -3073,6 +3073,18 @@ REGISTER_TUNABLE("test_sc_finalize_pause_ms",
 
 REGISTER_TUNABLE("dohsql_joins", "Enable to support joins in parallel sql execution (default: on)", TUNABLE_BOOLEAN,
                  &gbl_dohsql_joins, 0, NULL, NULL, NULL, NULL);
+REGISTER_TUNABLE(
+    "dohsql_select_to_sql",
+    "Build parallel (dohsql) sub-queries with sqlite3SelectToSql() instead of the legacy converter (default: off)",
+    TUNABLE_BOOLEAN, &gbl_dohsql_select_to_sql, 0, NULL, NULL, NULL, NULL);
+REGISTER_TUNABLE("dohsql_select_to_sql_check",
+                 "Run the dohsql sub-query converter not in use too, and log how its output differs: 1 parallel, "
+                 "parameters and ORDER BY; 2 also the SQL (default: 0)",
+                 TUNABLE_INTEGER, &gbl_dohsql_select_to_sql_check, 0, NULL, NULL, NULL, NULL);
+REGISTER_TUNABLE("dohsql_legacy_fixes",
+                 "Fix the legacy dohsql sub-query converter: keep DISTINCT and count(DISTINCT x), and inner natural "
+                 "joins (default: on)",
+                 TUNABLE_BOOLEAN, &gbl_dohsql_legacy_fixes, 0, NULL, NULL, NULL, NULL);
 
 REGISTER_TUNABLE("altersc_latency", "Enable tracking master queue latency and delay alter schema changes if too high",
                  TUNABLE_BOOLEAN, &gbl_altersc_latency, 0, NULL, NULL, NULL, NULL);

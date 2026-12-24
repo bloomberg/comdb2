@@ -745,6 +745,10 @@ void sqlite3ParseObjectReset(Parse *pParse){
   assert( pParse->nested==0 );
 #if defined(SQLITE_BUILDING_FOR_COMDB2)
   if( pParse->ast ) ast_destroy(&pParse->ast, db);
+  if( pParse->zShowSql ){
+    sqlite3_free(pParse->zShowSql);
+    pParse->zShowSql = 0;
+  }
   if( pParse->azSrcListOnly ){
     int i;
     for(i=0; i<pParse->nSrcListOnly; i++){
