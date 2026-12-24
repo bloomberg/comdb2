@@ -18,6 +18,7 @@
 #define INCLUDE_SC_RENAME_H
 
 extern int gbl_lightweight_rename;
+extern int gbl_authorize_rename_new_name;
 
 struct ireq;
 int do_rename_table(struct ireq *, struct schema_change_type *, tran_type *);

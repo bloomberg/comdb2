@@ -1,0 +1,24 @@
+# A rename by a user-schema user stays in that user's schema, whatever the
+# authorize_rename_new_name setting.
+set user abcd
+set password abcd
+create table t_rn(i int)$$
+alter table t_rn rename to t_rn2$$
+
+set user mohit
+set password mohit
+select tablename from comdb2_tables where tablename like 't_rn%' order by 1
+put tunable authorize_rename_new_name 0
+
+set user abcd
+set password abcd
+alter table t_rn2 rename to t_rn3$$
+
+set user mohit
+set password mohit
+put tunable authorize_rename_new_name 1
+select tablename from comdb2_tables where tablename like 't_rn%' order by 1
+
+set user abcd
+set password abcd
+drop table t_rn3

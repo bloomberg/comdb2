@@ -1,0 +1,30 @@
+# Renaming a table needs the permission CREATE TABLE would need for the new
+# name. GRANT needs an existing table, so a non-OP password user can't be
+# given DDL on a name that doesn't exist yet.
+
+set user 'user1'
+set password 'password1'
+put password 'rn_password' for 'rn_user'
+create table t_rn(i int)$$
+grant ddl on t_rn to 'rn_user'
+
+set user 'rn_user'
+set password 'rn_password'
+alter table t_rn rename to t_rn2$$
+
+set user 'user1'
+set password 'password1'
+select tablename from comdb2_tables where tablename like 't_rn%' order by 1
+alter table t_rn rename to t_rn2$$
+alter table t_rn2 rename to t_rn$$
+put tunable authorize_rename_new_name 0
+
+set user 'rn_user'
+set password 'rn_password'
+alter table t_rn rename to t_rn3$$
+
+set user 'user1'
+set password 'password1'
+put tunable authorize_rename_new_name 1
+select tablename from comdb2_tables where tablename like 't_rn%' order by 1
+drop table t_rn3
