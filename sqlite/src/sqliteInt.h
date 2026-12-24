@@ -5136,6 +5136,7 @@ char *sqlite3MAppendf(sqlite3*,char*,const char*,...);
   void sqlite3ShowWinFunc(const Window*);
 #endif
   void sqlite3ShowBitvec(Bitvec*);
+  void sqlite3ShowSelectAsSql(const Select*);
 #endif /* defined(SQLITE_BUILDING_FOR_COMDB2) || defined(SQLITE_DEBUG) */
 
 void sqlite3SetString(char **, sqlite3*, const char*);
