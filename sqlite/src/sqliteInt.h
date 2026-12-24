@@ -5136,7 +5136,22 @@ char *sqlite3MAppendf(sqlite3*,char*,const char*,...);
   void sqlite3ShowWinFunc(const Window*);
 #endif
   void sqlite3ShowBitvec(Bitvec*);
+#if defined(SQLITE_BUILDING_FOR_COMDB2)
+  /* SQL text for a Select object, from sqlite3_malloc(); free with sqlite3_free() */
+  char *sqlite3ShowSelectAsSql(const Select*);
+  /* Shows the bound parameter pVar on pOut; nonzero fails the conversion */
+  typedef int (*Select2SqlVar)(void *pArg, const Expr *pVar, sqlite3_str *pOut);
+# define SELECT2SQL_STRICT     0x01 /* NULL rather than <...> for anything not understood */
+# define SELECT2SQL_NO_TAIL    0x02 /* no ORDER BY and LIMIT for the top SELECT */
+# define SELECT2SQL_NO_QUAL    0x04 /* columns without a table qualifier */
+# define SELECT2SQL_VIEW_NAMES 0x08 /* a view in a FROM clause by its name, not its expansion */
+# define SELECT2SQL_SPAN_ALIAS 0x10 /* an unaliased expression column AS its original text */
+  char *sqlite3SelectToSql(const Select*, int flags, Select2SqlVar xVar, void *pVarArg);
+  char *sqlite3ExprToSql(const Select *pScope, const Expr*, int flags, Select2SqlVar xVar,
+                         void *pVarArg);
+#else /* defined(SQLITE_BUILDING_FOR_COMDB2) */
   void sqlite3ShowSelectAsSql(const Select*);
+#endif /* defined(SQLITE_BUILDING_FOR_COMDB2) */
 #endif /* defined(SQLITE_BUILDING_FOR_COMDB2) || defined(SQLITE_DEBUG) */
 
 void sqlite3SetString(char **, sqlite3*, const char*);
