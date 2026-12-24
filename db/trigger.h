@@ -63,8 +63,8 @@ typedef struct trigger_reg {
 
 struct consumer;
 enum consumer_t dbqueue_consumer_type(struct consumer *c);
-int trigger_register(trigger_reg_t *);
-int trigger_unregister(trigger_reg_t *);
+int trigger_register(trigger_reg_t *, const char *sender);
+int trigger_unregister(trigger_reg_t *, const char *sender);
 void trigger_start(const char *);
 int trigger_register_req(trigger_reg_t *);
 int trigger_unregister_req(trigger_reg_t *);
