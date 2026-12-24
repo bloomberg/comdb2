@@ -726,6 +726,7 @@ extern int gbl_legacy_tpt;
 extern int gbl_dohsql_joins;
 extern int gbl_dohsql_select_to_sql;
 extern int gbl_dohsql_legacy_fixes;
+extern int gbl_dohsql_select_to_sql_check;
 extern int gbl_altersc_latency;
 extern int gbl_altersc_delay_usec;
 extern int gbl_altersc_latency_thr;

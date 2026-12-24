@@ -95,6 +95,22 @@ gorun "put tunable dohsql_select_to_sql 1"
 run_mode new
 gorun "put tunable dohsql_select_to_sql 0"
 
+# dohsql_select_to_sql_check 2: each converter checked against the other; the
+# results must not change, and both must build the same parameters, ORDER BY
+# and canonical SQL (only coverage, whether a case runs in parallel, differs)
+check_counts() {
+    $SQLT "exec procedure sys.cmd.send('stat dohsql')" 2>/dev/null |
+        sed -n 's/.*Converter check differences: parallel [0-9]* params \([0-9]*\) order \([0-9]*\) sql \([0-9]*\).*/\1 \2 \3/p'
+}
+checks_before=$(check_counts)
+gorun "put tunable dohsql_select_to_sql_check 2"
+run_mode check values
+gorun "put tunable dohsql_select_to_sql 1"
+run_mode checknew
+gorun "put tunable dohsql_select_to_sql 0"
+gorun "put tunable dohsql_select_to_sql_check 0"
+checks_after=$(check_counts)
+
 # ---- compare
 failed=0
 printf "%-5s %-4s %-4s %-4s %-9s %-9s %-9s %s\n" case old fix new old/base fix/base new/base query | tee -a $output
@@ -124,6 +140,21 @@ for f in cases/*.sql; do
         diff out/base/$n out/old/$n | head -6 | sed 's/^/    /' | tee -a $output
     fi
 done
+
+# ---- the converter check
+for f in cases/*.sql; do
+    n=$(basename $f .sql)
+    if ! cmp -s out/basevals/$n out/check/$n || ! cmp -s out/base/$n out/checknew/$n; then
+        failed=1
+        echo "  case $n: results changed under dohsql_select_to_sql_check" | tee -a $output
+    fi
+done
+echo "converter check differences (params order sql): before [$checks_before] after [$checks_after]" | tee -a $output
+if [[ -z "$checks_after" || "$checks_before" != "$checks_after" ]]; then
+    failed=1
+    echo "  the converters built different parameters, ORDER BY or SQL; see the dohsql converter check messages" |
+        tee -a $output
+fi
 
 # ---- coverage: which cases ran in parallel
 both=0; oldonly=""; newonly=""; neither=0

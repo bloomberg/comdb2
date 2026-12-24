@@ -1610,7 +1610,15 @@ static const struct ShowSqlBinOp *showSqlFindBinOp(int op){
 ** like LIKE, GLOB, REGEXP, MATCH, -> or ->>.  The arguments of the
 ** function are in reverse order for the keyword operators.
 */
-static int showSqlIsInfixFunc(const Expr *pExpr){
+#if defined(SQLITE_BUILDING_FOR_COMDB2)
+/* a function that is a keyword operator: LIKE, GLOB, REGEXP, MATCH */
+static int showSqlIsKeywordFunc(const char *z){
+  return z && (sqlite3StrICmp(z, "like")==0 || sqlite3StrICmp(z, "glob")==0
+            || sqlite3StrICmp(z, "regexp")==0 || sqlite3StrICmp(z, "match")==0);
+}
+#endif /* defined(SQLITE_BUILDING_FOR_COMDB2) */
+
+static int showSqlIsInfixFunc(const ShowSql *x, const Expr *pExpr){
   if( pExpr->op!=TK_FUNCTION ) return 0;
   if( ExprHasProperty(pExpr, EP_TokenOnly) ) return 0;
   if( !ExprUseXList(pExpr) || pExpr->x.pList==0 ) return 0;
@@ -1618,6 +1626,12 @@ static int showSqlIsInfixFunc(const Expr *pExpr){
   if( ExprHasProperty(pExpr, EP_WinFunc) ) return 0;
   if( pExpr->u.zToken==0 ) return 0;
   if( pExpr->u.zToken[0]=='-' ) return pExpr->x.pList->nExpr==2;
+#if defined(SQLITE_BUILDING_FOR_COMDB2)
+  /* canonical: an operator, written as a function call or not */
+  if( (x->flags & SELECT2SQL_CANONICAL) && showSqlIsKeywordFunc(pExpr->u.zToken) ){
+    return 1;
+  }
+#endif /* defined(SQLITE_BUILDING_FOR_COMDB2) */
   return ExprHasProperty(pExpr, EP_InfixFunc);
 }
 
@@ -1650,8 +1664,18 @@ static void showSqlInfix(ShowSql *x, const Expr *pFunc, int bNot){
 ** The parser sets EP_InfixFunc on the TK_NOT, not on the function, for
 ** "X NOT LIKE Y".  Return true if pExpr is such a TK_NOT.
 */
-static int showSqlIsNotInfix(const Expr *pExpr){
-  return pExpr->op==TK_NOT && ExprHasProperty(pExpr, EP_InfixFunc)
+static int showSqlIsNotInfix(const ShowSql *x, const Expr *pExpr){
+  int bInfix = ExprHasProperty(pExpr, EP_InfixFunc);
+#if defined(SQLITE_BUILDING_FOR_COMDB2)
+  /* canonical: NOT like(Y,X) is X NOT LIKE Y */
+  if( (x->flags & SELECT2SQL_CANONICAL) && pExpr->pLeft
+   && pExpr->pLeft->op==TK_FUNCTION && !ExprHasProperty(pExpr->pLeft, EP_TokenOnly)
+   && showSqlIsKeywordFunc(pExpr->pLeft->u.zToken)
+  ){
+    bInfix = 1;
+  }
+#endif /* defined(SQLITE_BUILDING_FOR_COMDB2) */
+  return pExpr->op==TK_NOT && bInfix
       && pExpr->pLeft!=0 && pExpr->pLeft->op==TK_FUNCTION
       && !ExprHasProperty(pExpr->pLeft, EP_TokenOnly)
       && ExprUseXList(pExpr->pLeft) && pExpr->pLeft->x.pList!=0
@@ -1675,11 +1699,11 @@ static const Expr *showSqlSkip(const Expr *p){
 
 /* Return the precedence of the outermost operator of pExpr.  The argument
 ** must already have been passed through showSqlSkip(). */
-static int showSqlPrec(const Expr *pExpr){
+static int showSqlPrec(const ShowSql *x, const Expr *pExpr){
   const struct ShowSqlBinOp *pOp;
   if( (pOp = showSqlFindBinOp(pExpr->op))!=0 ) return pOp->prec;
   switch( pExpr->op ){
-    case TK_NOT:      return showSqlIsNotInfix(pExpr) ? SQLPREC_EQ
+    case TK_NOT:      return showSqlIsNotInfix(x, pExpr) ? SQLPREC_EQ
                                                       : SQLPREC_NOT;
     case TK_ISNULL:
     case TK_NOTNULL:
@@ -1691,7 +1715,7 @@ static int showSqlPrec(const Expr *pExpr){
     case TK_UPLUS:
     case TK_BITNOT:   return SQLPREC_UNARY;
     case TK_FUNCTION: {
-      if( showSqlIsInfixFunc(pExpr) ){
+      if( showSqlIsInfixFunc(x, pExpr) ){
         return pExpr->u.zToken[0]=='-' ? SQLPREC_CONCAT : SQLPREC_EQ;
       }
       break;
@@ -1713,7 +1737,7 @@ static void showSqlExpr(ShowSql *x, const Expr *pExpr, int minPrec){
     sqlite3_str_appendall(p, "NULL");
     return;
   }
-  prec = showSqlPrec(pExpr);
+  prec = showSqlPrec(x, pExpr);
   if( prec<minPrec ) sqlite3_str_append(p, "(", 1);
 
   if( (pOp = showSqlFindBinOp(pExpr->op))!=0 ){
@@ -1805,7 +1829,7 @@ static void showSqlExpr(ShowSql *x, const Expr *pExpr, int minPrec){
         break;
       }
       case TK_NOT: {
-        if( showSqlIsNotInfix(pExpr) ){
+        if( showSqlIsNotInfix(x, pExpr) ){
           showSqlInfix(x, pExpr->pLeft, 1);
           break;
         }
@@ -1894,7 +1918,7 @@ static void showSqlExpr(ShowSql *x, const Expr *pExpr, int minPrec){
 #ifndef SQLITE_OMIT_WINDOWFUNC
         const Window *pWin = 0;
 #endif
-        if( showSqlIsInfixFunc(pExpr) ){
+        if( showSqlIsInfixFunc(x, pExpr) ){
           showSqlInfix(x, pExpr, 0);
           break;
         }
@@ -1970,7 +1994,19 @@ static void showSqlExprList(ShowSql *x, const ExprList *pList, int flags){
   for(i=0; i<pList->nExpr; i++){
     const struct ExprList_item *pItem = &pList->a[i];
     if( i ) sqlite3_str_append(p, ",", 1);
+#if defined(SQLITE_BUILDING_FOR_COMDB2)
+    if( (flags & SHOWSQL_SORT)!=0 && (x->flags & SELECT2SQL_ORDER_ORDINAL)!=0
+     && pItem->u.x.iOrderByCol>0
+    ){
+      sqlite3_str_appendf(p, "%d", pItem->u.x.iOrderByCol);
+    }else
+#endif /* defined(SQLITE_BUILDING_FOR_COMDB2) */
     showSqlExpr(x, pItem->pExpr, 0);
+#if defined(SQLITE_BUILDING_FOR_COMDB2)
+    if( x->flags & SELECT2SQL_NO_ALIAS ){
+      /* no column names */
+    }else
+#endif /* defined(SQLITE_BUILDING_FOR_COMDB2) */
     if( (flags & SHOWSQL_ALIAS)!=0
      && pItem->zEName && pItem->fg.eEName==ENAME_NAME
     ){
@@ -2036,6 +2072,33 @@ static int showSqlHasJoinTerm(const ShowSql *x, const Expr *pWhere,
   return iTerm==iCursor;
 }
 
+#if defined(SQLITE_BUILDING_FOR_COMDB2)
+/*
+** Return true if a term of the AND-connected terms of pWhere that belongs to
+** join cursor iCursor, met before pTerm, is the same as pTerm.
+*/
+static int showSqlEqualBefore(
+  const ShowSql *x,
+  const Expr *pWhere,
+  const Expr *pTerm,
+  int iCursor,
+  int *pbStop
+){
+  int iTerm;
+  if( pWhere==0 || *pbStop ) return 0;
+  iTerm = showSqlJoinCursor(x, pWhere);
+  if( pWhere->op==TK_AND && iTerm<0 ){
+    return showSqlEqualBefore(x, pWhere->pLeft, pTerm, iCursor, pbStop)
+        || showSqlEqualBefore(x, pWhere->pRight, pTerm, iCursor, pbStop);
+  }
+  if( pWhere==pTerm ){
+    *pbStop = 1;
+    return 0;
+  }
+  return iTerm==iCursor && sqlite3ExprCompare(0, (Expr*)pWhere, (Expr*)pTerm, -1)==0;
+}
+#endif /* defined(SQLITE_BUILDING_FOR_COMDB2) */
+
 /*
 ** COMDB2 MODIFICATION.  Append the AND-connected terms of pWhere that
 ** belong to join cursor iCursor (or, for iCursor==-1, the ordinary WHERE
@@ -2056,6 +2119,13 @@ static void showSqlWhereTerms(
     return;
   }
   if( iTerm!=iCursor ) return;
+#if defined(SQLITE_BUILDING_FOR_COMDB2)
+  /* canonical: a term once, as a USING or NATURAL join adds its terms again */
+  if( x->flags & SELECT2SQL_CANONICAL ){
+    int bStop = 0;
+    if( showSqlEqualBefore(x, x->pWhere, pWhere, iCursor, &bStop) ) return;
+  }
+#endif /* defined(SQLITE_BUILDING_FOR_COMDB2) */
   if( !*pbFirst ) sqlite3_str_appendall(x->pOut, " AND ");
   *pbFirst = 0;
   showSqlExpr(x, pWhere, SQLPREC_AND);
@@ -2087,7 +2157,21 @@ static void showSqlSrcList(ShowSql *x, const SrcList *pSrc){
     int bConstraint = (pItem->fg.isUsing && pItem->u3.pUsing!=0)
                    || (!pItem->fg.isUsing && pItem->u3.pOn!=0)
                    || showSqlHasJoinTerm(x, x->pWhere, pItem->iCursor);
+#if defined(SQLITE_BUILDING_FOR_COMDB2)
+    /* canonical: an inner join is a comma join, its conditions are in WHERE */
+    int bCanonInner = (x->flags & SELECT2SQL_CANONICAL)!=0
+                   && (jt & (JT_LEFT|JT_RIGHT))==0;
+    /* canonical: an outer join with its conditions in ON, even for USING
+    ** or NATURAL */
+    int bCanonOuter = (x->flags & SELECT2SQL_CANONICAL)!=0 && !bCanonInner;
+    if( i>0 && bCanonInner ){
+      sqlite3_str_appendall(p, ", ");
+    }else
+#endif /* defined(SQLITE_BUILDING_FOR_COMDB2) */
     if( i>0 ){
+#if defined(SQLITE_BUILDING_FOR_COMDB2)
+      if( !bCanonOuter )
+#endif /* defined(SQLITE_BUILDING_FOR_COMDB2) */
       if( jt & JT_NATURAL ) sqlite3_str_appendall(p, " NATURAL");
       if( (jt & (JT_LEFT|JT_RIGHT))==(JT_LEFT|JT_RIGHT) ){
         sqlite3_str_appendall(p, " FULL JOIN ");
@@ -2134,7 +2218,13 @@ static void showSqlSrcList(ShowSql *x, const SrcList *pSrc){
     }else{
       /* COMDB2 MODIFICATION: a view shown by name has no u4.zDatabase */
       if( !pItem->fg.fixedSchema && !pItem->fg.isSubquery
-       && pItem->u4.zDatabase ){
+       && pItem->u4.zDatabase
+#if defined(SQLITE_BUILDING_FOR_COMDB2)
+       /* canonical: a table of the main database without its qualifier */
+       && !((x->flags & SELECT2SQL_CANONICAL)!=0
+            && sqlite3StrICmp(pItem->u4.zDatabase, "main")==0)
+#endif /* defined(SQLITE_BUILDING_FOR_COMDB2) */
+      ){
         showSqlId(p, pItem->u4.zDatabase);
         sqlite3_str_append(p, ".", 1);
       }
@@ -2155,6 +2245,17 @@ static void showSqlSrcList(ShowSql *x, const SrcList *pSrc){
     }else if( pItem->fg.notIndexed ){
       sqlite3_str_appendall(p, " NOT INDEXED");
     }
+#if defined(SQLITE_BUILDING_FOR_COMDB2)
+    if( bCanonInner ){
+      /* its conditions are in WHERE */
+    }else if( i>0 && bCanonOuter ){
+      if( showSqlHasJoinTerm(x, x->pWhere, pItem->iCursor) ){
+        int bFirst = 1;
+        sqlite3_str_appendall(p, " ON ");
+        showSqlWhereTerms(x, x->pWhere, pItem->iCursor, &bFirst);
+      }
+    }else
+#endif /* defined(SQLITE_BUILDING_FOR_COMDB2) */
     if( i>0 && !(jt & JT_NATURAL) ){
       if( pItem->fg.isUsing ){
         if( pItem->u3.pUsing ){
