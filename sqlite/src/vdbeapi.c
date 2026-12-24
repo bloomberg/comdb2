@@ -2051,6 +2051,19 @@ int sqlite3_stmt_isexplain(sqlite3_stmt *pStmt){
   return pStmt ? ((Vdbe*)pStmt)->explain : 0;
 }
 
+#if defined(SQLITE_BUILDING_FOR_COMDB2)
+/*
+** Return 1 if the statement must not be kept in the statement cache: it could
+** run in parallel, but did not when it was prepared
+*/
+int comdb2_stmt_no_cache(sqlite3_stmt *pStmt){
+  return pStmt ? ((Vdbe*)pStmt)->noStmtCache : 0;
+}
+void comdb2_set_stmt_no_cache(Vdbe *v){
+  v->noStmtCache = 1;
+}
+#endif /* defined(SQLITE_BUILDING_FOR_COMDB2) */
+
 /*
 ** Return true if the prepared statement is in need of being reset.
 */
