@@ -1519,7 +1519,12 @@ __memp_sync_int(dbenv, dbmfp, trickle_max, op, wrotep, restartable,
 					
 					t_ret = thdpool_enqueue(gbl_trickle_thdpool,
 					    trickle_do_work, range, 0, NULL, 0);
-					if (t_ret) {
+					if (t_ret &&
+					    thdpool_get_status(gbl_trickle_thdpool)) {
+						/* pool is stopped, write it ourselves */
+						trickle_do_work(NULL, range, NULL, 0);
+						t_ret = 0;
+					} else if (t_ret) {
 						pt->nwaits++;
 						poll(NULL, 0, 10);
 					}
@@ -1561,7 +1566,12 @@ __memp_sync_int(dbenv, dbmfp, trickle_max, op, wrotep, restartable,
 
 				t_ret = thdpool_enqueue(gbl_trickle_thdpool,
 				    trickle_do_work, range, 0, NULL, 0);
-				if (t_ret) {
+				if (t_ret &&
+				    thdpool_get_status(gbl_trickle_thdpool)) {
+					/* pool is stopped, write it ourselves */
+					trickle_do_work(NULL, range, NULL, 0);
+					t_ret = 0;
+				} else if (t_ret) {
 					pt->nwaits++;
 					poll(NULL, 0, 10);
 				}

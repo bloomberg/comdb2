@@ -1,0 +1,27 @@
+#!/usr/bin/env bash
+bash -n "$0" || exit 1
+
+# With the memptrickle pool stopped ("iopool stop"), a flush used to retry
+# forever to hand its dirty pages to the pool.  It must write them itself.
+
+source ${TESTSROOTDIR}/tools/runit_common.sh
+
+dbnm=$1
+host=$(cdb2sql --tabs ${CDB2_OPTIONS} $dbnm default "select comdb2_host()")
+
+sql() {
+    cdb2sql ${CDB2_OPTIONS} $dbnm --host $host "$@"
+}
+
+sql "create table t1 (i int)" || failexit "create table"
+sql "exec procedure sys.cmd.send('iopool stop')" || failexit "iopool stop"
+# Dirty pages that only a flush can write now
+sql "insert into t1 select value from generate_series(1, 10000)" || failexit "insert"
+
+timeout 60 cdb2sql ${CDB2_OPTIONS} $dbnm --host $host "exec procedure sys.cmd.send('flush')"
+rc=$?
+sql "exec procedure sys.cmd.send('iopool resume')"
+[[ $rc -eq 124 ]] && failexit "flush with a stopped iopool did not finish"
+[[ $rc -ne 0 ]] && failexit "flush with a stopped iopool failed rc $rc"
+
+echo "Success"
