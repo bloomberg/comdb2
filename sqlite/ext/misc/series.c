@@ -89,6 +89,7 @@ typedef struct series_cursor series_cursor;
 struct series_cursor {
   sqlite3_vtab_cursor base;  /* Base class - must be first */
   int isDesc;                /* True to count down rather than up */
+  int isEof;                 /* True if the next step would overflow */
   sqlite3_int64 iRowid;      /* The rowid */
   sqlite3_int64 iValue;      /* Current value ("value") */
   sqlite3_int64 mnValue;     /* Mimimum value ("start") */
@@ -170,9 +171,19 @@ static int seriesClose(sqlite3_vtab_cursor *cur){
 static int seriesNext(sqlite3_vtab_cursor *cur){
   series_cursor *pCur = (series_cursor*)cur;
   if( pCur->isDesc ){
-    pCur->iValue -= pCur->iStep;
+    if( (sqlite3_uint64)pCur->iValue - (sqlite3_uint64)pCur->mnValue
+          < (sqlite3_uint64)pCur->iStep ){
+      pCur->isEof = 1;
+    }else{
+      pCur->iValue -= pCur->iStep;
+    }
   }else{
-    pCur->iValue += pCur->iStep;
+    if( (sqlite3_uint64)pCur->mxValue - (sqlite3_uint64)pCur->iValue
+          < (sqlite3_uint64)pCur->iStep ){
+      pCur->isEof = 1;
+    }else{
+      pCur->iValue += pCur->iStep;
+    }
   }
   pCur->iRowid++;
   return SQLITE_OK;
@@ -216,6 +227,7 @@ static int seriesRowid(sqlite3_vtab_cursor *cur, sqlite_int64 *pRowid){
 */
 static int seriesEof(sqlite3_vtab_cursor *cur){
   series_cursor *pCur = (series_cursor*)cur;
+  if( pCur->isEof ) return 1;
   if( pCur->isDesc ){
     return pCur->iValue < pCur->mnValue;
   }else{
@@ -295,6 +307,7 @@ static int seriesFilter(
     pCur->iValue = pCur->mnValue;
   }
   pCur->iRowid = 1;
+  pCur->isEof = 0;
   return SQLITE_OK;
 }
 
