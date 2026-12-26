@@ -194,6 +194,9 @@ endforeach()
 add_library(partialwrite SHARED partialwrite.c)
 list(APPEND test-tools partialwrite)
 
+add_library(einvalopen SHARED einval_open.c)
+list(APPEND test-tools einvalopen)
+
 add_subdirectory(tcl)
 list(APPEND test-tools tclcdb2)
 

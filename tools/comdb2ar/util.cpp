@@ -321,9 +321,9 @@ std::unique_ptr<fdostream> output_file(
 reopen:
     int fd = open(filename.c_str(), flags, 0666);
     if(fd == -1) {
-        if (EINVAL == errno){
+        if (EINVAL == errno && (flags & O_DIRECT)){
             std::clog << "Turning off directio because of open() err: " << std::strerror(errno) << std::endl;
-            flags ^= O_DIRECT;
+            flags &= ~O_DIRECT;
             goto reopen;
         } else {
             throw Error("Error opening '" + filename + "' for writing");

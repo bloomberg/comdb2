@@ -157,9 +157,9 @@ reopen:
             ss << "missing log file " << filename << std::endl;
             throw SerialiseError(filename, ss.str());
         }
-        else if (EINVAL == errno){
+        else if (EINVAL == errno && (flags & DO_DIRECT)){
             std::clog << "Turning off directio because of open() err: " << std::strerror(errno) << std::endl;
-            flags ^= DO_DIRECT;
+            flags &= ~DO_DIRECT;
             goto reopen;
         }
         else if (ENOENT == errno) {
