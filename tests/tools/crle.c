@@ -316,6 +316,26 @@ static void test_decode()
     fprintf(stderr, "passed %s\n", __func__);
 }
 
+/* Corrupted runs whose decoded size s * (r + 1) does not fit in 32 bits */
+static void test_decode_overflow()
+{
+    uint8_t out[64];
+
+    /* Explicit pattern of size 0 repeated 0xffffffff + 1 times: the copy loop
+     * used to run forever */
+    uint8_t zero_size[] = {0xfd, 0x8f, 0xff, 0xff, 0xff, 0x78, 0x00};
+
+    /* 2-byte pattern repeated 0x80000000 times: the size wrapped to 0 and the
+     * copy loop wrote past the output buffer */
+    uint8_t wrap[] = {0xfd, 0x87, 0xff, 0xff, 0xff, 0x78, 0x02, 0xab, 0xcd};
+
+    alarm(10); /* fail instead of hanging */
+    assert(mydecode(zero_size, sizeof(zero_size), out, sizeof(out)) != 0);
+    assert(mydecode(wrap, sizeof(wrap), out, sizeof(out)) != 0);
+    alarm(0);
+    fprintf(stderr, "passed %s\n", __func__);
+}
+
 static void test_repeat_rev()
 {
     uint8_t buf[N];
@@ -481,6 +501,7 @@ int main(int argc, char *argv[])
     test_encode_repeat();
     test_encode_well_known();
     test_decode();
+    test_decode_overflow();
     test_encode_middle_field();
     test_encode_middle_field_2();
 
