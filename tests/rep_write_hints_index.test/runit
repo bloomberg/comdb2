@@ -5,7 +5,7 @@ bash -n "$0" || exit 1
 # statement writes.
 #
 # A replica does not hint every index leaf its SQL statement reads.  When a
-# two-pass UPDATE or DELETE selects a row for writing (OP_RowSetAdd), the
+# two-pass UPDATE or DELETE selects a row for writing (OP_Comdb2RowHint), the
 # leaves the table's index cursors are on for that row are hinted: the old-key
 # leaves the master's block processor reads.  A one-pass DELETE hints the leaf
 # of the index cursor it ships from.  INSERTs hint no index leaf.
@@ -19,6 +19,9 @@ bash -n "$0" || exit 1
 #   A  single-row UPDATE located through a secondary index: the index leaf and
 #      the data page are hinted (2 pages per statement)
 #   B  DELETE located through a secondary index: same
+#   B2 two-pass DELETE through a secondary index (its WHERE has a subquery):
+#      the plan hints the row before OP_RowSetAdd (OP_Comdb2RowHint, P5 1);
+#      same 2 pages per statement
 #   C  multi-row UPDATE through a dup index (10 rows with consecutive ids per
 #      statement): their leaves and data pages, 2 to 4 pages per statement
 #   D  UPDATE of one row after scanning 600 entries of a dup index: only the
@@ -173,7 +176,20 @@ sqlh ${master} "insert into pt select value, value * 3, value % 2, 0, printf('%0
 check_data
 
 N=40
+# explain_hint <case> <sql> <next opcode> <p5>: the plan has one OP_Comdb2RowHint, with this P5, right before the
+# opcode that stores the rowid of the selected row
+function explain_hint
+{
+    local out n
+    out=$(sqlh ${origin} "explain $2") || fail "$1: explain failed"
+    n=$(echo "$out" | awk -F'\t' '$2 == "Comdb2RowHint"' | wc -l)
+    (( n == 1 )) || fail "$1: $n Comdb2RowHint in the plan of '$2'"
+    echo "$out" | awk -F'\t' -v p5=$4 -v nx=$3 'f { ok = ($2 == nx); exit } $2 == "Comdb2RowHint" { f = 1; if ($7 != p5) exit } END { exit !ok }' ||
+        fail "$1: Comdb2RowHint of '$2' is not followed by $3 or its P5 is not $4"
+}
+
 # A: single-row UPDATE through the secondary index t_a
+explain_hint A "update t set v = v + 1 where a = 21111" Insert 0
 for i in $(seq $N); do echo "update t set v = v + 1 where a = $(( (7000 + 37 * i) * 3 ))"; done > $W/a
 run A $W/a
 (( ONK == N )) || fail "A: $ONK packets for $N statements"
@@ -185,6 +201,16 @@ for i in $(seq $N); do echo "delete from t where a = $(( (9000 + 37 * i) * 3 ))"
 run B $W/b
 (( ON <= 2 * N )) || fail "B: $ON pages, at most 2 per statement"
 at_least B "pages" $ON $((2 * N))
+
+# B2: DELETE through t_a whose WHERE has a correlated subquery: SQLite deletes in two passes (no one-pass with a
+#     subquery), the first pass hints the row's t_a leaf before OP_RowSetAdd; the data page when the delete ships
+explain_hint B2 "delete from t where a = 42111 and exists (select 1 from s where s.id = t.id)" RowSetAdd 1
+for i in $(seq $N); do echo "delete from t where a = $(( (14000 + 37 * i) * 3 )) and exists (select 1 from s where s.id = t.id)"; done > $W/b2
+run B2 $W/b2
+(( ONK == N )) || fail "B2: $ONK packets for $N statements"
+(( ON <= 2 * N )) || fail "B2: $ON pages, at most 2 per statement"
+at_least B2 "pages (index leaf + data page per statement)" $ON $((2 * N))
+[[ "$(sqlh ${master} "select count(*) from t where id between 14037 and $(( 14000 + 37 * N )) and (id - 14000) % 37 = 0")" == "0" ]] || fail "B2: rows left"
 
 # C: multi-row UPDATE through t_g (10 rows per value, consecutive ids): their leaf and data pages, at most 2 of each
 for i in $(seq 20); do echo "update t set v = v + 1 where g = $(( 1500 + 3 * i ))"; done > $W/c

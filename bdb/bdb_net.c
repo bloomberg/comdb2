@@ -740,7 +740,7 @@ void bdb_rwh_mark_ix_row(bdb_cursor_ifn_t *ixcur, unsigned long long genid)
  * reads.  A blob an update leaves unchanged is not hinted if the master surely skips it (inplace blob optimization;
  * see db/osqlsqlthr.c).  The written row's blobs are fetched right before its write (in an UPDATE's write loop, or by
  * a one-pass DELETE's WHERE clause), so a few recent fetches are enough.  A two-pass DELETE hints them when its first
- * pass selects the row (OP_RowSetAdd, db/sqlglue.c).
+ * pass selects the row (OP_Comdb2RowHint, db/sqlglue.c).
  */
 #define RWH_BLOB_MAX 64
 static __thread struct {

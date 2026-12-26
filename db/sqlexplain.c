@@ -1065,6 +1065,12 @@ void get_one_explain_line(struct sqlclntstate *clnt, sqlite3 *hndl, strbuf *out,
         strbuf_appendf(out, "Insert R%d into boolean index in R%d", op->p2,
                        op->p1);
         break;
+    case OP_Comdb2RowHint:
+        strbuf_appendf(out, "Record write hints for the %s of rowid R%d on cursor [%d]",
+                       op->p5 == 1 ? "delete" : "update", op->p2, op->p1);
+        if (op->p3 > 0)
+            strbuf_appendf(out, " and index cursor [%d]", op->p3 - 1);
+        break;
     case OP_RowSetRead:
         strbuf_appendf(
             out,

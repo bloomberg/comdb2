@@ -8353,22 +8353,36 @@ case OP_RowSetAdd: {       /* in1, in2 */
     if( sqlite3VdbeMemSetRowSet(pIn1) ) goto no_mem;
   }
   assert( sqlite3VdbeMemIsRowSet(pIn1) );
-#if defined(SQLITE_BUILDING_FOR_COMDB2)
-  /* comdb2: in a two-pass UPDATE or DELETE, P3 / P5 = the target table
-  ** cursor + 1 / the scan's index cursor + 1 (0 = none), P4 = the integer 1
-  ** for a DELETE: replica write hints, see comdb2_rwh_rowset_add() */
-  if( pOp->p3>0 || pOp->p5>0 ){
-    VdbeCursor *pT = pOp->p3>0 && pOp->p3<=p->nCursor ? p->apCsr[pOp->p3-1] : 0;
-    VdbeCursor *pI = pOp->p5>0 && pOp->p5<=p->nCursor ? p->apCsr[pOp->p5-1] : 0;
-    comdb2_rwh_rowset_add(pT && pT->eCurType==CURTYPE_BTREE ? pT->uc.pCursor : 0,
-                          pI && pI->eCurType==CURTYPE_BTREE ? pI->uc.pCursor : 0,
-                          pOp->p4type==P4_INT32 && pOp->p4.i==1,
-                          pIn2->u.i);
-  }
-#endif /* defined(SQLITE_BUILDING_FOR_COMDB2) */
   sqlite3RowSetInsert((RowSet*)pIn1->z, pIn2->u.i);
   break;
 }
+
+#if defined(SQLITE_BUILDING_FOR_COMDB2)
+/* Opcode: Comdb2RowHint P1 P2 P3 * P5
+** Synopsis: write hints for rowid r[P2] of cursor P1
+**
+** comdb2 replica write hints. The first pass of a two-pass UPDATE or DELETE
+** selects the row whose rowid is in register P2 for writing. P1 is the
+** statement's cursor on the target table, P3 the cursor of the index the
+** scan reads plus 1 (0: none), and P5 is 1 for a DELETE, 0 for an UPDATE.
+** Records the leaves the master will read to write the row; see
+** comdb2_rwh_selected_row(). Does nothing unless the statement records hints.
+*/
+case OP_Comdb2RowHint: {       /* in2 */
+  VdbeCursor *pT, *pI;
+  pIn2 = &aMem[pOp->p2];
+  assert( (pIn2->flags & MEM_Int)!=0 );
+  assert( pOp->p1>=0 && pOp->p1<p->nCursor );
+  assert( pOp->p3>=0 && pOp->p3<=p->nCursor );
+  pT = p->apCsr[pOp->p1];
+  pI = pOp->p3>0 ? p->apCsr[pOp->p3-1] : 0;
+  comdb2_rwh_selected_row(
+      pT && pT->eCurType==CURTYPE_BTREE ? pT->uc.pCursor : 0,
+      pI && pI->eCurType==CURTYPE_BTREE ? pI->uc.pCursor : 0,
+      pOp->p5==1, pIn2->u.i);
+  break;
+}
+#endif /* defined(SQLITE_BUILDING_FOR_COMDB2) */
 
 /* Opcode: RowSetRead P1 P2 P3 * *
 ** Synopsis: r[P3]=rowset(P1)

@@ -221,7 +221,7 @@ int sqlite3WhereUsesDeferredSeek(WhereInfo *pWInfo){
 #if defined(SQLITE_BUILDING_FOR_COMDB2)
 /*
 ** The cursor of the index the outermost loop of pWInfo scans, or -1 (table
-** scan, OR optimization).  For comdb2's replica write hints (OP_RowSetAdd P5).
+** scan, OR optimization).  For comdb2's replica write hints (OP_Comdb2RowHint P3).
 */
 int comdb2WhereScanIdxCur(WhereInfo *pWInfo){
   WhereLoop *pLoop = pWInfo->a[0].pWLoop;

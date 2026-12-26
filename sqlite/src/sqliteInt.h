@@ -5362,8 +5362,8 @@ int comdb2WhereScanIdxCur(WhereInfo*);
 /* Replica write hints: a two-pass UPDATE or DELETE (isDelete) selects the row
 ** with this rowid for writing; record the leaves the master will read for it
 ** (db/sqlglue.c) */
-void comdb2_rwh_rowset_add(BtCursor *pTab, BtCursor *pScanIdx, int isDelete,
-                           i64 rowid);
+void comdb2_rwh_selected_row(BtCursor *pTab, BtCursor *pScanIdx, int isDelete,
+                             i64 rowid);
 #endif /* defined(SQLITE_BUILDING_FOR_COMDB2) */
 void sqlite3ExprCodeLoadIndexColumn(Parse*, Index*, int, int, int);
 int sqlite3ExprCodeGetColumn(Parse*, Table*, int, int, int, u8);
