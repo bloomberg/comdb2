@@ -1,0 +1,95 @@
+#!/usr/bin/env bash
+bash -n "$0" || exit 1
+
+source ${TESTSROOTDIR}/tools/runit_common.sh
+
+# See README.  A replicant that gives up on a queued transaction should get
+# the master to drop it.
+
+dbnm=$1
+[ -z "$dbnm" ] && failexit "need a DB name"
+
+# From lrl.options
+TIMEOUT=2
+# The master's writer stalls this long before it starts a transaction
+STALL=5
+
+master_opt="default"
+replicant_opt="default"
+if [ -n "$CLUSTER" ]; then
+    master=$(getmaster)
+    [ -z "$master" ] && failexit "could not find master"
+    for n in $(getclusternodes); do
+        if [ "$n" != "$master" ]; then
+            replicant=$n
+            break
+        fi
+    done
+    [ -z "$replicant" ] && failexit "no replicant to drive writes from"
+    master_opt="--host $master"
+    replicant_opt="--host $replicant"
+    echo "master=$master replicant=$replicant"
+fi
+
+master_sql()
+{
+    cdb2sql --tabs ${CDB2_OPTIONS} $dbnm $master_opt "$@"
+}
+
+replicant_sql()
+{
+    cdb2sql --tabs ${CDB2_OPTIONS} $dbnm $replicant_opt "$@"
+}
+
+cancelled_commits()
+{
+    master_sql "select value from comdb2_metrics where name = 'osql_cancelled_commits'"
+}
+
+# Insert one row through the replicant while the master is stalled.  The
+# commit must fail: the replicant gives up after TIMEOUT.
+abandon()
+{
+    local start=$SECONDS
+    replicant_sql - >/dev/null 2>&1 <<EOT && failexit "insert $1 succeeded, expected the replicant to give up on it"
+BEGIN
+INSERT INTO t VALUES ($1)
+COMMIT
+EOT
+    echo "insert $1 failed after $((SECONDS - start))s, as expected"
+}
+
+master_sql "CREATE TABLE t (i int)" || failexit "create t"
+
+before=$(cancelled_commits)
+[ -z "$before" ] && failexit "no osql_cancelled_commits metric"
+
+master_sql "put tunable sleep_before_dispatch $STALL" || failexit "stall master"
+
+echo "1. cancel on: the abandoned row must never commit"
+abandon 1
+sleep $((STALL + 2))
+got=$(master_sql "select count(*) from t where i = 1")
+assertres "$got" 0 "abandoned insert 1 committed although the replicant cancelled it"
+after=$(cancelled_commits)
+assertres "$after" $((before + 1)) "master did not count the cancelled transaction"
+
+echo "2. cancel off: the abandoned row commits anyway (the old behaviour)"
+replicant_sql "put tunable osql_cancel_abandoned 0" || failexit "disable cancel"
+abandon 2
+sleep $((STALL + 2))
+got=$(master_sql "select count(*) from t where i = 2")
+assertres "$got" 1 "abandoned insert 2 should have committed with the cancel off"
+assertres "$(cancelled_commits)" "$after" "master cancelled a transaction with the cancel off"
+replicant_sql "put tunable osql_cancel_abandoned 1" || failexit "enable cancel"
+
+echo "3. no stall: writes go through"
+master_sql "put tunable sleep_before_dispatch 0" || failexit "unstall master"
+for i in $(seq 100 109); do
+    replicant_sql "INSERT INTO t VALUES ($i)" >/dev/null || failexit "clean insert $i failed"
+done
+got=$(master_sql "select count(*) from t where i >= 100")
+assertres "$got" 10 "clean inserts missing"
+assertres "$(cancelled_commits)" "$after" "master cancelled a transaction nobody gave up on"
+
+echo "Success"

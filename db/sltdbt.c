@@ -32,6 +32,8 @@
 #include "osqlcomm.h"
 #include "osqlblockproc.h"
 #include "osqlblkseq.h"
+#include "osqlsession.h"
+#include "comdb2uuid.h"
 #include "logmsg.h"
 #include "reqlog.h"
 #include <plhash_glue.h>
@@ -52,6 +54,7 @@ hash_t *gbl_opcode_hash;
 
 /* Debug-tunable to help coerce system into distributed deadlock */
 int gbl_debug_sleep_before_dispatch = 0;
+int64_t gbl_osql_cancelled_commits = 0; /* dispatched sessions dropped, the replicant gave up on them */
 
 /* this is dumb, but it doesn't need to be clever for now */
 int a2req(const char *s)
@@ -183,6 +186,19 @@ static int handle_op_local(struct ireq *iq, int (*init)(struct ireq *),
     if (sleep_before_dispatch > 0) {
         logmsg(LOGMSG_DEBUG, "%s sleeping %d before dispatching\n", __func__, sleep_before_dispatch);
         sleep(sleep_before_dispatch);
+    }
+
+    /* The replicant may have given up while this sat in the queue.  If so,
+       nobody is waiting for the result: drop it rather than run it. */
+    if (iq->sorese && osql_sess_start(iq->sorese)) {
+        uuidstr_t us;
+        ATOMIC_ADD64(gbl_osql_cancelled_commits, 1);
+        logmsg(LOGMSG_INFO, "%s: dropping rqid=%llx uuid=%s from %s, cancelled by the replicant after %lld ms queued\n",
+               __func__, iq->sorese->rqid, comdb2uuidstr(iq->sorese->uuid, us), iq->sorese->target_host,
+               (long long)(comdb2_time_epochus() - iq->sorese->sess_endus) / 1000);
+        iq->where = "cancelled by replicant";
+        rc = ERR_NOMASTER;
+        goto done;
     }
 
 retry:
@@ -589,7 +605,9 @@ int handle_ireq(struct ireq *iq)
                 return rc;
             }
 
-            sorese_send_rc(iq, rc);
+            /* the replicant cancelled it and is no longer listening */
+            if (!osql_sess_is_cancelled(iq->sorese))
+                sorese_send_rc(iq, rc);
 
         } else if (iq->is_dumpresponse) {
             signal_buflock(iq->request_data);

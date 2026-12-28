@@ -92,6 +92,13 @@ int osql_repository_cancelall(void);
 int osql_repository_session_exists(unsigned long long rqid, uuid_t uuid,
                                    int *rows_affected);
 
+/**
+ * Replicant "host" gave up on session "uuid" after sending its done.  If the
+ * session is dispatched but no writer thread has started it, mark it so the
+ * writer drops it.  Returns 1 if it was cancelled.
+ */
+int osql_repository_cancel(uuid_t uuid, const char *host);
+
 void osql_repository_for_each(void *arg, int (*func)(void *, void *));
 
 #endif

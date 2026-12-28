@@ -87,6 +87,8 @@ static int check_osql_capacity(struct sql_thread *thd);
 static int osql_begin(struct sqlclntstate *clnt, int type, int keep_rqid);
 static int osql_end(struct sqlclntstate *clnt);
 static int osql_wait(struct sqlclntstate *clnt);
+static void osql_cancel_abandoned(struct sqlclntstate *clnt);
+int gbl_osql_cancel_abandoned = 0;
 
 static int osql_sock_restart(struct sqlclntstate *clnt, int maxretries, int keep_session, int is_final);
 
@@ -1212,6 +1214,10 @@ retry:
             abort();
         }
         rc = osql_wait(clnt);
+        /* We stopped waiting (rc -6) or lost touch with the master (-109): tell it
+           to drop the transaction if it hasn't started it yet */
+        if (rc || osql->xerr.errval == -109 /* SQLHERR_MASTER_TIMEOUT */)
+            osql_cancel_abandoned(clnt);
         if (rc) {
             rcout = SQLITE_CLIENT_CHANGENODE;
             logmsg(LOGMSG_ERROR, "%s line %d setting rcout to (%d) from %d\n", 
@@ -1852,6 +1858,28 @@ static int osql_send_abort_logic(struct sqlclntstate *clnt, int nettype)
     osql->replicant_numops = 0;
 
     return rc;
+}
+
+/* We have given up waiting for the master to commit this transaction and the
+ * client will hear an error, but the master may still have it queued behind
+ * other work, and would run it with no-one waiting for the result.  Ask it to
+ * drop the session unless it already started.  Off by default: a master that
+ * doesn't know NET_OSQL_CANCEL_UUID drops the connection it arrives on. */
+static void osql_cancel_abandoned(struct sqlclntstate *clnt)
+{
+    osqlstate_t *osql = &clnt->osql;
+
+    if (!gbl_osql_cancel_abandoned || clnt->use_2pc || clnt->is_coordinator || clnt->is_participant ||
+        clnt->dbtran.dtran)
+        return;
+
+    uuidstr_t us;
+    logmsg(LOGMSG_INFO, "%s: asking master %s to drop rqid=%llx uuid=%s\n", __func__, osql->target_host, osql->rqid,
+           comdb2uuidstr(osql->uuid, us));
+
+    int rc = osql_comm_send_cancel(osql->target_host, osql->uuid);
+    if (rc)
+        logmsg(LOGMSG_WARN, "%s: failed to send cancel rc=%d\n", __func__, rc);
 }
 
 static int check_osql_capacity_int(struct sqlclntstate *clnt)

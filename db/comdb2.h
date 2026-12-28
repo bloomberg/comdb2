@@ -3609,6 +3609,7 @@ extern int gbl_berkdb_iomap;
 
 extern int gbl_requeue_on_tran_dispatch;
 extern long long gbl_verify_tran_replays;
+extern int64_t gbl_osql_cancelled_commits;
 
 extern int gbl_repscore;
 

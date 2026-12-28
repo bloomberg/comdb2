@@ -1,0 +1,15 @@
+A replicant waits SOSQL_MAX_COMMIT_WAIT_SEC for the master to commit a
+transaction, then gives up and returns an error to the client.  The master
+does not know: if the transaction is still queued behind other work, it runs
+it anyway, for nobody.  With osql_cancel_abandoned on, the replicant sends
+NET_OSQL_CANCEL_UUID when it gives up, and the master drops the session if no
+writer thread has started it yet.
+
+The test stalls the master's writer (sleep_before_dispatch) longer than the
+replicant waits, so every transaction is abandoned while it is "queued":
+
+  1. cancel on:  the commit fails, and the row never appears; the master
+                 counts it in osql_cancelled_commits.
+  2. cancel off: the commit fails the same way, but the row appears once the
+                 master gets to it -- the behaviour this change fixes.
+  3. no stall:   writes go through normally.

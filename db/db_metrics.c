@@ -130,6 +130,7 @@ struct comdb2_metrics_store {
     int64_t reprepares;
     int64_t nonsql;
     int64_t vreplays;
+    int64_t osql_cancelled_commits;
     int64_t nsslfullhandshakes;
     int64_t nsslpartialhandshakes;
     double weighted_queue_depth;
@@ -395,6 +396,8 @@ comdb2_metric gbl_metrics[] = {
      STATISTIC_COLLECTION_TYPE_CUMULATIVE, &stats.reprepares, NULL},
     {"verify_replays", "Number of replays on verify errors", STATISTIC_INTEGER, STATISTIC_COLLECTION_TYPE_CUMULATIVE,
      &stats.vreplays, NULL},
+    {"osql_cancelled_commits", "Transactions the master dropped from its queue because the replicant gave up on them",
+     STATISTIC_INTEGER, STATISTIC_COLLECTION_TYPE_CUMULATIVE, &stats.osql_cancelled_commits, NULL},
     {"nsslfullhandshakes", "Number of SSL full handshakes", STATISTIC_INTEGER, STATISTIC_COLLECTION_TYPE_CUMULATIVE,
      &stats.nsslfullhandshakes, NULL},
     {"nsslpartialhandshakes", "Number of SSL partial handshakes", STATISTIC_INTEGER,
@@ -959,6 +962,7 @@ int refresh_metrics(void)
     }
     stats.diskspace = refresh_diskspace(thedb, trans);
     stats.vreplays = gbl_verify_tran_replays;
+    stats.osql_cancelled_commits = ATOMIC_LOAD64(gbl_osql_cancelled_commits);
     stats.nsslfullhandshakes = gbl_ssl_num_full_handshakes;
     stats.nsslpartialhandshakes = gbl_ssl_num_partial_handshakes;
     stats.auth_allowed = gbl_num_auth_allowed;

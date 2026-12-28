@@ -46,6 +46,8 @@ struct sess_impl {
 
     unsigned dispatched : 1; /* Set when session is dispatched to handle_buf */
     unsigned terminate : 1;  /* Set when this session is about to be terminated */
+    unsigned started : 1;    /* Set when a writer thread starts running the dispatched session */
+    unsigned cancelled : 1;  /* Set when the replicant gave up on the dispatched session before it started */
 
     pthread_mutex_t mtx; /* dispatched/terminate/clients protection */
 };
@@ -503,6 +505,62 @@ failed_stream:
     osql_sess_close(&sess, 1);
 
     return rc;
+}
+
+/**
+ * The replicant stopped waiting for a dispatched session (NET_OSQL_CANCEL_UUID).  If no writer thread has started the
+ * session yet, mark it cancelled so the writer drops it.  Once started, it runs to the end: stopping it then means
+ * aborting a transaction that may be most of the way done. Returns 1 if the session was cancelled, 0 otherwise.
+ *
+ * NOTE: this should be called under osql repository lock
+ */
+int osql_sess_cancel(osql_sess_t *psess)
+{
+    sess_impl_t *sess = psess->impl;
+    int cancelled = 0;
+
+    /* 2pc sessions are driven by the coordinator, not the replicant */
+    if (psess->dist_txnid || psess->is_coordinator || psess->is_participant)
+        return 0;
+
+    Pthread_mutex_lock(&sess->mtx);
+    if (sess->dispatched && !sess->started) {
+        sess->cancelled = 1;
+        cancelled = 1;
+    }
+    Pthread_mutex_unlock(&sess->mtx);
+
+    return cancelled;
+}
+
+/**
+ * A writer thread is about to run a dispatched session.
+ * Returns 0 if it may, 1 if the replicant cancelled the session first.
+ */
+int osql_sess_start(osql_sess_t *psess)
+{
+    sess_impl_t *sess = psess->impl;
+    int cancelled;
+
+    Pthread_mutex_lock(&sess->mtx);
+    cancelled = sess->cancelled;
+    if (!cancelled)
+        sess->started = 1;
+    Pthread_mutex_unlock(&sess->mtx);
+
+    return cancelled;
+}
+
+int osql_sess_is_cancelled(osql_sess_t *psess)
+{
+    sess_impl_t *sess = psess->impl;
+    int cancelled;
+
+    Pthread_mutex_lock(&sess->mtx);
+    cancelled = sess->cancelled;
+    Pthread_mutex_unlock(&sess->mtx);
+
+    return cancelled;
 }
 
 int osql_sess_queryid(osql_sess_t *sess)
