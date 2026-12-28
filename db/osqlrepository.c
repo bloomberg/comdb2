@@ -367,6 +367,34 @@ int osql_repository_session_exists(unsigned long long rqid, uuid_t uuid,
     return exists;
 }
 
+int osql_repository_cancel(uuid_t uuid, const char *host)
+{
+    if (!theosql)
+        return 0;
+
+    int cancelled = 0;
+    unsigned long long rqid = 0;
+
+    /* The session can't be closed while we hold the lock: osql_sess_close
+       removes it from the repository first */
+    Pthread_mutex_lock(&theosql->hshlck);
+    osql_sess_t *sess = _get_sess(uuid);
+    if (sess && sess->target_host != host)
+        sess = NULL; /* only the replicant that sent it can cancel it */
+    if (sess) {
+        rqid = sess->rqid;
+        cancelled = osql_sess_cancel(sess);
+    }
+    Pthread_mutex_unlock(&theosql->hshlck);
+
+    if (sess) {
+        uuidstr_t us;
+        logmsg(LOGMSG_INFO, "%s: rqid=%llx uuid=%s %s\n", __func__, rqid, comdb2uuidstr(uuid, us),
+               cancelled ? "cancelled before it started" : "already running, not cancelled");
+    }
+    return cancelled;
+}
+
 void osql_repository_for_each(void *arg, int (*func)(void *, void *))
 {
     if (!theosql)

@@ -24,6 +24,7 @@
 #include "sqloffload.h"
 #include "osqlcheckboard.h"
 #include "osqlrepository.h"
+#include "intern_strings.h"
 #include "osqlblockproc.h"
 #include <compile_time_assert.h>
 #include <netinet/in.h>
@@ -3492,6 +3493,8 @@ static void net_sorese_signal(void *hndl, void *uptr, char *fromnode,
                               struct interned_string *frominterned,
                               int usertype, void *dtap, int dtalen,
                               uint8_t is_tcp);
+static void net_osql_cancel(void *hndl, void *uptr, char *fromhost, struct interned_string *frominterned, int usertype,
+                            void *dtap, int dtalen, uint8_t is_tcp);
 
 static void net_startthread_rtn(void *arg);
 static void net_stopthread_rtn(void *arg);
@@ -3647,6 +3650,9 @@ int osql_comm_init(struct dbenv *dbenv)
                          "osql_master_check_uuid", net_osql_master_check);
     net_register_handler(tmp->handle_sibling, NET_OSQL_MASTER_CHECKED_UUID,
                          "osql_master_checked_uuid", net_osql_master_checked);
+
+    /* Always accept it; replicants send it only with osql_cancel_abandoned */
+    net_register_handler(tmp->handle_sibling, NET_OSQL_CANCEL_UUID, "osql_cancel_uuid", net_osql_cancel);
 
     /* this guy will terminate pending requests */
     net_register_hostdown(tmp->handle_sibling, net_osql_nodedwn);
@@ -4075,6 +4081,61 @@ int osql_comm_send_poke(const char *tohost, unsigned long long rqid,
     }
 
     return rc;
+}
+
+/**
+ * Tell "tohost" (the master) that we stopped waiting for session "uuid", so it
+ * drops the session if no writer thread has started it.
+ *
+ */
+int osql_comm_send_cancel(const char *tohost, uuid_t uuid)
+{
+    if (tohost == gbl_myhostname) {
+        osql_repository_cancel(uuid, gbl_myhostname);
+        return 0;
+    }
+
+    uint8_t buf[OSQLCOMM_POKE_UUID_TYPE_LEN];
+    uint8_t *p_buf = buf, *p_buf_end = p_buf + OSQLCOMM_POKE_UUID_TYPE_LEN;
+    osql_poke_uuid_t poke = {{0}};
+
+    poke.tstamp = comdb2_time_epoch();
+    comdb2uuidcpy(poke.uuid, uuid);
+
+    if (!osqlcomm_poke_uuid_type_put(&poke, p_buf, p_buf_end)) {
+        logmsg(LOGMSG_ERROR, "%s:%s returned NULL\n", __func__, "osqlcomm_poke_uuid_type_put");
+        return -1;
+    }
+
+    /* Try once: the cancel is only an optimization, and the client is still
+       waiting for its error.  If the master stopped reading and the offload
+       queue filled, offload_net_send would retry for minutes; drop it instead. */
+    osql_comm_t *comm = get_thecomm();
+    if (!comm)
+        return -1;
+    return net_send_tail(comm->handle_sibling, tohost, NET_OSQL_CANCEL_UUID, buf, sizeof(buf), 1, NULL, 0);
+}
+
+static void net_osql_cancel(void *hndl, void *uptr, char *fromhost, struct interned_string *frominterned, int usertype,
+                            void *dtap, int dtalen, uint8_t is_tcp)
+{
+    uint8_t *p_buf = dtap;
+    uint8_t *p_buf_end = p_buf + dtalen;
+    osql_poke_uuid_t poke;
+
+    if (dtap == NULL || dtalen != OSQLCOMM_POKE_UUID_TYPE_LEN) {
+        logmsg(LOGMSG_ERROR, "%s:%d invalid data length %d from %s\n", __func__, __LINE__, dtalen, fromhost);
+        return;
+    }
+
+    if (db_is_exiting())
+        return;
+
+    if (!osqlcomm_poke_uuid_type_get(&poke, p_buf, p_buf_end)) {
+        logmsg(LOGMSG_ERROR, "%s:%d invalid data length %d from %s\n", __func__, __LINE__, dtalen, fromhost);
+        return;
+    }
+    osql_repository_cancel(poke.uuid, intern(fromhost));
 }
 
 static int osql_net_type_to_net_uuid_type(int type)
