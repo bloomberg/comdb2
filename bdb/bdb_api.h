@@ -1972,6 +1972,8 @@ int bdb_tbl_op_access_delete(bdb_state_type *bdb_state, tran_type *input_trans,
                              int command_type, const char *tblname, const char *username,
                              int *bdberr);
 
+int bdb_tbl_access_delete_all_tran(tran_type *tran, const char *tblname, int *bdberr);
+int bdb_tbl_access_userschema_delete_all_tran(tran_type *tran, const char *username, int *bdberr);
 int bdb_del_all_table_access(bdb_state_type *bdb_state, tran_type *tran,
                              const char *table_name);
 int bdb_del_all_user_access(bdb_state_type *bdb_state, tran_type *tran,

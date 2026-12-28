@@ -1,0 +1,6 @@
+(rows inserted=1)
+(rows inserted=1)
+[select * from t21] failed with rc -106 Read access denied to t21 for user pw21 bdberr=15
+[select * from t21] failed with rc -106 Read access denied to t21 for user ghost21 bdberr=15
+(i=1)
+(i=2)

@@ -1,0 +1,29 @@
+# PUT PASSWORD OFF removes only that user's userschema grant
+set user mohit
+set password mohit
+put password 'u14' for 'u14'
+put password 'u14x' for 'u14x'
+grant userschema s14 to u14
+grant userschema s14x to u14x
+put password off for 'u14'
+put password 'u14' for 'u14'
+grant op to u14
+grant op to u14x
+
+set user u14
+set password u14
+create table t14(i int)$$
+
+set user u14x
+set password u14x
+create table t14(i int)$$
+
+set user mohit
+set password mohit
+# revoking a grant that is already gone is not an error
+revoke userschema s14 from u14
+select tablename from comdb2_tables where tablename like 't14@%' order by 1;
+drop table 't14@u14'
+drop table 't14@s14x'
+put password off for 'u14'
+put password off for 'u14x'

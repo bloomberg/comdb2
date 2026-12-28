@@ -10845,6 +10845,57 @@ int bdb_user_get_all(char ***users, int *num)
     return bdb_user_get_all_tran(NULL, users, num);
 }
 
+static int kv_del_keys(tran_type *tran, void *k, size_t klen, int *bdberr)
+{
+    void **keys = NULL;
+    int n = 0;
+    int rc = kv_get_keys(tran, k, klen, &keys, &n, bdberr);
+    for (int i = 0; i < n; ++i) {
+        if (rc == 0)
+            rc = kv_del(tran, keys[i], bdberr);
+        free(keys[i]);
+    }
+    free(keys);
+    return rc;
+}
+
+/* Delete every READ, WRITE and OP grant on a table, whoever the grantee is. */
+int bdb_tbl_access_delete_all_tran(tran_type *tran, const char *tblname, int *bdberr)
+{
+    uint8_t key[LLMETA_IXLEN];
+    struct llmeta_tbl_access ta = {0};
+    struct llmeta_tbl_op_access op = {0};
+    int types[] = {LLMETA_TABLE_USER_READ, LLMETA_TABLE_USER_WRITE};
+    int rc = 0;
+
+    strncpy0(ta.tablename, tblname, sizeof(ta.tablename));
+    for (size_t i = 0; i < sizeof(types) / sizeof(types[0]) && rc == 0; ++i) {
+        ta.file_type = types[i];
+        memset(key, 0, sizeof(key));
+        llmeta_tbl_access_put(&ta, key, key + sizeof(key));
+        rc = kv_del_keys(tran, key, offsetof(struct llmeta_tbl_access, username), bdberr);
+    }
+    if (rc)
+        return rc;
+
+    op.file_type = LLMETA_TABLE_USER_OP;
+    strncpy0(op.tablename, tblname, sizeof(op.tablename));
+    memset(key, 0, sizeof(key));
+    llmeta_tbl_op_access_put(&op, key, key + sizeof(key));
+    return kv_del_keys(tran, key, offsetof(struct llmeta_tbl_op_access, username), bdberr);
+}
+
+/* Delete the userschema grant of a user. */
+int bdb_tbl_access_userschema_delete_all_tran(tran_type *tran, const char *username, int *bdberr)
+{
+    uint8_t key[LLMETA_IXLEN] = {0};
+    struct llmeta_tbl_access ta = {.file_type = LLMETA_TABLE_USER_SCHEMA};
+
+    strncpy0(ta.tablename, username, sizeof(ta.tablename));
+    llmeta_tbl_access_put(&ta, key, key + sizeof(key));
+    return kv_del_keys(tran, key, offsetof(struct llmeta_tbl_access, username), bdberr);
+}
+
 /*
  * For now, this will not delete the old page sizes; it will create new sizes
  * under the new

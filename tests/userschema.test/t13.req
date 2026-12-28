@@ -1,0 +1,18 @@
+# PUT PASSWORD OFF must also remove the user's userschema grant
+set user mohit
+set password mohit
+put password 'u13' for 'u13'
+grant userschema s13 to u13
+put password off for 'u13'
+put password 'u13' for 'u13'
+
+# the recreated 'u13' must not inherit schema s13
+set user u13
+set password u13
+create table t13(i int)$$
+
+set user mohit
+set password mohit
+select tablename from comdb2_tables where tablename like 't13@%' order by 1;
+drop table 't13@u13'
+put password off for 'u13'
