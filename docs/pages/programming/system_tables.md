@@ -307,22 +307,6 @@ takes a transaction's locks before it applies any records. They carry a
 Rows with `fingerprint_role='W'` carry a `fingerprint` only when the
 `osql_send_fingerprint` tunable is enabled.
 
-## comdb2_logical_operations
-
-Lists all logical operations
-
-    comdb2_logical_operations(commitlsn, opnum, operation, tablename, oldgenid,
-                              oldrecord, genid, record)
-
-* `commitlsn` - Log sequence number
-* `opnum` - Index of operation within a transaction
-* `operation` - Type of logical operation
-* `tablename` - Table name
-* `oldgenid` - Old record's generation Id
-* `oldrecord` - Old record
-* `genid` -  New record's generation Id
-* `record` - New record
-
 ## comdb2_metrics
 
 Shows various operational and performance metrics.
