@@ -5167,8 +5167,10 @@ void sqlengine_work_appsock(struct sqlthdstate *thd, struct sqlclntstate *clnt)
     if ((gbl_uses_externalauth || gbl_uses_externalauth_connect) && !(clnt->admin && gbl_admin_bypass_externalauth) &&
         !clnt->current_user.bypass_auth && clnt->osql.replay == OSQL_RETRY_NONE)
         clnt->authdata = get_authdata(clnt); /* drops the last statement's old authn; verify retries keep it */
-    if (clnt->osql.replay == OSQL_RETRY_NONE)
-        reset_authz_hash(clnt, 0); /* authz_cache is per statement */
+    if (clnt->osql.replay == OSQL_RETRY_NONE) {
+        reset_authz_hash(clnt, 0);    /* authz_cache is per statement */
+        clnt->allow_make_request = 0; /* and so is a passed Connect check */
+    }
     clnt_change_state(clnt, CONNECTION_RUNNING);
     clnt->osql.timings.query_dispatched = osql_log_time();
 

@@ -1,0 +1,51 @@
+#!/usr/bin/env bash
+bash -n "$0" || exit 1
+
+# A passed Connect check holds for one statement. A later statement on the same
+# connection is checked again, so a different identity or a revoked Connect is refused.
+
+source ${TESTSROOTDIR}/tools/runit_common.sh
+
+dbnm=$1
+[[ -z "$dbnm" ]] && failexit "need a DB name"
+
+SA="${TESTSBUILDDIR}/simpleauth_test ${dbnm}"
+OP="bpi:procauth:cluster:test:user:op:bpkg:setup"
+A="bpi:procauth:cluster:test:user:a:bpkg:app"
+B="bpi:procauth:cluster:test:user:b:bpkg:app"
+DENIED="isn't allowed to make request on this db"
+
+sa() { $SA "$OP" "$@"; }
+
+sa "create table if not exists comdb2_simple_auth(cluster cstring(20) default '*', user cstring(20) default '*', bpkg cstring(50) default '*', verb cstring(20) default '*', resourcetype cstring(20) default '*', resourcename cstring(50) default '*')" \
+    "create unique index if not exists comdb2_simple_auth_ix on comdb2_simple_auth(cluster, user, bpkg, verb, resourcetype, resourcename)" \
+    "insert into comdb2_simple_auth values('*', 'op', 'setup', '*', '*', '*') on conflict do nothing" \
+    "create table t1(a int)" "insert into t1 values(1)" || failexit "setup failed"
+
+# a may do anything; b may read t1 but not connect
+sa "insert into comdb2_simple_auth values('*', 'a', 'app', '*', '*', '*') on conflict do nothing" \
+    "insert into comdb2_simple_auth values('*', 'b', 'app', 'Read', 'table', 't1') on conflict do nothing" \
+    "delete from comdb2_simple_auth where cluster='*' and user='*' and bpkg='*' and resourcename='*' and verb in ('*', 'Connect')" ||
+    failexit "policy setup failed"
+
+echo "TEST 1: b cannot connect"
+out=$($SA "$B" "select a from t1" 2>&1) && failexit "b was allowed: $out"
+[[ "$out" == *"$DENIED"* ]] || failexit "wrong error for b: $out"
+
+echo "TEST 2: b on a connection a passed Connect on"
+out=$($SA "$A" "select a from t1" "@id=$B" "select a from t1" 2>&1) && failexit "b reused a's Connect: $out"
+[[ "$out" == *"(a=1)"* && "$out" == *"$DENIED"* ]] || failexit "wrong statement failed: $out"
+
+echo "TEST 3: a's Connect revoked while its connection is open"
+$SA "$A" "select 1 as x" "select sleep(4) as s" "select 2 as x" > revoke.out 2>&1 &
+pid=$!
+sleep 2
+sa "delete from comdb2_simple_auth where user='a'" || failexit "revoke failed"
+wait $pid && failexit "revoked a was allowed: $(cat revoke.out)"
+out=$(cat revoke.out)
+[[ "$out" == *"(x=1)"* && "$out" == *"[select 2 as x] failed"* && "$out" == *"$DENIED"* ]] ||
+    failexit "wrong statement failed: $out"
+
+sa "insert into comdb2_simple_auth values('*', '*', '*', '*', '*', '*') on conflict do nothing" || true
+echo "Success"
+exit 0
