@@ -47,7 +47,6 @@ extern const sqlite3_module systblTransactionLogsModule;
 extern const sqlite3_module systblMetricsModule;
 extern const sqlite3_module systblTimeseriesModule;
 extern const sqlite3_module systblReplStatsModule;
-extern const sqlite3_module systblLogicalOpsModule;
 extern const sqlite3_module systblSystabsModule;
 extern const sqlite3_module systblFdbInfoModule;
 extern const sqlite3_module systblFilesModule;

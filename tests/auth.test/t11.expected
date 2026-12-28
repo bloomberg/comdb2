@@ -36,7 +36,6 @@
 (1=1)
 [select 1 from comdb2_fingerprints limit 1] failed with rc -106 authorization denied
 [select 1 from comdb2_locks limit 1] failed with rc -106 authorization denied
-[select 1 from comdb2_logical_operations limit 1] failed with rc -106 authorization denied
 [select 1 from comdb2_metrics limit 1] failed with rc -106 authorization denied
 [select 1 from comdb2_net_userfuncs limit 1] failed with rc -106 authorization denied
 [select 1 from comdb2_opcode_handlers limit 1] failed with rc -106 authorization denied
@@ -65,7 +64,6 @@
 [select 1 from comdb2_clientstats limit 1] failed with rc -106 authorization denied
 (1=1)
 [select 1 from comdb2_locks limit 1] failed with rc -106 authorization denied
-[select 1 from comdb2_logical_operations limit 1] failed with rc -106 authorization denied
 [select 1 from comdb2_net_userfuncs limit 1] failed with rc -106 authorization denied
 [select 1 from comdb2_opcode_handlers limit 1] failed with rc -106 authorization denied
 [select 1 from comdb2_plugins limit 1] failed with rc -106 authorization denied
@@ -96,7 +94,6 @@
 (1=1)
 [select 1 from comdb2_fingerprints limit 1] failed with rc -106 authorization denied
 [select 1 from comdb2_locks limit 1] failed with rc -106 authorization denied
-[select 1 from comdb2_logical_operations limit 1] failed with rc -106 authorization denied
 [select 1 from comdb2_metrics limit 1] failed with rc -106 authorization denied
 [select 1 from comdb2_net_userfuncs limit 1] failed with rc -106 authorization denied
 [select 1 from comdb2_opcode_handlers limit 1] failed with rc -106 authorization denied

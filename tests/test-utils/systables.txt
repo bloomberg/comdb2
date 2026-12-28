@@ -24,7 +24,6 @@ comdb2_keys
 comdb2_keywords
 comdb2_limits
 comdb2_locks
-comdb2_logical_operations
 comdb2_memstats
 comdb2_metrics
 comdb2_net_userfuncs
