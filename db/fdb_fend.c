@@ -4489,6 +4489,9 @@ void fdb_client_set_identityBlob(sqlclntstate *clnt, cdb2_hndl_tp *hndl)
         cdb2_setIdentityBlob(hndl, externalComdb2getAuthIdBlob(clnt->authdata));
     } else if (clnt->use_db_identity) {
         cdb2_setDbIdentityBlob(hndl);
+    } else {
+        /* drop the previous request's identity; it pointed into a freed protobuf */
+        cdb2_setIdentityBlob(hndl, NULL);
     }
 }
 
