@@ -1,0 +1,11 @@
+# The replicant gives up on the commit rc after this long.  The master's
+# writer stalls longer (sleep_before_dispatch in runit), standing in for a
+# deep queue.
+setattr SOSQL_MAX_COMMIT_WAIT_SEC 2
+
+# A commit-wait timeout surfaces as ERR_NOMASTER, which the replicant normally
+# retries as a master swing.  Make it terminal so each statement abandons
+# exactly one transaction.
+survive_n_master_swings 0
+
+osql_cancel_abandoned on

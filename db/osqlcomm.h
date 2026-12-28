@@ -392,6 +392,8 @@ int osql_send_del_qdb_logic(struct sqlclntstate *, char *, genid_t);
  * Send a "POKE" message to "tonode" inquering about session "rqid"
  *
  */
+int osql_comm_send_cancel(const char *tohost, uuid_t uuid);
+
 int osql_comm_send_poke(const char *tonode, unsigned long long rqid,
                         uuid_t uuid, int type);
 

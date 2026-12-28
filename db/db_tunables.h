@@ -378,6 +378,10 @@ REGISTER_TUNABLE("debug_all_prepare_abort", "Prepare and abort all transactions.
                  &gbl_all_prepare_abort, 0, NULL, NULL, NULL, NULL);
 REGISTER_TUNABLE("debug_all_prepare_leak", "Prepare and leak all transactions. (Default: off)", TUNABLE_BOOLEAN,
                  &gbl_all_prepare_leak, 0, NULL, NULL, NULL, NULL);
+REGISTER_TUNABLE("osql_cancel_abandoned",
+                 "When a replicant gives up waiting for the master to commit a transaction, ask the master to drop "
+                 "it if it has not started it yet.  Masters must understand the cancel message first.  (Default: off)",
+                 TUNABLE_BOOLEAN, &gbl_osql_cancel_abandoned, 0, NULL, NULL, NULL, NULL);
 REGISTER_TUNABLE("sleep_before_dispatch", "Sleep before dispatching on master. (Default: 0)", TUNABLE_INTEGER,
                  &gbl_debug_sleep_before_dispatch, EXPERIMENTAL | INTERNAL, NULL, NULL, NULL, NULL);
 REGISTER_TUNABLE("snapcur_ovfl_copy_sleep_ms",

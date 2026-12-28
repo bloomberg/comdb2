@@ -94,6 +94,20 @@ int osql_sess_queryid(osql_sess_t *sess);
 int osql_sess_try_terminate(osql_sess_t *psess, const char *node);
 
 /**
+ * Cancel a dispatched session that no writer thread has started yet.
+ * Returns 1 if cancelled.  Call under the osql repository lock.
+ */
+int osql_sess_cancel(osql_sess_t *psess);
+
+/**
+ * Claim a dispatched session for a writer thread.
+ * Returns 0 if it may run, 1 if it was cancelled.
+ */
+int osql_sess_start(osql_sess_t *psess);
+
+int osql_sess_is_cancelled(osql_sess_t *psess);
+
+/**
  * Save a schema change object inside session
  *
  */
