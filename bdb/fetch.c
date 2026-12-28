@@ -55,9 +55,12 @@
 #include "bdb_int.h"
 #include "bdb_cursor.h"
 #include "locks.h"
+#include "comdb2_atomic.h"
 #include "genid.h"
 #include "bdb_fetch.h"
 #include "logmsg.h"
+#include <dbinc/bt_nolock.h>
+#include <dbinc/pfleaf.h>
 
 extern int gbl_rowlocks;
 extern int gbl_test_blob_race;
@@ -91,6 +94,9 @@ static DB_TXN *resolve_db_txn(bdb_state_type *bdb_state, tran_type *tran)
 
 /* This function is called in two ways: one wants it to fetch all of the blobs.
  * Another wants to fetch only a single blob. */
+extern __thread int rwh_recording;
+void bdb_rwh_blob_save(bdb_state_type *bdb_state, unsigned int pgno, unsigned long long genid, int blobno, int stripe);
+
 static int bdb_fetch_blobs_by_rrn_and_genid_int_int(
     bdb_state_type *bdb_state, tran_type *tran, int rrn,
     unsigned long long ingenid, int numblobs, int *dtafilenums,
@@ -153,12 +159,13 @@ static int bdb_fetch_blobs_by_rrn_and_genid_int_int(
         DB_TXN *tid;
         int rc2 = 0;
         int rc = 0;
+        int stripe;
 
         /* Could have changed in get_unpack_blob. */
         genid = ingenid;
         genid_t = ingenid;
 
-        dbp = get_dbp_from_genid(bdb_state, dtafilenums[blobn], genid, NULL);
+        dbp = get_dbp_from_genid(bdb_state, dtafilenums[blobn], genid, &stripe);
 
         tid = resolve_db_txn(bdb_state, tran);
 
@@ -316,6 +323,12 @@ static int bdb_fetch_blobs_by_rrn_and_genid_int_int(
 
                 rc = bdb_cget_unpack_blob(bdb_state, dbcp, &dbt_key, &dbt_data, &args->ver, DB_SET, args->fn_malloc,
                                           args->fn_free);
+                if (rc == 0 && rwh_recording) {
+                    int pg, ix;
+                    if (dbcp->c_get_pageindex(dbcp, &pg, &ix) == 0 && pg > 0)
+                        bdb_rwh_blob_save(bdb_state, pg, get_search_genid(bdb_state, ingenid), dtafilenums[blobn] - 1,
+                                          stripe);
+                }
 
                 if ((rc2 = dbcp->c_close(dbcp)) != 0) {
                     logmsg(LOGMSG_ERROR, "%s: error closing a temporary cursor %d\n", __func__, rc2);
@@ -2128,6 +2141,71 @@ static unsigned long long genid_from_dbt(int ixnum, DBT *dkey, DBT *ddta)
     return genid;
 }
 
+/* Prefault lookups that gave up on a lock another locker held, for
+ * `stat prefault` */
+uint64_t gbl_prefault_lock_giveups;
+
+/* Each prefault worker thread keeps one locker for all its lookups:
+ * allocating and freeing one per lookup takes the lock region's lockers
+ * mutex twice, which the block processors also take to begin and end their
+ * transactions.  The environment lives as long as the process. */
+static __thread u_int32_t prefault_lockerid;
+static __thread DB_ENV *prefault_locker_env;
+
+/* free the thread's prefault locker, at the end of a prefault worker */
+void bdb_prefault_locker_free(void)
+{
+    if (prefault_lockerid)
+        prefault_locker_env->lock_id_free(prefault_locker_env, prefault_lockerid);
+    prefault_lockerid = 0;
+    prefault_locker_env = NULL;
+}
+
+/* Make the thread's prefault locker if it has none: 0, or -1 */
+static int prefault_locker_get(DB_ENV *dbenv)
+{
+    /* an id of another environment (not expected) is dropped, not freed */
+    if (prefault_locker_env != dbenv)
+        prefault_lockerid = 0;
+    /* A prefault lookup is advisory: it gives up on a lock it would wait
+       for (the page is in use, so likely cached already) rather than join a
+       deadlock cycle with the block processors */
+    if (!prefault_lockerid) {
+        if (dbenv->lock_id_flags(dbenv, &prefault_lockerid, DB_LOCK_ID_LOWPRI | DB_LOCK_ID_NOWAIT) != 0) {
+            prefault_lockerid = 0;
+            return -1;
+        }
+        prefault_locker_env = dbenv;
+    }
+    return 0;
+}
+
+/* Read-lock the table with the thread's prefault locker: 0; 1 if the lock
+ * was refused; -1 if there is no locker. Unless -1, release with
+ * prefault_unlock */
+static int prefault_lock_table(bdb_state_type *bdb_state)
+{
+    if (prefault_locker_get(bdb_state->dbenv) != 0)
+        return -1;
+    return bdb_lock_table_read_fromlid(bdb_state, prefault_lockerid) != 0;
+}
+
+/* Release the locks of a prefault lookup. A refused lock can come from a
+ * mark another locker left on ours (a row lock deadlock flag stays set):
+ * count it, and start the next lookup with a fresh locker */
+static void prefault_unlock(DB_ENV *dbenv, int gaveup)
+{
+    DB_LOCKREQ request;
+
+    memset(&request, 0, sizeof(request));
+    request.op = DB_LOCK_PUT_ALL;
+    dbenv->lock_vec(dbenv, prefault_lockerid, 0, &request, 1, NULL);
+    if (gaveup) {
+        ATOMIC_ADD64(gbl_prefault_lock_giveups, 1);
+        bdb_prefault_locker_free();
+    }
+}
+
 static int bdb_fetch_prefault_int(
     int return_dta, int direction, int lookahead, bdb_state_type *bdb_state,
     void *ix, int ixnum, int ixlen, void *lastix, int lastrrn,
@@ -2136,37 +2214,195 @@ static int bdb_fetch_prefault_int(
     int numblobs, int *dtafilenums, size_t *blobsizes, size_t *bloboffs,
     void **blobptrs, bdb_fetch_args_t *args, int *bdberr)
 {
-    u_int32_t lockerid = 0;
-    DB_LOCKREQ request;
-    int rc;
-    int llrc;
+    int llrc = -1;
+    int gaveup;
 
-    rc = bdb_state->dbenv->lock_id_flags(bdb_state->dbenv, &lockerid,
-                                         DB_LOCK_ID_LOWPRI);
-    if (rc != 0) {
+    if ((gaveup = prefault_lock_table(bdb_state)) < 0) {
         *bdberr = BDBERR_MISC;
         return -1;
     }
-
-    rc = bdb_lock_table_read_fromlid(bdb_state, lockerid);
-    if (rc != 0) {
+    if (gaveup)
         *bdberr = BDBERR_MISC;
-        return -1;
+    else {
+        llrc = bdb_fetch_int_ll(return_dta, direction, lookahead, bdb_state, ix, ixnum, ixlen, lastix, lastrrn,
+                                lastgenid, dta, dtalen, reqdtalen, ixfound, rrn, recnum, genid, numblobs, dtafilenums,
+                                blobsizes, bloboffs, blobptrs, 1, NULL, NULL, args, prefault_lockerid, bdberr);
+        /* the locker never waits, so a deadlock return is a refused lock */
+        gaveup = (llrc != 0 && *bdberr == BDBERR_DEADLOCK);
     }
-
-    llrc = bdb_fetch_int_ll(return_dta, direction, lookahead, bdb_state, ix,
-                            ixnum, ixlen, lastix, lastrrn, lastgenid, dta,
-                            dtalen, reqdtalen, ixfound, rrn, recnum, genid,
-                            numblobs, dtafilenums, blobsizes, bloboffs,
-                            blobptrs, 1, NULL, NULL, args, lockerid, bdberr);
-
-    memset(&request, 0, sizeof(request));
-    request.op = DB_LOCK_PUT_ALL;
-    bdb_state->dbenv->lock_vec(bdb_state->dbenv, lockerid, 0, &request, 1,
-                               NULL);
-    bdb_state->dbenv->lock_id_free(bdb_state->dbenv, lockerid);
-
+    prefault_unlock(bdb_state->dbenv, gaveup);
     return llrc;
+}
+
+/* Results of bdb_prefault_nolock_ix, by BT_NOLOCK_*, for `stat prefault` */
+static uint64_t prefault_nolock[BT_NOLOCK_NRESULTS];
+
+/* The prefetch of a key of index ixnum (ixlen bytes of ix): bring the leaf
+ * where it is, or would be, into the buffer pool, without page locks
+ * (__bam_nolock_touch).  Under the table lock, which it gives up on as the
+ * prefault lookups do.  0 if it did, -1 if it gave up on the table lock,
+ * else the reason the descent gave up (BT_NOLOCK_*): the caller then looks
+ * the key up with page locks. */
+int bdb_prefault_nolock_ix(bdb_state_type *bdb_state, int ixnum, const void *ix, int ixlen)
+{
+    DBT key;
+    int locked, rc = -1;
+
+    if (ixnum < 0 || ixnum >= bdb_state->numix || ixlen < 0 || ixlen > bdb_state->ixlen[ixnum])
+        return BT_NOLOCK_UNSUPPORTED;
+
+    BDB_READLOCK("bdb_prefault_nolock_ix");
+    if ((locked = prefault_lock_table(bdb_state)) == 0) {
+        memset(&key, 0, sizeof(key));
+        key.data = (void *)ix;
+        key.size = ixlen;
+        rc = __bam_nolock_touch(bdb_state->dbp_ix[ixnum], &key);
+        ATOMIC_ADD64(prefault_nolock[rc], 1);
+    }
+    if (locked >= 0)
+        prefault_unlock(bdb_state->dbenv, locked);
+    BDB_RELLOCK();
+    return rc;
+}
+
+void bdb_prefault_nolock_stats(void)
+{
+    logmsg(LOGMSG_USER,
+           "osqlpf key lookups without page locks %llu, given up for a lookup with locks: page not found %llu, "
+           "unexpected page %llu, bad entry %llu, not supported %llu\n",
+           (unsigned long long)ATOMIC_LOAD64(prefault_nolock[BT_NOLOCK_OK]),
+           (unsigned long long)ATOMIC_LOAD64(prefault_nolock[BT_NOLOCK_NOPAGE]),
+           (unsigned long long)ATOMIC_LOAD64(prefault_nolock[BT_NOLOCK_BADPAGE]),
+           (unsigned long long)ATOMIC_LOAD64(prefault_nolock[BT_NOLOCK_BADENTRY]),
+           (unsigned long long)ATOMIC_LOAD64(prefault_nolock[BT_NOLOCK_UNSUPPORTED]));
+}
+
+#ifdef COMDB2_TEST
+/* Test only: __bam_nolock_fuzz on each index and data file of the table */
+void bdb_prefault_nolock_fuzz(bdb_state_type *bdb_state, int iters, unsigned seed)
+{
+    uint64_t res[BT_NOLOCK_NRESULTS] = {0};
+    int i, nfiles = 0;
+
+    BDB_READLOCK("bdb_prefault_nolock_fuzz");
+    for (i = 0; i < bdb_state->numix + bdb_state->attr->dtastripe; i++) {
+        DB *dbp = i < bdb_state->numix ? bdb_state->dbp_ix[i] : bdb_state->dbp_data[0][i - bdb_state->numix];
+        if (__bam_nolock_fuzz(dbp, iters, seed + i, res) == 0)
+            nfiles++;
+    }
+    BDB_RELLOCK();
+    logmsg(LOGMSG_USER,
+           "nolock fuzz %s: files %d, pages %llu: child followed %llu (not found %llu), unexpected page %llu, bad "
+           "entry %llu, not supported %llu\n",
+           bdb_state->name, nfiles, (unsigned long long)(res[0] + res[2] + res[3] + res[4]),
+           (unsigned long long)res[BT_NOLOCK_OK], (unsigned long long)res[BT_NOLOCK_NOPAGE],
+           (unsigned long long)res[BT_NOLOCK_BADPAGE], (unsigned long long)res[BT_NOLOCK_BADENTRY],
+           (unsigned long long)res[BT_NOLOCK_UNSUPPORTED]);
+}
+#endif
+
+/* the statuses of bdb_fetch.h are those of berkdb's batch */
+typedef char bdb_pfleaf_cached[BDB_PFLEAF_CACHED == DB_PFLEAF_CACHED ? 1 : -1];
+typedef char bdb_pfleaf_read[BDB_PFLEAF_READ == DB_PFLEAF_READ ? 1 : -1];
+typedef char bdb_pfleaf_failed[BDB_PFLEAF_FAILED == DB_PFLEAF_FAILED ? 1 : -1];
+typedef char bdb_pfleaf_sync[BDB_PFLEAF_SYNC == DB_PFLEAF_SYNC ? 1 : -1];
+typedef char bdb_pfleaf_interior[BDB_PFLEAF_INTERIOR == DB_PFLEAF_INTERIOR ? 1 : -1];
+typedef char bdb_pfleaf_locked[BDB_PFLEAF_LOCKED == DB_PFLEAF_LOCKED ? 1 : -1];
+typedef char bdb_pfleaf_max[BDB_PFLEAF_MAX <= DB_PFLEAF_MAX ? 1 : -1];
+
+int bdb_prefetch_leaves_on(void)
+{
+    return __os_aio_on();
+}
+
+int bdb_prefetch_leaves_ready(void)
+{
+    return __os_aio_ready();
+}
+
+int bdb_prefetch_leaves_set(int on)
+{
+    return __os_aio_set(on);
+}
+
+void bdb_prefetch_leaves_thread_end(void)
+{
+    __os_aio_thread_end();
+}
+
+void bdb_prefetch_leaves_stats(void)
+{
+    struct db_pfleaf_stats st;
+
+    __db_pfleaf_stats(&st);
+    logmsg(LOGMSG_USER,
+           "osqlpf async io %s: batches %llu, reads submitted %llu, completed %llu, failed %llu; keys: leaf "
+           "cached %llu, looked up synchronously %llu (interior page not cached %llu)\n",
+           __os_aio_on() ? "io_uring" : "off", (unsigned long long)st.batches, (unsigned long long)st.submitted,
+           (unsigned long long)st.read, (unsigned long long)st.failed, (unsigned long long)st.cached,
+           (unsigned long long)st.sync, (unsigned long long)st.interior);
+}
+
+/* Look up the leaves of the n keys of k (at most BDB_PFLEAF_MAX) of
+ * bdb_state's table under one table lock of the thread's prefault locker
+ * (prefault_lock_table, as the other prefault lookups), and read those that
+ * are not cached in one batch (__db_pfleaf_batch), which finds the leaves
+ * without page locks. Sets each k[i].status; the keys left BDB_PFLEAF_SYNC or
+ * BDB_PFLEAF_INTERIOR were not looked up. */
+void bdb_prefetch_leaves(bdb_state_type *bdb_state, struct bdb_pfleaf *k, int n)
+{
+    DB_ENV *dbenv = bdb_state->dbenv;
+    struct db_pfleaf v[BDB_PFLEAF_MAX];
+    unsigned long long genid[BDB_PFLEAF_MAX];
+    int map[BDB_PFLEAF_MAX], i, nv = 0, gaveup;
+    DB *dbp;
+
+    for (i = 0; i < n; i++)
+        k[i].status = BDB_PFLEAF_SYNC;
+    if (n <= 0 || n > BDB_PFLEAF_MAX || !bdb_prefetch_leaves_on())
+        return;
+
+    BDB_READLOCK("bdb_prefetch_leaves");
+    for (i = 0; i < n; i++) {
+        if (k[i].ixnum == -1) { /* the data row: the key is its genid */
+            int dtafile;
+            if (k[i].keylen != sizeof(unsigned long long))
+                continue;
+            memcpy(&genid[i], k[i].key, sizeof(genid[i]));
+            dtafile = get_dtafile_from_genid(genid[i]);
+            if (dtafile < 0 || dtafile >= bdb_state->attr->dtastripe)
+                continue;
+            /* as bdb_cget: the data file has the genid without its update id */
+            if (ip_updates_enabled(bdb_state))
+                genid[i] = get_search_genid(bdb_state, genid[i]);
+            dbp = bdb_state->dbp_data[0][dtafile];
+            v[nv].key = &genid[i];
+        } else {
+            if (k[i].ixnum < 0 || k[i].ixnum >= bdb_state->numix || k[i].keylen <= 0 ||
+                k[i].keylen > bdb_state->ixlen[k[i].ixnum])
+                continue;
+            dbp = bdb_state->dbp_ix[k[i].ixnum];
+            v[nv].key = k[i].key;
+        }
+        if (dbp == NULL)
+            continue;
+        v[nv].dbp = dbp;
+        v[nv].keylen = k[i].keylen;
+        map[nv++] = i;
+    }
+    if (nv == 0 || (gaveup = prefault_lock_table(bdb_state)) < 0)
+        goto out;
+    if (gaveup) {
+        for (i = 0; i < nv; i++)
+            k[map[i]].status = BDB_PFLEAF_LOCKED;
+    } else {
+        __db_pfleaf_batch(dbenv, v, nv);
+        for (i = 0; i < nv; i++)
+            k[map[i]].status = v[i].status;
+    }
+    prefault_unlock(dbenv, gaveup);
+out:
+    BDB_RELLOCK();
 }
 
 /* wrapper that handles making a temp transaction when needed */
