@@ -1,0 +1,22 @@
+# DROP TABLE must also remove grants to users that have no password record
+set user 'user1'
+set password 'password1'
+create table t20(i int)$$
+grant read on t20 to 'ghost20'
+grant write on t20 to 'ghost20'
+grant ddl on t20 to 'ghost20'
+drop table t20
+create table t20(i int)$$
+insert into t20 values(1);
+put password 'ghost20' for 'ghost20'
+
+# 'ghost20' must not inherit the grants made on the dropped t20
+set user 'ghost20'
+set password 'ghost20'
+select * from t20;
+insert into t20 values(2);
+
+set user 'user1'
+set password 'password1'
+put password off for 'ghost20'
+drop table t20

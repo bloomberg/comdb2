@@ -1,0 +1,40 @@
+# DROP TABLE removes grants on the dropped table only; global OP grants stay
+set user 'user1'
+set password 'password1'
+create table t21(i int)$$
+create table t21x(i int)$$
+insert into t21x values(1);
+put password 'pw21' for 'pw21'
+grant read on t21 to 'pw21'
+grant read on t21 to 'ghost21'
+grant read on t21x to 'ghost21'
+grant op to 'opghost21'
+drop table t21
+create table t21(i int)$$
+insert into t21 values(2);
+put password 'ghost21' for 'ghost21'
+put password 'opghost21' for 'opghost21'
+
+# a user with a password loses its grant on the dropped t21
+set user 'pw21'
+set password 'pw21'
+select * from t21;
+
+# a user created after the drop keeps its grant on t21x only
+set user 'ghost21'
+set password 'ghost21'
+select * from t21;
+select * from t21x;
+
+# a global OP grant made before the drop is not removed
+set user 'opghost21'
+set password 'opghost21'
+select * from t21;
+
+set user 'user1'
+set password 'password1'
+put password off for 'pw21'
+put password off for 'ghost21'
+put password off for 'opghost21'
+drop table t21
+drop table t21x

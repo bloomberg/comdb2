@@ -309,26 +309,10 @@ static int bdb_del_user_tbl_access(bdb_state_type *bdb_state, tran_type *tran,
 int bdb_del_all_table_access(bdb_state_type *bdb_state, tran_type *tran,
                              const char *table_name)
 {
-    int rc = 0;
-    char **users;
-    int nUsers;
-
-    if ((rc = bdb_user_get_all_tran(tran, &users, &nUsers)) != 0) {
-        logmsg(LOGMSG_ERROR, "error retrieving user list (rc: %d)\n", rc);
-        return rc;
-    }
-
-    for (int i = 0; i < nUsers; ++i) {
-        if ((rc = bdb_del_user_tbl_access(bdb_state, tran, users[i],
-                                          table_name))) {
-            break;
-        }
-    }
-
-    for (int i = 0; i != nUsers; ++i)
-        free(users[i]);
-    free(users);
-
+    int bdberr = 0;
+    int rc = bdb_tbl_access_delete_all_tran(tran, table_name, &bdberr);
+    if (rc)
+        logmsg(LOGMSG_ERROR, "error deleting access for table %s (rc: %d, bdberr: %d)\n", table_name, rc, bdberr);
     return rc;
 }
 
@@ -356,6 +340,9 @@ int bdb_del_all_user_access(bdb_state_type *bdb_state, tran_type *tran,
             break;
         }
     }
+
+    if (rc == 0 && (rc = bdb_tbl_access_userschema_delete_all_tran(tran, user, &bdberr)) != 0)
+        logmsg(LOGMSG_ERROR, "error deleting userschema for user %s (rc: %d, bdberr: %d)\n", user, rc, bdberr);
 
     return rc;
 }
