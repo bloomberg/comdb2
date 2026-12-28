@@ -93,6 +93,7 @@ void disttxn_ddl_resume_aborted(struct sc_list_2pc *dist);
 
 /* This coordinator will block until participants have propogated this txn */
 int coordinator_wait_propagate(const char *dist_txnid);
+void disttxn_lockless_wait(int start);
 
 /* This coordinator will not wait for participant commits to propagate */
 void coordinator_resolve(const char *dist_txnid);

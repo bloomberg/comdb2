@@ -1031,6 +1031,15 @@ int coordinator_ddl_write_decision(tran_type *trans, const char *dist_txnid)
         logmsg(LOGMSG_USER, "DISTTXN %s dist_txnid %s\n", __func__, dist_txnid);
     }
 
+    /* an upgrade since the vote wait freed it and resumed the ddl elsewhere: abort */
+    Pthread_mutex_lock(&active_transactions_lk);
+    int found = hash_find(active_transactions_hash, &dist_txnid) != NULL;
+    Pthread_mutex_unlock(&active_transactions_lk);
+    if (!found) {
+        logmsg(LOGMSG_ERROR, "%s: dist-txn %s was freed by an upgrade, aborting\n", __func__, dist_txnid);
+        return LOCK_DESIRED;
+    }
+
     init_fake_ireq(thedb, &iq);
     iq.usedb = get_dbtable_by_name(DISTRIBUTED_TRANSACTIONS_TABLE);
 
@@ -1318,6 +1327,9 @@ int coordinator_wait_propagate(const char *dist_txnid)
     transaction_t *dtran;
     int state;
 
+    /* the wait gives way to a master downgrade only while we hold the read lock */
+    disttxn_lockless_wait(1);
+    bdb_get_readlock(thedb->bdb_env, 0, "coordinator_wait_propagate", __func__, __LINE__);
     Pthread_mutex_lock(&active_transactions_lk);
     dtran = hash_find(active_transactions_hash, &dist_txnid);
     if (dtran)
@@ -1330,7 +1342,9 @@ int coordinator_wait_propagate(const char *dist_txnid)
 #if DEBUG_DISTTXN
         abort();
 #endif
-        return 0;
+        bdb_rellock(thedb->bdb_env, __func__, __LINE__);
+        disttxn_lockless_wait(0);
+        return 1;
     }
 
     check_participant_propagate_timeout_lk(dtran);
@@ -1343,7 +1357,7 @@ int coordinator_wait_propagate(const char *dist_txnid)
         logmsg(LOGMSG_USER, "DISTTXN %s coordinator propagate-wait for %s\n", __func__, dist_txnid);
     }
 
-    while (dtran->state == DISTTXN_COMMITTED &&
+    while (!bdb_lock_desired(thedb->bdb_env) && bdb_amimaster(thedb->bdb_env) && dtran->state == DISTTXN_COMMITTED &&
            (dtran->propagated_count + dtran->propagated_timeout < listc_size(&dtran->participants))) {
         if ((elapsed / 1000 > 5)) {
             logmsg(LOGMSG_DEBUG, "%s: dist-txnid %s waiting for participants to propagate for %d seconds\n", __func__,
@@ -1369,6 +1383,8 @@ int coordinator_wait_propagate(const char *dist_txnid)
     dtran->resolved_time = comdb2_time_epochms();
     Pthread_mutex_unlock(&dtran->lk);
     cleanup_dtran(dist_txnid);
+    bdb_rellock(thedb->bdb_env, __func__, __LINE__);
+    disttxn_lockless_wait(0);
 
     return !(state == DISTTXN_PROPAGATED);
 }
@@ -1397,7 +1413,8 @@ static int check_participant_timeout_lk(transaction_t *dtran)
 static int coordinator_should_wait_lk(transaction_t *dtran, int can_retry, int *lock_desired)
 {
     *lock_desired = 0;
-    if (bdb_lock_desired(thedb->bdb_env)) {
+    /* a downgrade that finished before we took the read lock stops the wait too */
+    if (bdb_lock_desired(thedb->bdb_env) || !bdb_amimaster(thedb->bdb_env)) {
         if (gbl_debug_disttxn_trace) {
             logmsg(LOGMSG_USER, "DISTTXN %s disttxn %s lock-desired, not waiting\n", __func__, dtran->dist_txnid);
         }
@@ -1641,7 +1658,13 @@ int coordinator_wait(const char *dist_txnid, int can_retry, int *rcode, int *out
 
 int coordinator_wait_ddl(const char *dist_txnid, int *rcode, int *outrc, char *errmsg, int errmsglen)
 {
-    return coordinator_wait_int(dist_txnid, 0, rcode, outrc, errmsg, errmsglen, 0, 1);
+    /* as coordinator_wait's open transaction: a downgrade waits for, and stops, the wait */
+    disttxn_lockless_wait(1);
+    bdb_get_readlock(thedb->bdb_env, 0, "coordinator_wait_ddl", __func__, __LINE__);
+    int rc = coordinator_wait_int(dist_txnid, 0, rcode, outrc, errmsg, errmsglen, 0, 1);
+    bdb_rellock(thedb->bdb_env, __func__, __LINE__);
+    disttxn_lockless_wait(0);
+    return rc;
 }
 
 /* Tell participants the ddl coordinator's outcome: committed (0), aborted (-1) or unknown (LOCK_DESIRED) */
