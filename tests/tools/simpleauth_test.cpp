@@ -9,7 +9,8 @@
  * handle, exercising auth reuse (allow_old_authn). Prints results
  * to stdout; exits 0 on success, 1 on failure. A principal ending in
  * ":exp:<epoch>" sends "exp:<epoch>" as the identity data instead.
- * An argument "@id=<principal>" switches the identity for later statements.
+ * An argument "@id=<principal>" switches the identity for later statements;
+ * "@noid" sends later statements without an identity.
  */
 #include <cstdio>
 #include <cstdlib>
@@ -114,6 +115,10 @@ int main(int argc, char **argv)
         if (strncmp(argv[i], "@id=", 4) == 0) {
             free_id(id);
             hndl->id_blob = id = make_id(argv[i] + 4);
+            continue;
+        }
+        if (strcmp(argv[i], "@noid") == 0) {
+            hndl->id_blob = nullptr;
             continue;
         }
         if (run_query(hndl, argv[i])) {

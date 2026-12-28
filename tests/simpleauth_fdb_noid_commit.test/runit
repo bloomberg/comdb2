@@ -1,0 +1,84 @@
+#!/usr/bin/env bash
+bash -n "$0" || exit 1
+
+# A remote write runs with an identity; a later COMMIT, statement or disconnect
+# on the same transaction has none. The remote handle must not keep sending
+# the identity of the earlier, freed request.
+
+source ${TESTSROOTDIR}/tools/runit_common.sh
+
+vars="TESTCASE DBNAME DBDIR TESTSROOTDIR TESTDIR CDB2_OPTIONS CDB2_CONFIG SECONDARY_DBNAME SECONDARY_DBDIR SECONDARY_CDB2_CONFIG SECONDARY_CDB2_OPTIONS"
+for required in $vars; do
+    q=${!required}
+    if [[ -z "$q" ]]; then
+        echo "$required not set" >&2
+        exit 1
+    fi
+done
+
+SRC_DB=$DBNAME
+DST_DB=$SECONDARY_DBNAME
+OP="bpi:procauth:cluster:test:user:op:bpkg:setup"
+REM="LOCAL_${DST_DB}.t"
+
+passed=0
+failed=0
+
+src() { cdb2sql ${CDB2_OPTIONS} $SRC_DB default "$1"; }
+dst() { cdb2sql ${SECONDARY_CDB2_OPTIONS} $DST_DB default "$1"; }
+dst_tabs() { cdb2sql --tabs ${SECONDARY_CDB2_OPTIONS} $DST_DB default "$1"; }
+sa_src() { CDB2_CONFIG=$CDB2_CONFIG ${TESTSBUILDDIR}/simpleauth_test $SRC_DB "$@"; }
+
+pass() { echo "  PASS: $1"; passed=$((passed + 1)); }
+fail() { echo "  FAIL: $1"; failed=$((failed + 1)); }
+
+setup_auth_table() {
+    local q=$1
+    $q "create table if not exists comdb2_simple_auth(cluster cstring(20) default '*', user cstring(20) default '*', bpkg cstring(50) default '*', verb cstring(20) default '*', resourcetype cstring(20) default '*', resourcename cstring(50) default '*')" || true
+    $q "insert into comdb2_simple_auth values('*', '*', '*', '*', '*', '*') on conflict do nothing" || true
+    $q "insert into comdb2_simple_auth values('*', '*', '*', 'Connect', '*', '*') on conflict do nothing" || true
+}
+
+src_alive() {
+    [[ "$(cdb2sql --tabs ${CDB2_OPTIONS} $SRC_DB default 'select 1' 2>/dev/null)" == "1" ]]
+}
+
+rows() { dst_tabs "select count(*) from t where id=$1"; }
+
+setup_auth_table src
+setup_auth_table dst
+dst "create table t(id int)" || failexit "create t"
+
+echo "=== TEST 1: COMMIT without an identity after an identified remote insert ==="
+sa_src "$OP" "begin" "insert into $REM values(1)" "@noid" "commit"
+echo "  client rc $?"
+if src_alive && [[ "$(rows 1)" == "1" ]]; then
+    pass "commit landed, source db alive"
+else
+    fail "row 1 missing or source db died"
+fi
+
+echo "=== TEST 2: remote insert without an identity after an identified one ==="
+sa_src "$OP" "begin" "insert into $REM values(2)" "@noid" "insert into $REM values(3)" "@id=$OP" "commit"
+echo "  client rc $?"
+if src_alive && [[ "$(rows 2)" == "1" && "$(rows 3)" == "1" ]]; then
+    pass "both inserts landed, source db alive"
+else
+    fail "rows 2/3 missing or source db died"
+fi
+
+echo "=== TEST 3: disconnect without an identity rolls back the remote write ==="
+sa_src "$OP" "begin" "insert into $REM values(4)" "@noid" "select 1"
+echo "  client rc $?"
+sleep 2
+if src_alive && [[ "$(rows 4)" == "0" ]]; then
+    pass "disconnect rolled back, source db alive"
+else
+    fail "row 4 committed or source db died"
+fi
+
+echo ""
+echo "Results: $passed passed, $failed failed"
+[[ $failed -gt 0 ]] && failexit "$failed test(s) failed"
+echo "Success"
+exit 0
