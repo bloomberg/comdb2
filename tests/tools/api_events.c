@@ -3,7 +3,9 @@
 #include <stdlib.h>
 #include <string.h>
 #include <strings.h>
+#include <ctype.h>
 #include <unistd.h>
+#include <fcntl.h>
 
 #include <cdb2api.h>
 
@@ -270,6 +272,248 @@ static int TEST_dbtype_arg(const char *db, const char *tier)
     return 0;
 }
 
+static char *actual_tier = NULL;
+static int set_type_rc;
+
+static void *capture_tier_hook(cdb2_hndl_tp *hndl, void *user_arg, int argc, void **argv)
+{
+    free(actual_tier);
+    actual_tier = strdup((char *)argv[0]);
+    return NULL;
+}
+
+static void *set_type_alloc_hook(cdb2_hndl_tp *hndl, void *user_arg, int argc, void **argv)
+{
+    const char *got = (const char *)argv[0];
+    if (strcmp(got, "default") == 0 || strcmp(got, "bogus_tier") == 0)
+        printf("ALLOC tier is %s\n", got);
+    else
+        puts("ALLOC tier is the caller's tier");
+    if (user_arg == NULL)
+        return NULL;
+    set_type_rc = cdb2_set_property(hndl, CDB2_PROPERTY_TYPE, user_arg);
+    printf("cdb2_set_property rc %d\n", set_type_rc);
+    return NULL;
+}
+
+static void *set_type_open_hook(cdb2_hndl_tp *hndl, void *user_arg, int argc, void **argv)
+{
+    const char *got = (const char *)argv[0];
+    if (actual_tier && strcmp(got, actual_tier) == 0)
+        puts("OPEN tier is the actual tier");
+    else
+        printf("OPEN tier is %s\n", got);
+    printf("cdb2_set_property from AT_OPEN rc %d\n", cdb2_set_property(hndl, CDB2_PROPERTY_TYPE, "bogus_tier"));
+    return NULL;
+}
+
+static int discovery_printed;
+static void *discovery_tier_hook(cdb2_hndl_tp *hndl, void *user_arg, int argc, void **argv)
+{
+    if (!discovery_printed++)
+        printf("DISCOVERY tier is %s\n", (char *)argv[0]);
+    return NULL;
+}
+
+static void set_type_open(const char *db, const char *type, int flags, const char *target)
+{
+    cdb2_hndl_tp *h = NULL;
+    cdb2_event *e1, *e2;
+    int rc;
+
+    e1 = cdb2_register_event(NULL, CDB2_AFTER_HNDL_ALLOC, 0, set_type_alloc_hook, (void *)target, 1, CDB2_DBTYPE);
+    e2 = cdb2_register_event(NULL, CDB2_AT_OPEN, 0, set_type_open_hook, NULL, 1, CDB2_DBTYPE);
+    rc = cdb2_open(&h, db, type, flags);
+    printf("cdb2_open rc %d\n", rc);
+    cdb2_unregister_event(NULL, e1);
+    cdb2_unregister_event(NULL, e2);
+    if (rc == 0 && !(flags & (CDB2_DIRECT_CPU | CDB2_ADMIN))) {
+        rc = cdb2_run_statement(h, "SELECT 1");
+        if (rc == 0)
+            rc = cdb2_next_record(h);
+        printf("SELECT 1 rc %d value %lld\n", rc, rc == CDB2_OK ? *(long long *)cdb2_column_value(h, 0) : -1LL);
+    }
+    cdb2_close(h);
+}
+
+/* Opens a handle whose tier does not exist: the rc and stderr depend on the host */
+static void quiet_open(const char *db, const char *type)
+{
+    cdb2_hndl_tp *h = NULL;
+    int saved_stderr, devnull;
+
+    fflush(stdout);
+    fflush(stderr);
+    saved_stderr = dup(2);
+    devnull = open("/dev/null", O_WRONLY);
+    dup2(devnull, 2);
+    cdb2_open(&h, db, type, 0);
+    cdb2_close(h);
+    fflush(stdout);
+    dup2(saved_stderr, 2);
+    close(devnull);
+    close(saved_stderr);
+}
+
+static int TEST_redirect_type(const char *db, const char *tier)
+{
+    cdb2_hndl_tp *h;
+    cdb2_event *e, *e2;
+    char envname[128];
+    char longtier[65];
+
+    e = cdb2_register_event(NULL, CDB2_AT_OPEN, 0, capture_tier_hook, NULL, 1, CDB2_DBTYPE);
+    cdb2_open(&h, db, tier, 0);
+    cdb2_close(h);
+    cdb2_unregister_event(NULL, e);
+    if (actual_tier == NULL)
+        return -1;
+
+    puts("-- bogus tier redirected to the actual tier");
+    set_type_open(db, "bogus_tier", 0, actual_tier);
+
+    puts("-- default is passed unresolved");
+    set_type_open(db, "default", 0, actual_tier);
+
+    puts("-- redirect to default resolves the per-db env tier");
+    snprintf(envname, sizeof(envname), "COMDB2_CONFIG_DEFAULT_TYPE_%s", db);
+    setenv(envname, "env_tier", 1);
+    e = cdb2_register_event(NULL, CDB2_AFTER_HNDL_ALLOC, 0, set_type_alloc_hook, "default", 1, CDB2_DBTYPE);
+    e2 = cdb2_register_event(NULL, CDB2_BEFORE_DISCOVERY, 0, discovery_tier_hook, NULL, 1, CDB2_DBTYPE);
+    discovery_printed = 0;
+    quiet_open(db, "bogus_tier");
+    cdb2_unregister_event(NULL, e);
+    cdb2_unregister_event(NULL, e2);
+    unsetenv(envname);
+
+    puts("-- 64-character tier is refused");
+    memset(longtier, 'x', 64);
+    longtier[64] = '\0';
+    set_type_open(db, actual_tier, 0, longtier);
+
+    puts("-- direct-cpu and admin handles are refused");
+    set_type_open(db, "example.com", CDB2_DIRECT_CPU, actual_tier);
+    set_type_open(db, "example.com", CDB2_ADMIN, actual_tier);
+
+    puts("-- outside a callback is refused");
+    cdb2_open(&h, db, tier, 0);
+    printf("cdb2_set_property rc %d\n", cdb2_set_property(h, CDB2_PROPERTY_TYPE, "bogus_tier"));
+    cdb2_close(h);
+
+    return 0;
+}
+
+static const char *test_db;
+
+struct redirect {
+    const char *dbname;
+    const char *type;
+    int invalid;
+};
+
+static void *set_dbname_alloc_hook(cdb2_hndl_tp *hndl, void *user_arg, int argc, void **argv)
+{
+    struct redirect *r = user_arg;
+    if (strcmp(cdb2_dbname(hndl), "notadb") != 0)
+        return NULL;
+    if (r->invalid) {
+        printf("unknown property rc %d\n", cdb2_set_property(hndl, (cdb2_property)99, "x"));
+        printf("NULL value rc %d\n", cdb2_set_property(hndl, CDB2_PROPERTY_DBNAME, NULL));
+    }
+    if (r->dbname)
+        printf("set dbname rc %d\n", cdb2_set_property(hndl, CDB2_PROPERTY_DBNAME, r->dbname));
+    if (r->type)
+        printf("set type rc %d\n", cdb2_set_property(hndl, CDB2_PROPERTY_TYPE, r->type));
+    if (strcmp(cdb2_dbname(hndl), test_db) == 0)
+        puts("dbname is now the test db");
+    else
+        printf("dbname is now %s\n", cdb2_dbname(hndl));
+    return NULL;
+}
+
+static void print_connected_db(cdb2_hndl_tp *h, const char *db)
+{
+    const char *got;
+    if (cdb2_run_statement(h, "SELECT comdb2_dbname()") != 0 || cdb2_next_record(h) != CDB2_OK) {
+        printf("query failed: %s\n", cdb2_errstr(h));
+        return;
+    }
+    got = (const char *)cdb2_column_value(h, 0);
+    if (strcasecmp(got, db) == 0)
+        puts("connected to the test db");
+    else
+        printf("connected to %s\n", got);
+    while (cdb2_next_record(h) == CDB2_OK)
+        ;
+}
+
+static int TEST_redirect_dbname(const char *db)
+{
+    cdb2_hndl_tp *h = NULL;
+    cdb2_event *e, *e2;
+    struct redirect r = {0};
+    char upper[64], envname[128], longname[65];
+    int rc;
+
+    test_db = db;
+
+    puts("-- unknown db redirected to the test db and tier, name is lowercased");
+    snprintf(upper, sizeof(upper), "%s", db);
+    for (char *p = upper; *p; p++)
+        *p = toupper((unsigned char)*p);
+    r.dbname = upper;
+    r.type = actual_tier;
+    e = cdb2_register_event(NULL, CDB2_AFTER_HNDL_ALLOC, 0, set_dbname_alloc_hook, &r, 0);
+    rc = cdb2_open(&h, "notadb", "bogus_tier", 0);
+    printf("cdb2_open rc %d\n", rc);
+    printf("cdb2_dbname is %s\n", strcmp(cdb2_dbname(h), db) == 0 ? "the test db" : cdb2_dbname(h));
+    if (rc == 0)
+        print_connected_db(h, db);
+    cdb2_close(h);
+    cdb2_unregister_event(NULL, e);
+
+    puts("-- per-db env tier is looked up under the new name");
+    snprintf(envname, sizeof(envname), "COMDB2_CONFIG_DEFAULT_TYPE_%s", db);
+    setenv(envname, "env_tier", 1);
+    r.dbname = db;
+    r.type = NULL;
+    e = cdb2_register_event(NULL, CDB2_AFTER_HNDL_ALLOC, 0, set_dbname_alloc_hook, &r, 0);
+    e2 = cdb2_register_event(NULL, CDB2_BEFORE_DISCOVERY, 0, discovery_tier_hook, NULL, 1, CDB2_DBTYPE);
+    discovery_printed = 0;
+    quiet_open("notadb", "default");
+    cdb2_unregister_event(NULL, e);
+    cdb2_unregister_event(NULL, e2);
+    unsetenv(envname);
+
+    puts("-- unknown property and NULL value are refused");
+    e = cdb2_register_event(NULL, CDB2_AFTER_HNDL_ALLOC, 0, set_dbname_alloc_hook, &r, 0);
+    r.dbname = NULL;
+    r.type = NULL;
+    r.invalid = 1;
+    quiet_open("notadb", "bogus_tier");
+    r.invalid = 0;
+    cdb2_unregister_event(NULL, e);
+
+    puts("-- empty and 64-character names are refused");
+    memset(longname, 'x', 64);
+    longname[64] = '\0';
+    e = cdb2_register_event(NULL, CDB2_AFTER_HNDL_ALLOC, 0, set_dbname_alloc_hook, &r, 0);
+    r.dbname = "";
+    r.type = NULL;
+    quiet_open("notadb", "bogus_tier");
+    r.dbname = longname;
+    quiet_open("notadb", "bogus_tier");
+    cdb2_unregister_event(NULL, e);
+
+    puts("-- outside a callback is refused");
+    cdb2_open(&h, db, actual_tier, 0);
+    printf("cdb2_set_property rc %d\n", cdb2_set_property(h, CDB2_PROPERTY_DBNAME, "notadb"));
+    printf("cdb2_dbname is %s\n", strcmp(cdb2_dbname(h), db) == 0 ? "the test db" : cdb2_dbname(h));
+    cdb2_close(h);
+
+    return 0;
+}
+
 int main(int argc, char **argv)
 {
     char *conf = getenv("CDB2_CONFIG");
@@ -322,6 +566,16 @@ int main(int argc, char **argv)
 
     puts("====== VERIFYING DBTYPE ARG ======");
     rc = TEST_dbtype_arg(db, tier);
+    if (rc != 0)
+        return rc;
+
+    puts("====== OVERRIDE TIER AFTER HNDL ALLOC ======");
+    rc = TEST_redirect_type(db, tier);
+    if (rc != 0)
+        return rc;
+
+    puts("====== OVERRIDE DBNAME AFTER HNDL ALLOC ======");
+    rc = TEST_redirect_dbname(db);
     if (rc != 0)
         return rc;
 

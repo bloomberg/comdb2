@@ -252,6 +252,13 @@ void cdb2_enable_sockpool();
 void cdb2_disable_sockpool();
 
 const char *cdb2_dbname(cdb2_hndl_tp *hndl);
+
+typedef enum cdb2_property {
+    CDB2_PROPERTY_DBNAME = 1, /* const char * */
+    CDB2_PROPERTY_TYPE = 2    /* const char * */
+} cdb2_property;
+
+int cdb2_set_property(cdb2_hndl_tp *hndl, cdb2_property property, const void *value);
 #ifdef CDB2API_SERVER
 const char *cdb2_host(cdb2_hndl_tp *hndl);
 #endif

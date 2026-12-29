@@ -637,7 +637,7 @@ Otherwise, the event will be registered locally to the handle, thus will be visi
 |Logical Operation| `CDB2_AT_EXIT_RUN_STATEMENT` | The callback is invoked when exiting `cdb2_run_statement()` or `cdb2_run_statement_typed()`. |
 |Logical Operation| `CDB2_AT_ENTER_NEXT_RECORD` | The callback is invoked when entering `cdb2_next_record()`. |
 |Logical Operation| `CDB2_AT_EXIT_NEXT_RECORD` | The callback is invoked when exiting `cdb2_next_record()`. |
-|Lifecyle| `CDB2_AFTER_HNDL_ALLOC` | The callback is invoked after handle allocation but before any connection attempts |
+|Lifecyle| `CDB2_AFTER_HNDL_ALLOC` | The callback is invoked after handle allocation but before any connection attempts. It may call [cdb2_set_property](#cdb2_set_property). |
 |Lifecyle| `CDB2_AT_OPEN` | The callback is invoked at handle creation. |
 |Lifecyle| `CDB2_AT_CLOSE` | The callback is invoked at handle destruction. |
 
@@ -686,6 +686,50 @@ Besides the user argument, one can request additional arguments by setting `argc
 Return Value:
 
 The function returns an opaque structure which can be used to unregister the event using `cdb2_unregister_event()`.
+
+### cdb2_set_property
+```
+int cdb2_set_property(cdb2_hndl_tp *hndl, cdb2_property property, const void *value);
+```
+
+Description:
+
+This function changes one property of a handle that is being opened. It may only be called from a
+`CDB2_AFTER_HNDL_ALLOC` callback (see [cdb2_register_event](#cdb2_register_event)). After a successful call, the handle
+behaves exactly as if the new value had been passed to `cdb2_open()`.
+
+|Property|Value|Description|
+|---|---|---|
+| `CDB2_PROPERTY_DBNAME` | `const char *` | Database name. Must be non-empty and shorter than 64 characters. It is lowercased. |
+| `CDB2_PROPERTY_TYPE` | `const char *` | Tier. Must be shorter than 64 characters. `"default"` is resolved as usual, and a machine list (`@host1,host2`) is accepted. Refused for handles opened with `CDB2_DIRECT_CPU` or `CDB2_ADMIN`. |
+
+Global callbacks also fire for handles the API opens internally (foreign databases, shards), so a callback should
+check `cdb2_dbname()` before changing a property.
+
+```
+static void *redirect(cdb2_hndl_tp *hndl, void *user_arg, int argc, void **argv)
+{
+    if (strcmp(cdb2_dbname(hndl), "comdb2db") == 0) {
+        cdb2_set_property(hndl, CDB2_PROPERTY_DBNAME, "comdb3db");
+        cdb2_set_property(hndl, CDB2_PROPERTY_TYPE, "dev");
+    }
+    return NULL;
+}
+```
+
+Parameters:
+
+|Name|Type|Description|Notes |
+|---|---|---|---|
+|*hndl*| input | cdb2 handle | The handle passed to the callback |
+|*property*| input | property to set | See the table above |
+|*value*| input | new value | Type depends on the property |
+
+Return Value:
+
+The function returns 0 on success, and [CDB2ERR_UNKNOWN_PROPERTY](#CDB2ERR_UNKNOWN_PROPERTY) if `property` is not recognized. It returns -1 and
+leaves the handle unchanged if `hndl` or `value` is NULL, if it is called outside a `CDB2_AFTER_HNDL_ALLOC` callback,
+or if the value is not valid for the property.
 
 ### cdb2_unregister_event
 ```
@@ -767,6 +811,7 @@ These return codes can be found in ```cdb2api.h```
 | 299  |```CDB2ERR_DUPLICATE``` | <a id="CDB2ERR_DUPLICATE"/>Transaction would have inserted a duplicate in a key that does not allow it. 
 | 401  |```CDB2ERR_TZNAME_FAIL``` | <a id="CDB2ERR_TZNAME_FAIL"/>Invalid timezone name. 
 | 403  |```CDB2ERR_CHECK_CONSTRAINT``` | <a id="CDB2ERR_CHECK_CONSTRAINT"/>CHECK constraint violation.
+| 454  |```CDB2ERR_UNKNOWN_PROPERTY``` | <a id="CDB2ERR_UNKNOWN_PROPERTY"/>Returned by ```cdb2_set_property()``` for a property it does not recognize.
 | 300  |```CDB2ERR_UNKNOWN``` | <a id="CDB2ERR_UNKNOWN"/>Unknown error. 
 | Other| Any |  Any other return code should be treated as an internal error.
 

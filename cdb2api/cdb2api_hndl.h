@@ -152,6 +152,8 @@ struct cdb2_hndl {
     int is_admin;
     int sockpool_enabled;
     int db_default_type_override_env;
+    int in_hndl_alloc_cb; /* inside CDB2_AFTER_HNDL_ALLOC callbacks */
+    int type_overridden;  /* cdb2_set_property() changed the tier */
     int clear_snap_line;
     int debug_trace;
     int max_retries;
