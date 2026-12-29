@@ -2832,12 +2832,6 @@ static int reload_analyze(struct sqlthdstate *thd, struct sqlclntstate *clnt, in
     if (analyze_running_flag)
         return 0;
 
-    /* a change in disableskipscan comes on replicant as a sc_analyze scdone log
-     * read here the llmeta entries for that tunable (instead of deep down in
-     * sqlite3AnalysisLoad)
-     */
-    get_disable_skipscan_all();
-
     int rc, got_curtran;
     rc = got_curtran = 0;
     if (!clnt->dbtran.cursor_tran) {
@@ -4723,9 +4717,6 @@ check_version:
             /* cache analyze gen first because gbl_analyze_gen is NOT protected
              * by schema_lk */
             thd->analyze_gen = gbl_analyze_gen;
-            /* The stats loaded below count as current for this analyze gen, so
-             * they must not use a disableskipscan value older than it. */
-            get_disable_skipscan_all();
             int rc = sqlite3_open_serial("db", &thd->sqldb, thd);
             if (rc != 0) {
                 logmsg(LOGMSG_ERROR, "%s:sqlite3_open_serial failed %d: %s\n", __func__,

@@ -69,7 +69,7 @@ int bdb_llog_scdone_tran(bdb_state_type *bdb_state, scdone_t type,
 int bdb_llog_scdone(bdb_state_type *, scdone_t, const char *tablename,
                     int tablenamelen, int wait, int *bdberr);
 int bdb_llog_luareload(bdb_state_type *, int wait, int *bdberr);
-int bdb_llog_analyze(bdb_state_type *, int wait, int *bdberr);
+int bdb_llog_analyze(bdb_state_type *, const char *tablename, int wait, int *bdberr);
 int bdb_llog_views(bdb_state_type *bdb_state, char *name, int wait,
                    int *bdberr);
 int bdb_llog_partition(bdb_state_type *bdb_state, tran_type *tran, char *name,

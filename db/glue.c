@@ -4236,7 +4236,7 @@ static int init_odh_llmeta(struct dbtable *d, int *compr, int *compr_blobs,
     return 0;
 }
 
-static void get_disable_skipscan(struct dbtable *tbl, tran_type *tran)
+void get_disable_skipscan(struct dbtable *tbl, tran_type *tran)
 {
     if (tbl->dbtype != DBTYPE_TAGGED_TABLE)
         return;

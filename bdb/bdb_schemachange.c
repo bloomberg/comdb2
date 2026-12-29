@@ -324,10 +324,12 @@ int bdb_llog_scdone_tran(bdb_state_type *bdb_state, scdone_t type, tran_type *tr
     return rc;
 }
 
-int bdb_llog_analyze(bdb_state_type *bdb_state, int wait, int *bdberr)
+/* tablename: a table whose disableskipscan changed, for the replicants to
+ * reload; older replicants ignore it */
+int bdb_llog_analyze(bdb_state_type *bdb_state, const char *tablename, int wait, int *bdberr)
 {
     ATOMIC_ADD32(gbl_analyze_gen, 1);
-    return bdb_llog_scdone(bdb_state, sc_analyze, NULL, 0, wait, bdberr);
+    return bdb_llog_scdone(bdb_state, sc_analyze, tablename, tablename ? strlen(tablename) + 1 : 0, wait, bdberr);
 }
 
 int bdb_llog_views(bdb_state_type *bdb_state, char *name, int wait, int *bdberr)

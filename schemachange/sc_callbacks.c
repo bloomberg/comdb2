@@ -1174,6 +1174,15 @@ static int scdone_luareload(const char tablename[], void *arg, scdone_t type)
 
 static int scdone_sc_analyze(const char tablename[], void *arg, scdone_t type)
 {
+    /* a table whose disableskipscan changed; reload only its llmeta key, which
+     * the master just wrote, so no prepared transaction can hold it.  Set it
+     * before the gen bump, so a sql thread loading stats for the new gen sees
+     * the new value. */
+    if (tablename && tablename[0]) {
+        struct dbtable *db = get_dbtable_by_name(tablename);
+        if (db)
+            get_disable_skipscan(db, NULL);
+    }
     ATOMIC_ADD32(gbl_analyze_gen, 1);
     logmsg(LOGMSG_DEBUG, "Replicant invalidating SQLite stats\n");
     return 0;

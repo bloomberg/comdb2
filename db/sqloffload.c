@@ -677,7 +677,7 @@ static void osql_analyze_commit_callback(struct ireq *iq)
 {
     int bdberr;
     if (iq->osql_flags & OSQL_FLAGS_ANALYZE) {
-        bdb_llog_analyze(thedb->bdb_env, 1, &bdberr);
+        bdb_llog_analyze(thedb->bdb_env, NULL, 1, &bdberr);
     }
 }
 

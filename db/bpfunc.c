@@ -537,12 +537,18 @@ static int exec_set_skipscan(void *tran, bpfunc_t *func, struct errstat *err)
     return rc;
 }
 
-/* Replicants reload disableskipscan on the scdone; logging it before the
- * llmeta write commits lets them read the stale value. */
+/* The new disableskipscan is set in memory here on the master, and by the
+ * scdone on replicants, before the analyze gen bump; sql threads reload their
+ * stats on that bump and read only the in-memory flag.  Replicants reload it
+ * from llmeta, so the scdone must be logged after the llmeta write commits. */
 static int success_set_skipscan(void *tran, bpfunc_t *func, struct errstat *err)
 {
+    BpfuncAnalyzeCoverage *cov_f = func->arg->an_cov;
+    struct dbtable *db = get_dbtable_by_name(cov_f->tablename);
+    if (db && db->dbtype == DBTYPE_TAGGED_TABLE)
+        db->disableskipscan = (cov_f->newvalue != 1);
     int bdberr = 0;
-    int rc = bdb_llog_analyze(thedb->bdb_env, 1, &bdberr);
+    int rc = bdb_llog_analyze(thedb->bdb_env, cov_f->tablename, 1, &bdberr);
     if (rc)
         errstat_set_rcstrf(err, rc, "%s -- bdb_llog_analyze rc:%d bdberr:%d", __func__, rc, bdberr);
     return rc;
