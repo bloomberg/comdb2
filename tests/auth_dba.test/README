@@ -1,2 +1,2 @@
-Test to verify the automatic creation of 'dba' user (create_dba_user)
-and ensure that the user properties cannot be altered (lock_dba_user).
+Verify that no passwordless OP 'dba' user exists by default, and that
+lock_dba_user blocks creating or altering the 'dba' user.

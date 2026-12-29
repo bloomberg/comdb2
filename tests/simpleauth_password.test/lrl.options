@@ -2,4 +2,3 @@ simpleauth
 passwords_with_externalauth
 admin_bypass_externalauth
 table dummy dummy.csc2
-create_dba_user off
