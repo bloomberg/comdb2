@@ -45,3 +45,66 @@ DBTYPE is resolved
 DBTYPE is resolved
 DBTYPE is resolved
 DBTYPE is example.com
+====== OVERRIDE TIER AFTER HNDL ALLOC ======
+-- bogus tier redirected to the actual tier
+ALLOC tier is bogus_tier
+cdb2_set_property rc 0
+OPEN tier is the actual tier
+cdb2_set_property from AT_OPEN rc -1
+cdb2_open rc 0
+SELECT 1 rc 0 value 1
+-- default is passed unresolved
+ALLOC tier is default
+cdb2_set_property rc 0
+OPEN tier is the actual tier
+cdb2_set_property from AT_OPEN rc -1
+cdb2_open rc 0
+SELECT 1 rc 0 value 1
+-- redirect to default resolves the per-db env tier
+ALLOC tier is bogus_tier
+cdb2_set_property rc 0
+DISCOVERY tier is env_tier
+-- 64-character tier is refused
+ALLOC tier is the caller's tier
+cdb2_set_property rc -1
+OPEN tier is the actual tier
+cdb2_set_property from AT_OPEN rc -1
+cdb2_open rc 0
+SELECT 1 rc 0 value 1
+-- direct-cpu and admin handles are refused
+ALLOC tier is the caller's tier
+cdb2_set_property rc -1
+OPEN tier is example.com
+cdb2_set_property from AT_OPEN rc -1
+cdb2_open rc 0
+ALLOC tier is the caller's tier
+cdb2_set_property rc -1
+OPEN tier is example.com
+cdb2_set_property from AT_OPEN rc -1
+cdb2_open rc 0
+-- outside a callback is refused
+cdb2_set_property rc -1
+====== OVERRIDE DBNAME AFTER HNDL ALLOC ======
+-- unknown db redirected to the test db and tier, name is lowercased
+set dbname rc 0
+set type rc 0
+dbname is now the test db
+cdb2_open rc 0
+cdb2_dbname is the test db
+connected to the test db
+-- per-db env tier is looked up under the new name
+set dbname rc 0
+dbname is now the test db
+DISCOVERY tier is env_tier
+-- unknown property and NULL value are refused
+unknown property rc 454
+NULL value rc -1
+dbname is now notadb
+-- empty and 64-character names are refused
+set dbname rc -1
+dbname is now notadb
+set dbname rc -1
+dbname is now notadb
+-- outside a callback is refused
+cdb2_set_property rc -1
+cdb2_dbname is the test db

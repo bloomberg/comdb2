@@ -8460,6 +8460,30 @@ const char *cdb2_dbname(cdb2_hndl_tp *hndl)
     return NULL;
 }
 
+int cdb2_set_property(cdb2_hndl_tp *hndl, cdb2_property property, const void *value)
+{
+    const char *str = value;
+    if (hndl == NULL || str == NULL || !hndl->in_hndl_alloc_cb)
+        return -1;
+    switch (property) {
+    case CDB2_PROPERTY_DBNAME:
+        if (str[0] == '\0' || strlen(str) >= sizeof(hndl->dbname))
+            return -1;
+        strcpy(hndl->dbname, str);
+        for (char *p = hndl->dbname; *p; p++)
+            *p = tolower((unsigned char)*p);
+        return 0;
+    case CDB2_PROPERTY_TYPE:
+        if ((hndl->flags & (CDB2_DIRECT_CPU | CDB2_ADMIN)) || strlen(str) >= sizeof(hndl->type))
+            return -1;
+        strcpy(hndl->type, str);
+        hndl->resolv_def = (strcasecmp(str, "default") == 0);
+        hndl->type_overridden = 1;
+        return 0;
+    }
+    return CDB2ERR_UNKNOWN_PROPERTY;
+}
+
 static void hndl_set_comdb2buf(cdb2_hndl_tp *hndl, COMDB2BUF *sb, int idx)
 {
     cdb2buf_settimeout(sb, hndl->socket_timeout, hndl->socket_timeout);
@@ -9140,6 +9164,7 @@ int cdb2_open(cdb2_hndl_tp **handle, const char *dbname, const char *type,
     cdb2_hndl_tp *hndl;
     void *callbackrc;
     cdb2_event *e = NULL;
+    char type_buf[TYPE_LEN];
 
     do_init_once(1);
 
@@ -9164,24 +9189,6 @@ int cdb2_open(cdb2_hndl_tp **handle, const char *dbname, const char *type,
 
     hndl->max_retries = MAX_RETRIES;
     hndl->direct_connect_retries = -1;
-
-    if (cdb2_use_env_vars) {
-        hndl->db_default_type_override_env = 0;
-        hndl->sockpool_enabled = 0;
-        char *DEFAULT_TYPE_PREFIX = "COMDB2_CONFIG_DEFAULT_TYPE";
-        char COMDB2_CONFIG_DB_DEFAULT_TYPE[sizeof(char) * (strlen(hndl->dbname) + strlen(DEFAULT_TYPE_PREFIX) + 2)];
-        snprintf(COMDB2_CONFIG_DB_DEFAULT_TYPE, sizeof(COMDB2_CONFIG_DB_DEFAULT_TYPE), "%s_%s", DEFAULT_TYPE_PREFIX,
-                 hndl->dbname);
-        char *db_default_type = getenv(COMDB2_CONFIG_DB_DEFAULT_TYPE);
-        if (db_default_type && hndl->resolv_def) {
-            strncpy(hndl->type, db_default_type, sizeof(hndl->type) - 1);
-            hndl->db_default_type_override_env = 1;
-            /* Per-database envvar tier takes the highest priority.
-               If we've resolved the actual tier from the envvar,
-               we can stop resolving "default" further */
-            hndl->resolv_def = (strcasecmp(hndl->type, "default") == 0);
-        }
-    }
 
     hndl->pid = _PID;
 
@@ -9216,12 +9223,38 @@ int cdb2_open(cdb2_hndl_tp **handle, const char *dbname, const char *type,
 
     int rc = 0;
 
+    hndl->in_hndl_alloc_cb = 1;
     while ((e = cdb2_next_callback(hndl, CDB2_AFTER_HNDL_ALLOC, e)) != NULL) {
-        callbackrc = cdb2_invoke_callback(hndl, e, 0);
+        callbackrc = cdb2_invoke_callback(hndl, e, 1, CDB2_DBTYPE, hndl->type);
         PROCESS_EVENT_CTRL_AFTER(hndl, e, rc, callbackrc);
     }
+    hndl->in_hndl_alloc_cb = 0;
     if (rc != 0)
         goto out;
+
+    if (cdb2_use_env_vars) {
+        hndl->db_default_type_override_env = 0;
+        hndl->sockpool_enabled = 0;
+        char *DEFAULT_TYPE_PREFIX = "COMDB2_CONFIG_DEFAULT_TYPE";
+        char COMDB2_CONFIG_DB_DEFAULT_TYPE[sizeof(char) * (strlen(hndl->dbname) + strlen(DEFAULT_TYPE_PREFIX) + 2)];
+        snprintf(COMDB2_CONFIG_DB_DEFAULT_TYPE, sizeof(COMDB2_CONFIG_DB_DEFAULT_TYPE), "%s_%s", DEFAULT_TYPE_PREFIX,
+                 hndl->dbname);
+        char *db_default_type = getenv(COMDB2_CONFIG_DB_DEFAULT_TYPE);
+        if (db_default_type && hndl->resolv_def) {
+            strncpy(hndl->type, db_default_type, sizeof(hndl->type) - 1);
+            hndl->db_default_type_override_env = 1;
+            /* Per-database envvar tier takes the highest priority.
+               If we've resolved the actual tier from the envvar,
+               we can stop resolving "default" further */
+            hndl->resolv_def = (strcasecmp(hndl->type, "default") == 0);
+        }
+    }
+
+    /* Copy, don't alias: the shard path closes hndl before recursing */
+    if (hndl->type_overridden) {
+        strcpy(type_buf, hndl->type);
+        type = type_buf;
+    }
 
     if ((hndl->flags & CDB2_DIRECT_CPU) || (hndl->flags & CDB2_ADMIN)) {
         /* Get defaults from comdb2db.cfg */
