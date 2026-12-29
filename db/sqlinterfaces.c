@@ -1426,6 +1426,62 @@ void sql_set_sqlengine_state(struct sqlclntstate *clnt, char *file, int line,
     clnt->ctrl_sqlengine = newstate;
 }
 
+/* Longest AS OF DATETIME literal accepted, quotes included.  A datetime
+ * with a timezone name fits easily; anything longer is rejected before
+ * parsing rather than copied. */
+#define ASOF_DATETIME_MAXLEN 128
+
+enum asof_unquote_rc {
+    ASOF_UNQUOTE_OK = 0,
+    ASOF_UNQUOTE_UNTERMINATED = -1, /* opening quote is never closed */
+    ASOF_UNQUOTE_TRAILING = -2,     /* text after the closing quote */
+    ASOF_UNQUOTE_TOOLONG = -3       /* doesn't fit in 'out' */
+};
+
+/* True if only whitespace and statement terminators (';') are left in 's'.
+ * An API client can send the statement with its ';' (cdb2sql keeps it under
+ * "set multiline on"), and BEGIN never goes through the sqlite parser. */
+static int at_stmt_end(const char *s)
+{
+    while (*s && (isspace((unsigned char)*s) || *s == ';'))
+        s++;
+    return *s == '\0';
+}
+
+/* Copy the AS OF DATETIME literal 'in' to 'out', dropping one pair of
+ * matching single or double quotes around it.  Only whitespace and ';' may
+ * follow the closing quote; an unquoted literal is copied without them.  A
+ * literal that doesn't fit in 'out' is an error, never truncated: a cut-off
+ * datetime could still parse. */
+static enum asof_unquote_rc unquote_asof_datetime(const char *in, char *out, size_t outlen)
+{
+    char q = *in;
+    const char *end;
+
+    if (q != '\'' && q != '"') {
+        size_t len = strlen(in);
+        while (len > 0 && (isspace((unsigned char)in[len - 1]) || in[len - 1] == ';'))
+            len--;
+        if (len >= outlen)
+            return ASOF_UNQUOTE_TOOLONG;
+        memcpy(out, in, len);
+        out[len] = '\0';
+        return ASOF_UNQUOTE_OK;
+    }
+
+    end = strchr(in + 1, q);
+    if (end == NULL)
+        return ASOF_UNQUOTE_UNTERMINATED;
+    if (!at_stmt_end(end + 1))
+        return ASOF_UNQUOTE_TRAILING;
+    if ((size_t)(end - in - 1) >= outlen)
+        return ASOF_UNQUOTE_TOOLONG;
+
+    memcpy(out, in + 1, end - in - 1);
+    out[end - in - 1] = '\0';
+    return ASOF_UNQUOTE_OK;
+}
+
 static int retrieve_snapshot_info(char *sql, char *tzname)
 {
     char *str = sql;
@@ -1440,7 +1496,7 @@ static int retrieve_snapshot_info(char *sql, char *tzname)
                 str = skipws(str);
             }
 
-            if (str && *str) {
+            if (!at_stmt_end(str)) {
                 /* handle "as of" */
                 if (!strncasecmp(str, "as", 2)) {
                     str += 2;
@@ -1468,22 +1524,39 @@ static int retrieve_snapshot_info(char *sql, char *tzname)
                     str += 8;
                     str = skipws(str);
 
-                    if (str && *str) {
+                    if (!at_stmt_end(str)) {
                         /* convert this to a decimal and pass it along */
                         server_datetime_t sdt;
                         struct field_conv_opts_tz convopts = {0};
                         int outdtsz;
                         long long ret = 0;
                         int isnull = 0;
+                        char lit[ASOF_DATETIME_MAXLEN + 1];
+
+                        /* Accept the literal quoted, as everywhere else in SQL:
+                         * as of datetime '2024-01-01T00:00:00 UTC' */
+                        switch (unquote_asof_datetime(str, lit, sizeof(lit))) {
+                        case ASOF_UNQUOTE_OK:
+                            break;
+                        case ASOF_UNQUOTE_UNTERMINATED:
+                            logmsg(LOGMSG_ERROR, "Unterminated quote in snapshot datetime value\n");
+                            return -1;
+                        case ASOF_UNQUOTE_TRAILING:
+                            logmsg(LOGMSG_ERROR,
+                                   "Unexpected text after the closing quote of snapshot datetime value\n");
+                            return -1;
+                        case ASOF_UNQUOTE_TOOLONG:
+                            logmsg(LOGMSG_ERROR, "Snapshot datetime value longer than %d characters\n",
+                                   ASOF_DATETIME_MAXLEN);
+                            return -1;
+                        }
 
                         memcpy(convopts.tzname, tzname,
                                sizeof(convopts.tzname));
                         convopts.flags = FLD_CONV_TZONE;
 
-                        if (CLIENT_CSTR_to_SERVER_DATETIME(
-                                str, strlen(str) + 1, 0,
-                                (struct field_conv_opts *)&convopts, NULL, &sdt,
-                                sizeof(sdt), &outdtsz, NULL, NULL)) {
+                        if (CLIENT_CSTR_to_SERVER_DATETIME(lit, strlen(lit) + 1, 0, (struct field_conv_opts *)&convopts,
+                                                           NULL, &sdt, sizeof(sdt), &outdtsz, NULL, NULL)) {
                             logmsg(LOGMSG_ERROR,
                                    "Failed to parse snapshot datetime value\n");
                             return -1;
