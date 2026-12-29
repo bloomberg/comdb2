@@ -965,6 +965,7 @@ struct sqlclntstate {
     char *saved_errstr;  /* if had_errors, save the error string */
     int saved_rc;        /* if had_errors, save the return code */
     char *sqlite_errstr; /* sqlite error string, static, never allocated */
+    char *wrongstate_errstr; /* reason for SQLENG_WRONG_STATE, malloced; replaces the generic message */
 
     int prep_rc;    /* last value returned from sqlite3_prepare_v3() */
     int step_rc;    /* last value returned from sqlite3_step() */
