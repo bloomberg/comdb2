@@ -43,8 +43,9 @@ it existed as of the given time. The snapshot only has the effects of transactio
 before that time. Using ```AS OF DATETIME``` requires the transaction being in ```SNAPSHOT ISOLATION```
 mode (set with ```SET TRANSACTION SNAPSHOT ISOLATION```).  Snapshots requested from before snapshot
 isolation was enabled will not work. A snapshot is only available if enough transaction logs are
-online to find commits before the specified time. The time provided must unquoted date in ISO 8601
-format or Unix time. If the provided timestamp is higher than the highest timestamp in the database's 
+online to find commits before the specified time. The time provided must be a date in ISO 8601
+format or Unix time. Quoting it is optional: it may be written bare, or in single or double quotes,
+as in ```BEGIN TRANSACTION AS OF DATETIME '2024-01-01T00:00:00 UTC'```. If the provided timestamp is higher than the highest timestamp in the database's 
 transaction log, then the database will run the snapshot transaction as of the highest timestamp in its log.
 
 **NOTE**: If any SQL statements inside the transaction fail, excluding [```COMMIT```](#commit), the application

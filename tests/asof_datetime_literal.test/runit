@@ -1,0 +1,78 @@
+#!/usr/bin/env bash
+bash -n "$0" || exit 1
+
+# BEGIN TRANSACTION AS OF DATETIME takes the literal unquoted, single-quoted
+# or double-quoted.
+
+dbnm=$1
+
+asof_count() {
+    local -r lit=$1
+    cdb2sql --tabs ${CDB2_OPTIONS} ${dbnm} default - <<EOS
+set transaction snapshot isolation
+begin transaction as of datetime ${lit}
+select count(*) from t
+commit
+EOS
+}
+
+fail() {
+    echo "FAILED: $*"
+    exit 1
+}
+
+cdb2sql ${CDB2_OPTIONS} ${dbnm} default "create table t(i int)" || fail "create"
+cdb2sql ${CDB2_OPTIONS} ${dbnm} default "insert into t values(1)" || fail "insert 1"
+sleep 2
+asof=$(date -u +%FT%T)
+sleep 2
+cdb2sql ${CDB2_OPTIONS} ${dbnm} default "insert into t values(2)" || fail "insert 2"
+
+for lit in "${asof} UTC" "'${asof} UTC'" "\"${asof} UTC\"" "  '${asof} UTC'  "; do
+    out=$(asof_count "${lit}" 2>/dev/null | grep -v "^\[")
+    [[ "${out}" == "1" ]] || fail "as of datetime ${lit}: expected 1, got: ${out}"
+done
+
+# A quote that isn't closed, text after the closing quote, or a literal
+# that is too long, is an error.
+toolong=$(printf '%0129d' 0)
+for lit in "'${asof} UTC" "'${asof} UTC' garbage" "'${asof} UTC\"" "${toolong}" "'${toolong}'"; do
+    out=$(asof_count "${lit}" 2>&1)
+    [[ "${out}" == *"rc -8"* ]] || fail "as of datetime ${lit}: expected an error, got: ${out}"
+done
+
+# A literal bigger than an sql thread's stack is rejected, not copied
+huge=$(head -c $((8 * 1024 * 1024)) /dev/zero | tr '\0' x)
+out=$(asof_count "'${huge}'" 2>&1)
+[[ "${out}" == *"rc -8"* ]] || fail "as of datetime <8MB literal>: expected an error, got: ${out:0:200}"
+cdb2sql ${CDB2_OPTIONS} ${dbnm} default "select 1" >/dev/null || fail "db is down after an 8MB AS OF DATETIME literal"
+
+# An API client may send the statement with its terminator.  cdb2sql strips
+# trailing ';' unless multiline is on, so turn it on to keep them.
+asof_count_terminated() {
+    local -r lit=$1
+    cdb2sql --tabs ${CDB2_OPTIONS} ${dbnm} default - <<EOS
+set multiline on
+set transaction snapshot isolation;
+begin transaction as of datetime ${lit}
+select count(*) from t;
+commit;
+EOS
+}
+for lit in "${asof} UTC;" "'${asof} UTC';" "\"${asof} UTC\" ;" "'${asof} UTC' ; "; do
+    out=$(asof_count_terminated "${lit}" 2>&1)
+    [[ "${out}" == *"rc -8"* ]] && fail "as of datetime ${lit}: got: ${out}"
+    [[ "$(grep -v '^\[' <<<"${out}")" == "1" ]] || fail "as of datetime ${lit}: expected 1, got: ${out}"
+done
+# A plain BEGIN TRANSACTION with its terminator is not a snapshot
+out=$(cdb2sql --tabs ${CDB2_OPTIONS} ${dbnm} default - 2>&1 <<EOS
+set multiline on
+begin transaction;
+select count(*) from t;
+commit;
+EOS
+)
+[[ "${out}" == *"rc -8"* ]] && fail "begin transaction;: got: ${out}"
+[[ "$(grep -v '^\[' <<<"${out}")" == "2" ]] || fail "begin transaction;: expected 2, got: ${out}"
+
+echo "Success"
