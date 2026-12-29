@@ -1482,7 +1482,25 @@ static enum asof_unquote_rc unquote_asof_datetime(const char *in, char *out, siz
     return ASOF_UNQUOTE_OK;
 }
 
-static int retrieve_snapshot_info(char *sql, char *tzname)
+/* Log an AS OF DATETIME error and save it in '*err' for the client.  The
+ * message quotes the statement, so cap it rather than copy all of it. */
+static int asof_error(char **err, const char *fmt, ...)
+{
+    char buf[256];
+    va_list args;
+    va_start(args, fmt);
+    vsnprintf(buf, sizeof(buf), fmt, args);
+    va_end(args);
+    logmsg(LOGMSG_ERROR, "%s\n", buf);
+    free(*err);
+    *err = strdup(buf);
+    return -1;
+}
+
+/* Parse "[transaction] as of datetime <literal>" after BEGIN.  Returns the
+ * snapshot epoch, 0 for a plain BEGIN, or -1 with the reason in '*err'
+ * (malloced, for the caller to free). */
+static int retrieve_snapshot_info(char *sql, char *tzname, char **err)
 {
     char *str = sql;
 
@@ -1507,14 +1525,10 @@ static int retrieve_snapshot_info(char *sql, char *tzname)
                             str = skipws(str);
                         }
                     } else {
-                        logmsg(LOGMSG_ERROR,
-                               "Incorrect syntax, use begin ... as of ...\n");
-                        return -1;
+                        return asof_error(err, "Incorrect syntax, use BEGIN TRANSACTION AS OF DATETIME <datetime>");
                     }
                 } else {
-                    logmsg(LOGMSG_USER,
-                           "Incorrect syntax, use begin ... as of ...\n");
-                    return -1;
+                    return asof_error(err, "Incorrect syntax, use BEGIN TRANSACTION AS OF DATETIME <datetime>");
                 }
             } else
                 return 0;
@@ -1539,16 +1553,13 @@ static int retrieve_snapshot_info(char *sql, char *tzname)
                         case ASOF_UNQUOTE_OK:
                             break;
                         case ASOF_UNQUOTE_UNTERMINATED:
-                            logmsg(LOGMSG_ERROR, "Unterminated quote in snapshot datetime value\n");
-                            return -1;
+                            return asof_error(err, "Unterminated quote in AS OF DATETIME value: %s", str);
                         case ASOF_UNQUOTE_TRAILING:
-                            logmsg(LOGMSG_ERROR,
-                                   "Unexpected text after the closing quote of snapshot datetime value\n");
-                            return -1;
+                            return asof_error(
+                                err, "Unexpected text after the closing quote of AS OF DATETIME value: %s", str);
                         case ASOF_UNQUOTE_TOOLONG:
-                            logmsg(LOGMSG_ERROR, "Snapshot datetime value longer than %d characters\n",
-                                   ASOF_DATETIME_MAXLEN);
-                            return -1;
+                            return asof_error(err, "AS OF DATETIME value longer than %d characters",
+                                              ASOF_DATETIME_MAXLEN);
                         }
 
                         memcpy(convopts.tzname, tzname,
@@ -1557,25 +1568,18 @@ static int retrieve_snapshot_info(char *sql, char *tzname)
 
                         if (CLIENT_CSTR_to_SERVER_DATETIME(lit, strlen(lit) + 1, 0, (struct field_conv_opts *)&convopts,
                                                            NULL, &sdt, sizeof(sdt), &outdtsz, NULL, NULL)) {
-                            logmsg(LOGMSG_ERROR,
-                                   "Failed to parse snapshot datetime value\n");
-                            return -1;
+                            return asof_error(err, "Invalid AS OF DATETIME value: %s", str);
                         }
 
                         if (SERVER_DATETIME_to_CLIENT_INT(
                                 &sdt, sizeof(sdt), NULL, NULL, &ret,
                                 sizeof(ret), &isnull, &outdtsz, NULL, NULL)) {
-                            logmsg(LOGMSG_ERROR, "Failed to convert snapshot "
-                                                 "datetime value to epoch\n");
-                            return -1;
+                            return asof_error(err, "Failed to convert AS OF DATETIME value to epoch: %s", str);
                         } else {
                             long long lcl_ret = flibc_ntohll(ret);
                             if (bdb_is_timestamp_recoverable(thedb->bdb_env, lcl_ret) <= 0) {
-                                logmsg(LOGMSG_ERROR,
-                                       "No log file to maintain "
-                                       "snapshot epoch %lld\n",
-                                       lcl_ret);
-                                return -1;
+                                return asof_error(err, "No log files to read a snapshot AS OF DATETIME %s (epoch %lld)",
+                                                  str, lcl_ret);
                             } else {
                                 logmsg(LOGMSG_DEBUG,
                                        "Detected snapshot epoch %lld\n",
@@ -1584,19 +1588,13 @@ static int retrieve_snapshot_info(char *sql, char *tzname)
                             }
                         }
                     } else {
-                        logmsg(LOGMSG_ERROR,
-                               "Missing datetime info for snapshot\n");
-                        return -1;
+                        return asof_error(err, "Missing datetime value after AS OF DATETIME");
                     }
                 } else {
-                    logmsg(LOGMSG_ERROR,
-                           "Missing snapshot information or garbage "
-                           "after \"begin\"\n");
-                    return -1;
+                    return asof_error(err, "Incorrect syntax, use BEGIN TRANSACTION AS OF DATETIME <datetime>");
                 }
             } else {
-                logmsg(LOGMSG_ERROR, "Missing snapshot info after \"as of\"\n");
-                return -1;
+                return asof_error(err, "Missing DATETIME after AS OF");
             }
         }
     }
@@ -1628,10 +1626,11 @@ static int snapshot_as_of(struct sqlclntstate *clnt)
     int epoch = 0;
 
     if (strlen(clnt->sql) > 6)
-        epoch = retrieve_snapshot_info(&clnt->sql[6], clnt->tzname);
+        epoch = retrieve_snapshot_info(&clnt->sql[6], clnt->tzname, &clnt->wrongstate_errstr);
 
     if (epoch < 0) {
-        /* overload this for now */
+        /* overload this for now: the client gets a bad-state error, but with
+         * the reason from retrieve_snapshot_info as its message */
         clnt->had_errors = 1;
         sql_set_sqlengine_state(clnt, __FILE__, __LINE__, SQLENG_WRONG_STATE);
         return -1;
@@ -1960,8 +1959,14 @@ static int handle_sql_wrongstate(struct sqlthdstate *thd,
                 "\"%s\" wrong transaction command receive\n",
                 (clnt->sql) ? clnt->sql : "(???.)");
 
-    write_response(clnt, RESPONSE_ERROR_BAD_STATE,
-                   "sqlinterfaces: wrong sql handle state\n", 0);
+    int have_reason = clnt->wrongstate_errstr != NULL;
+    if (have_reason) {
+        write_response(clnt, RESPONSE_ERROR_BAD_STATE, clnt->wrongstate_errstr, 0);
+        free(clnt->wrongstate_errstr);
+        clnt->wrongstate_errstr = NULL;
+    } else {
+        write_response(clnt, RESPONSE_ERROR_BAD_STATE, "sqlinterfaces: wrong sql handle state\n", 0);
+    }
 
     clnt->intrans = 0;
     fdb_clear_inremtrans(clnt);
@@ -1974,7 +1979,9 @@ static int handle_sql_wrongstate(struct sqlthdstate *thd,
     if (srs_tran_destroy(clnt))
         logmsg(LOGMSG_ERROR, "Fail to destroy transaction replay session\n");
 
-    logmsg(LOGMSG_ERROR, "%s: api should have blocked this\n", __func__);
+    /* A bad AS OF DATETIME is the user's mistake, not something the api missed */
+    if (!have_reason)
+        logmsg(LOGMSG_ERROR, "%s: api should have blocked this\n", __func__);
     return SQLITE_INTERNAL;
 }
 
@@ -5712,6 +5719,8 @@ void cleanup_clnt(struct sqlclntstate *clnt)
         free(clnt->saved_errstr);
         clnt->saved_errstr = NULL;
     }
+    free(clnt->wrongstate_errstr);
+    clnt->wrongstate_errstr = NULL;
     if (clnt->dist_txnid) {
         free(clnt->dist_txnid);
         clnt->dist_txnid = NULL;
@@ -5941,6 +5950,8 @@ void reset_clnt(struct sqlclntstate *clnt, int initial)
         free(clnt->saved_errstr);
         clnt->saved_errstr = NULL;
     }
+    free(clnt->wrongstate_errstr);
+    clnt->wrongstate_errstr = NULL;
     clnt->saved_rc = 0;
     clnt->sqlite_errstr = NULL;
     clnt->want_stored_procedure_trace = 0;

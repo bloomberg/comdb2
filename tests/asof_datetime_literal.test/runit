@@ -33,19 +33,45 @@ for lit in "${asof} UTC" "'${asof} UTC'" "\"${asof} UTC\"" "  '${asof} UTC'  "; 
     [[ "${out}" == "1" ]] || fail "as of datetime ${lit}: expected 1, got: ${out}"
 done
 
-# A quote that isn't closed, text after the closing quote, or a literal
-# that is too long, is an error.
-toolong=$(printf '%0129d' 0)
-for lit in "'${asof} UTC" "'${asof} UTC' garbage" "'${asof} UTC\"" "${toolong}" "'${toolong}'"; do
+# Errors say what was wrong with the AS OF DATETIME value.
+expect_error() {
+    local -r lit=$1 msg=$2
+    local out
     out=$(asof_count "${lit}" 2>&1)
-    [[ "${out}" == *"rc -8"* ]] || fail "as of datetime ${lit}: expected an error, got: ${out}"
-done
+    [[ "${out}" == *"rc -8 ${msg}"* ]] || fail "as of datetime ${lit:0:200}: expected '${msg}', got: ${out:0:400}"
+}
+
+# A quote that isn't closed, or text after the closing quote
+expect_error "'${asof} UTC" "Unterminated quote in AS OF DATETIME value: '${asof} UTC"
+expect_error "'${asof} UTC\"" "Unterminated quote in AS OF DATETIME value"
+expect_error "'${asof} UTC' garbage" "Unexpected text after the closing quote of AS OF DATETIME value: '${asof} UTC' garbage"
+# Too long to be a datetime, quoted or not
+toolong=$(printf '%0129d' 0)
+expect_error "${toolong}" "AS OF DATETIME value longer than 128 characters"
+expect_error "'${toolong}'" "AS OF DATETIME value longer than 128 characters"
+# Not a datetime
+expect_error "'yesterday'" "Invalid AS OF DATETIME value: 'yesterday'"
+# No value at all
+expect_error "" "Missing datetime value after AS OF DATETIME"
+# Older than the oldest log file
+expect_error "'2000-01-01T00:00:00 UTC'" "No log files to read a snapshot AS OF DATETIME '2000-01-01T00:00:00 UTC'"
 
 # A literal bigger than an sql thread's stack is rejected, not copied
 huge=$(head -c $((8 * 1024 * 1024)) /dev/zero | tr '\0' x)
-out=$(asof_count "'${huge}'" 2>&1)
-[[ "${out}" == *"rc -8"* ]] || fail "as of datetime <8MB literal>: expected an error, got: ${out:0:200}"
+expect_error "'${huge}'" "AS OF DATETIME value longer than 128 characters"
 cdb2sql ${CDB2_OPTIONS} ${dbnm} default "select 1" >/dev/null || fail "db is down after an 8MB AS OF DATETIME literal"
+
+# The reason is sent once, not left behind for the next statement on the
+# same connection.
+out=$(cdb2sql ${CDB2_OPTIONS} ${dbnm} default - 2>&1 <<EOS
+begin transaction as of datetime 'yesterday'
+select 1
+commit
+EOS
+)
+[[ "${out}" == *"rc -8 Invalid AS OF DATETIME value: 'yesterday'"* ]] || fail "bad as of, then select: got: ${out}"
+[[ "${out}" != *"Invalid AS OF DATETIME value"*"Invalid AS OF DATETIME value"* ]] ||
+    fail "the AS OF DATETIME error was sent twice: ${out}"
 
 # An API client may send the statement with its terminator.  cdb2sql strips
 # trailing ';' unless multiline is on, so turn it on to keep them.
@@ -64,6 +90,12 @@ for lit in "${asof} UTC;" "'${asof} UTC';" "\"${asof} UTC\" ;" "'${asof} UTC' ; 
     [[ "${out}" == *"rc -8"* ]] && fail "as of datetime ${lit}: got: ${out}"
     [[ "$(grep -v '^\[' <<<"${out}")" == "1" ]] || fail "as of datetime ${lit}: expected 1, got: ${out}"
 done
+# Still an error with a terminator
+out=$(asof_count_terminated "'${asof} UTC' garbage;" 2>&1)
+[[ "${out}" == *"rc -8 Unexpected text after the closing quote of AS OF DATETIME value"* ]] ||
+    fail "text after the closing quote, with a terminator: got: ${out}"
+out=$(asof_count_terminated ";" 2>&1)
+[[ "${out}" == *"rc -8 Missing datetime value after AS OF DATETIME"* ]] || fail "terminator only: got: ${out}"
 # A plain BEGIN TRANSACTION with its terminator is not a snapshot
 out=$(cdb2sql --tabs ${CDB2_OPTIONS} ${dbnm} default - 2>&1 <<EOS
 set multiline on
