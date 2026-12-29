@@ -462,6 +462,10 @@ typedef struct sc_list_2pc {
     int coordinator_committed; /* not saved: resume redoes it */
     int resuming;              /* not saved: holds the resume of uuid until freed */
     uuid_t uuid;
+    /* coordinator: its participants, so a resumed coordinator can tell them its abort */
+    int nparticipants;
+    char **participant_names;
+    char **participant_tiers;
 } sc_list_2pc_t;
 
 struct sc_list {
@@ -491,6 +495,7 @@ int sc_list_2pc_create(sc_list_t *scl, int is_coordinator, const char *dist_txni
                        const char *coordinator_tier);
 void sc_list_free(sc_list_t *scl); /* frees the malloced fields */
 void sc_list_2pc_free(sc_list_2pc_t *dist);
+int sc_list_2pc_add_participant(sc_list_2pc_t *dist, const char *name, const char *tier);
 
 /* read the 2pc sc_list of uuid (or dist_txnid): 0 found, 1 none, -1 error */
 int sc_list_2pc_get(uuid_t uuid, const char *dist_txnid, sc_list_t *scl);

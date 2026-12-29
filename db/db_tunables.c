@@ -100,6 +100,7 @@ extern int gbl_debug_sleep_after_commitrc_timeout;
 extern int gbl_debug_exit_participant_after_prepare;
 extern int gbl_debug_exit_coordinator_before_commit;
 extern int gbl_debug_exit_coordinator_after_commit;
+extern int gbl_debug_participant_coordinator_unreachable_ms;
 extern int gbl_debug_coordinator_dispatch_failure;
 extern int gbl_debug_sleep_coordinator_before_commit;
 extern int gbl_debug_sleep_on_set_read_only;

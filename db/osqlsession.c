@@ -785,9 +785,10 @@ int osql_sess_save_sc_list(osql_sess_t *sess)
         goto done;
     }
 
-    /* a resumed coordinator needs no participant list: it aborts, and participants ask it */
-    if (dist && sc_list_2pc_create(&scl, sess->is_coordinator, sess->dist_txnid, sess->coordinator_dbname,
-                                   sess->coordinator_tier)) {
+    /* a resumed coordinator aborts, and tells its participants */
+    if (dist && (sc_list_2pc_create(&scl, sess->is_coordinator, sess->dist_txnid, sess->coordinator_dbname,
+                                    sess->coordinator_tier) ||
+                 (sess->is_coordinator && disttxn_ddl_save_participants(sess->dist_txnid, scl.dist)))) {
         errstat_set_rcstrf(&sess->xerr, rc = ERR_SC, "failed to save 2pc schema change %s", sess->dist_txnid);
         logmsg(LOGMSG_ERROR, "%s: failed to add 2pc configuration for %s\n", __func__, sess->dist_txnid);
         goto done;

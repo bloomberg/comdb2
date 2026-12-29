@@ -2303,6 +2303,79 @@ done:;
     return NULL;
 }
 
+/* Delete a cancelled sc_list in a transaction that waits for the replicants */
+static int _delete_sc_list_replicated(uuid_t uuid)
+{
+    struct ireq iq;
+    tran_type *tran = NULL;
+    init_fake_ireq(thedb, &iq);
+    int rc = trans_start_sc(&iq, NULL, &tran);
+    if (rc)
+        return rc;
+    if ((rc = osql_delete_sc_list(uuid, tran)) != 0) {
+        trans_abort(&iq, tran);
+        return rc;
+    }
+    return trans_commit(&iq, tran, gbl_myhostname);
+}
+
+struct coordinator_abort {
+    sc_list_t scl;
+    int answering; /* it added the in-memory abort the participants are answered from */
+};
+
+/* Resumed coordinator: abort the sc_list after the upgrade, durably, and tell the participants */
+static void *resume_2pc_coordinator_abort_thd(void *arg)
+{
+    struct coordinator_abort *ca = arg;
+    sc_list_t *scl = &ca->scl;
+    sc_list_2pc_t *dist = scl->dist;
+    uuidstr_t us;
+    int retry = 0;
+
+    comdb2_name_thread(__func__);
+    backend_thread_event(thedb, COMDB2_THR_EVENT_START);
+    comdb2uuidstr(scl->uuid, us);
+
+    /* first, so the participants back out without waiting for the commits below */
+    disttxn_ddl_resume_aborted(dist);
+
+    /* the commits wait for the upgrade to release the bdb lock, then for the replicants; in this order: a crash
+     * in between repeats the abort */
+    int rc = _sc_list_mark_over(scl, SC_DIST_ABORT_REASON);
+    if (rc == 0)
+        rc = _delete_sc_list_replicated(scl->uuid);
+    if (rc == BDBERR_NOT_DURABLE) {
+        /* committed here, not yet on a majority: the wait below covers it */
+        rc = 0;
+    }
+    if (rc) {
+        logmsg(LOGMSG_ERROR, "%s uuid %s: failed to abort 2pc schema change %s rc %d\n", __func__, us, dist->dist_txnid,
+               rc);
+        retry = bdb_amimaster(thedb->bdb_env);
+        if (!retry)
+            sc_2pc_resume_done(scl->uuid);
+        goto done;
+    }
+    logmsg(LOGMSG_WARN, "%s uuid %s: aborted resumed 2pc schema change %s as coordinator\n", __func__, us,
+           dist->dist_txnid);
+    /* the participants are answered from memory until the slow path can tell them the abort */
+    if (ca->answering && disttxn_wait_generation_durable())
+        logmsg(LOGMSG_INFO, "%s uuid %s: lost mastership before 2pc schema change %s abort was durable\n", __func__, us,
+               dist->dist_txnid);
+    sc_2pc_resume_done(scl->uuid);
+
+done:
+    if (ca->answering)
+        disttxn_ddl_resume_abort_end(dist->dist_txnid);
+    sc_list_free(scl);
+    if (retry)
+        osql_resume_2pc_retry(scl->uuid);
+    free(ca);
+    backend_thread_event(thedb, COMDB2_THR_EVENT_DONE);
+    return NULL;
+}
+
 /**
  * Resume schema change
  *
@@ -2365,16 +2438,25 @@ int resume_sc_multiddl_txn(sc_list_t *scl, hash_t *tables)
         goto free_scs;
     }
 
-    /* a resumed coordinator never decided: abort it */
+    /* a resumed coordinator never decided: abort it, in its own thread, as this may run in the upgrade */
     if (scl->dist && scl->dist->is_coordinator) {
         logmsg(LOGMSG_WARN, "%s uuid %s: aborting resumed 2pc schema change %s as coordinator\n", __func__, us,
                scl->dist->dist_txnid);
-        /* in this order: a crash in between repeats the abort */
-        _sc_list_mark_over(scl, SC_DIST_ABORT_REASON);
-        if (osql_delete_sc_list(scl->uuid, NULL))
-            logmsg(LOGMSG_ERROR, "%s uuid %s failed to remove sc list\n", __func__, us);
-        disttxn_ddl_resume_aborted(scl->dist);
-        sc_2pc_resume_done(scl->uuid);
+        struct coordinator_abort *ca = calloc(1, sizeof(struct coordinator_abort));
+        if (!ca) {
+            logmsg(LOGMSG_ERROR, "%s oom %d\n", __func__, __LINE__);
+            osql_resume_2pc_retry(scl->uuid);
+            rc = ERR_SC;
+            goto free_scs;
+        }
+        /* participants asking this master are told before the abort commits */
+        ca->answering = !disttxn_ddl_resume_abort_begin(scl->dist->dist_txnid);
+        ca->scl = *scl;
+        scl->offsets = NULL;
+        scl->ser_scs = NULL;
+        scl->dist = NULL;
+        pthread_t tid;
+        Pthread_create(&tid, &gbl_pthread_attr_detached, resume_2pc_coordinator_abort_thd, ca);
         goto free_scs;
     }
 

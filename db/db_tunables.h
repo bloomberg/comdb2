@@ -355,6 +355,11 @@ REGISTER_TUNABLE("debug_exit_participant_after_prepare", "Participant exits afte
 REGISTER_TUNABLE("debug_exit_coordinator_before_commit", "Coordinator exits before committing.  (Default: off)",
                  TUNABLE_BOOLEAN, &gbl_debug_exit_coordinator_before_commit, EXPERIMENTAL | INTERNAL, NULL, NULL, NULL,
                  NULL);
+REGISTER_TUNABLE("debug_participant_coordinator_unreachable_ms",
+                 "For this long after its vote, a prepared participant sends nothing more to its coordinator and "
+                 "ignores its outcome, as if no coordinator master answered.  (Default: 0)",
+                 TUNABLE_INTEGER, &gbl_debug_participant_coordinator_unreachable_ms, EXPERIMENTAL | INTERNAL, NULL,
+                 NULL, NULL, NULL);
 REGISTER_TUNABLE("debug_exit_coordinator_after_commit", "Coordinator exits after committing.  (Default: off)",
                  TUNABLE_BOOLEAN, &gbl_debug_exit_coordinator_after_commit, EXPERIMENTAL | INTERNAL, NULL, NULL, NULL,
                  NULL);

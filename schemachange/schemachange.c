@@ -1785,7 +1785,34 @@ void sc_list_2pc_free(sc_list_2pc_t *dist)
     free(dist->dist_txnid);
     free(dist->coordinator_dbname);
     free(dist->coordinator_tier);
+    for (int i = 0; i < dist->nparticipants; i++) {
+        free(dist->participant_names[i]);
+        free(dist->participant_tiers[i]);
+    }
+    free(dist->participant_names);
+    free(dist->participant_tiers);
     free(dist);
+}
+
+int sc_list_2pc_add_participant(sc_list_2pc_t *dist, const char *name, const char *tier)
+{
+    char **names = realloc(dist->participant_names, (dist->nparticipants + 1) * sizeof(char *));
+    if (!names)
+        return -1;
+    dist->participant_names = names;
+    char **tiers = realloc(dist->participant_tiers, (dist->nparticipants + 1) * sizeof(char *));
+    if (!tiers)
+        return -1;
+    dist->participant_tiers = tiers;
+    names[dist->nparticipants] = strdup(name);
+    tiers[dist->nparticipants] = strdup(tier);
+    if (!names[dist->nparticipants] || !tiers[dist->nparticipants]) {
+        free(names[dist->nparticipants]);
+        free(tiers[dist->nparticipants]);
+        return -1;
+    }
+    dist->nparticipants++;
+    return 0;
 }
 
 int sc_list_2pc_create(sc_list_t *scl, int is_coordinator, const char *dist_txnid, const char *coordinator_dbname,

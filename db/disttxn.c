@@ -101,6 +101,8 @@ typedef struct distributed_transaction {
 
     int sending;
     int is_ddl;
+    /* a resumed coordinator's abort: no participant list, every question is answered 'aborted' */
+    int resumed_abort;
     int failrc;
     int outrc;
     char *errstr;
@@ -272,6 +274,9 @@ int debug_remote_2pc_fault_update(void *context, void *value)
 int gbl_debug_exit_coordinator_before_commit = 0;
 int gbl_debug_sleep_coordinator_before_commit = 0;
 int gbl_debug_exit_coordinator_after_commit = 0;
+/* for this long after its vote, a prepared participant behaves as if no coordinator master answered: it sends
+ * nothing more to the coordinator and ignores its commit or abort */
+int gbl_debug_participant_coordinator_unreachable_ms = 0;
 int gbl_debug_coordinator_dispatch_failure = 0;
 int gbl_debug_disttxn_trace = 0;
 
@@ -1742,13 +1747,97 @@ int coordinator_ddl_committed(const char *dist_txnid, int rc)
 void disttxn_ddl_resume_aborted(sc_list_2pc_t *dist)
 {
     logmsg(LOGMSG_INFO, "%s resumed 2pc schema change %s aborted\n", __func__, dist->dist_txnid);
-    /* a coordinator tells no one: participants ask, and find no decision */
-    if (dist->is_coordinator)
+    /* a resumed coordinator tells the participants it saved; one that misses it asks, and is told the same */
+    if (dist->is_coordinator) {
+        for (int i = 0; i < dist->nparticipants; i++) {
+            logmsg(LOGMSG_INFO, "%s telling %s/%s that 2pc schema change %s aborted\n", __func__,
+                   dist->participant_names[i], dist->participant_tiers[i], dist->dist_txnid);
+            send_2pc_message_find_master(dist->dist_txnid, dist->participant_names[i], dist->participant_tiers[i],
+                                         CDB2_DIST__ABORT, 0, 0, NULL, gbl_disttxn_async_messages);
+        }
         return;
+    }
     /* a coordinator still collecting votes aborts; one past the votes keeps its decision */
     send_2pc_message_find_master(dist->dist_txnid, dist->coordinator_dbname, dist->coordinator_tier,
                                  CDB2_DIST__FAILED_PREPARE, ERR_DIST_ABORT, ERR_BLOCK_FAILED,
                                  "schema change aborted by a master change", gbl_disttxn_async_messages);
+}
+
+/* Copy the participants of this coordinator's dist-txn into the 2pc sc_list it saves */
+int disttxn_ddl_save_participants(const char *dist_txnid, struct sc_list_2pc *dist)
+{
+    int rc = 0;
+    Pthread_mutex_lock(&active_transactions_lk);
+    transaction_t *dtran = hash_find(active_transactions_hash, &dist_txnid);
+    if (dtran)
+        Pthread_mutex_lock(&dtran->lk);
+    Pthread_mutex_unlock(&active_transactions_lk);
+    if (!dtran) {
+        logmsg(LOGMSG_ERROR, "%s unable to find dist-txn %s\n", __func__, dist_txnid);
+        return -1;
+    }
+    struct participant *part = NULL, *tmp = NULL;
+    LISTC_FOR_EACH_SAFE(&dtran->participants, part, tmp, linkv)
+    {
+        if ((rc = sc_list_2pc_add_participant(dist, part->participant_name, part->participant_tier)) != 0)
+            break;
+    }
+    Pthread_mutex_unlock(&dtran->lk);
+    return rc;
+}
+
+/* A resumed coordinator decided to abort: answer its participants from memory until the abort is durable */
+int disttxn_ddl_resume_abort_begin(const char *dist_txnid)
+{
+    Pthread_mutex_lock(&active_transactions_lk);
+    transaction_t *dtran = hash_find(active_transactions_hash, &dist_txnid);
+    if (dtran) {
+        /* an upgrade frees those of earlier masterships; this one is still in use */
+        Pthread_mutex_unlock(&active_transactions_lk);
+        logmsg(LOGMSG_WARN, "%s dist-txn %s is already tracked\n", __func__, dist_txnid);
+        return -1;
+    }
+    dtran = calloc(sizeof(*dtran), 1);
+    if (!dtran || !(dtran->dist_txnid = strdup(dist_txnid))) {
+        Pthread_mutex_unlock(&active_transactions_lk);
+        free(dtran);
+        return -1;
+    }
+    listc_init(&dtran->participants, offsetof(struct participant, linkv));
+    Pthread_mutex_init(&dtran->lk, NULL);
+    Pthread_cond_init(&dtran->cd, NULL);
+    Pthread_cond_init(&dtran->send_cd, NULL);
+    dtran->state = DISTTXN_ABORT_RESOLVED;
+    dtran->is_ddl = 1;
+    dtran->resumed_abort = 1;
+    dtran->master_gen = bdb_get_rep_gen(thedb->bdb_env);
+    dtran->start_time = dtran->resolved_time = comdb2_time_epochms();
+    hash_add(active_transactions_hash, dtran);
+    Pthread_mutex_unlock(&active_transactions_lk);
+    return 0;
+}
+
+void disttxn_ddl_resume_abort_end(const char *dist_txnid)
+{
+    cleanup_dtran(dist_txnid);
+}
+
+/* Wait until this master's generation has a durable commit, so that the slow path answers: 0 once it has, -1 if
+ * this node is no longer master */
+int disttxn_wait_generation_durable(void)
+{
+    bdb_state_type *bdb_state = thedb->bdb_env;
+    while (1) {
+        BDB_READLOCK(__func__);
+        int master = bdb_amimaster(thedb->bdb_env);
+        int durable = master && bdb_committed_durable(thedb->bdb_env);
+        BDB_RELLOCK();
+        if (durable)
+            return 0;
+        if (!master)
+            return -1;
+        poll(NULL, 0, 100);
+    }
 }
 
 static int collect_handles_timeout(void *obj, void *arg, int timeout)
@@ -1883,6 +1972,16 @@ static int participant_result(const char *dist_txnid, const char *dbname, const 
     if (dtran)
         Pthread_mutex_lock(&dtran->lk);
     Pthread_mutex_unlock(&active_transactions_lk);
+
+    if (dtran && dtran->resumed_abort) {
+        Pthread_mutex_unlock(&dtran->lk);
+        if (prepare_success && master) {
+            logmsg(LOGMSG_INFO, "%s dist-txn %s: %s/%s asks, telling it the resumed coordinator's abort\n", __func__,
+                   dist_txnid, dbname, tier);
+            send_participant_abort(dist_txnid, dbname, master);
+        }
+        return 0;
+    }
 
     if (dtran) {
         /* Register success for ongoing transaction */
@@ -2056,6 +2155,12 @@ int participant_resolve(const char *dist_txnid, const char *dbname, const char *
         if (!committed)
             return aborted ? HAS_ABORTED : IS_PENDING;
         return (transaction_has_committed(dist_txnid) == HAS_COMMITTED) ? HAS_COMMITTED : IS_PENDING;
+    }
+
+    /* decided by this master's resume: no participant list to check */
+    if (dtran && dtran->resumed_abort) {
+        Pthread_mutex_unlock(&dtran->lk);
+        return HAS_ABORTED;
     }
 
     if (!dtran) {
@@ -2480,6 +2585,24 @@ void participant_ddl_commit_failed(const char *dist_txnid)
 }
 
 /* Participant block-processor blocks on coordinator */
+/* debug_participant_coordinator_unreachable_ms: still within that long after this participant's vote */
+static int debug_coordinator_unreachable_lk(participant_t *p)
+{
+    int ms = gbl_debug_participant_coordinator_unreachable_ms;
+    return ms > 0 && p->start_wait && comdb2_time_epochms() - p->start_wait < ms;
+}
+
+static int debug_coordinator_unreachable(const char *dist_txnid)
+{
+    if (gbl_debug_participant_coordinator_unreachable_ms <= 0)
+        return 0;
+    Pthread_mutex_lock(&part_lk);
+    participant_t *p = hash_find(participant_hash, &dist_txnid);
+    int unreachable = p && debug_coordinator_unreachable_lk(p);
+    Pthread_mutex_unlock(&part_lk);
+    return unreachable;
+}
+
 static int participant_wait_int(const char *dist_txnid, const char *coordinator_name, const char *coordinator_tier,
                                 const char *coordinator_master, int is_ddl)
 {
@@ -2525,7 +2648,7 @@ static int participant_wait_int(const char *dist_txnid, const char *coordinator_
         Pthread_mutex_unlock(&p->lk);
         if (first == 1) {
             first = 0;
-        } else {
+        } else if (!debug_coordinator_unreachable_lk(p)) {
             send_coordinator_prepared_find_master(dist_txnid, coordinator_name, coordinator_tier);
             if (gbl_debug_disttxn_trace) {
                 logmsg(LOGMSG_USER, "DISTTXN %s line %d finish sending prepared %s first=%d\n", __func__, __LINE__,
@@ -2656,8 +2779,10 @@ int participant_wait_resumed_ddl(const char *dist_txnid, const char *coordinator
            !(lock_desired = (bdb_lock_desired(thedb->bdb_env) || !bdb_amimaster(thedb->bdb_env)))) {
         Pthread_mutex_unlock(&p->lk);
         /* synchronous: the answer is the rcode; a COMMIT or ABORT pushed to this master works too */
-        int rc = send_2pc_message_find_master(dist_txnid, coordinator_name, coordinator_tier, CDB2_DIST__RESOLVE, 0, 0,
-                                              NULL, 0);
+        int rc = debug_coordinator_unreachable_lk(p)
+                     ? -1
+                     : send_2pc_message_find_master(dist_txnid, coordinator_name, coordinator_tier, CDB2_DIST__RESOLVE,
+                                                    0, 0, NULL, 0);
         Pthread_mutex_lock(&p->lk);
         if (p->state == I_AM_PREPARED && (rc == HAS_COMMITTED || rc == HAS_ABORTED))
             p->state = (rc == HAS_COMMITTED) ? I_AM_COMMITTED : I_AM_ABORTED;
@@ -2683,6 +2808,10 @@ int participant_wait_resumed_ddl(const char *dist_txnid, const char *coordinator
 /* Coordinator master tells me (participant master) to abort */
 int coordinator_aborted(const char *dist_txnid)
 {
+    if (debug_coordinator_unreachable(dist_txnid)) {
+        logmsg(LOGMSG_USER, "%s: ignoring the coordinator's outcome for %s on debug tunable\n", __func__, dist_txnid);
+        return -1;
+    }
     if (gbl_debug_disttxn_trace) {
         logmsg(LOGMSG_USER, "DISTTXN %s dist_txnid %s\n", __func__, dist_txnid);
     }
@@ -2738,6 +2867,10 @@ int coordinator_aborted(const char *dist_txnid)
 /* Coordinator master tells me (participant master) to commit */
 int coordinator_committed(const char *dist_txnid)
 {
+    if (debug_coordinator_unreachable(dist_txnid)) {
+        logmsg(LOGMSG_USER, "%s: ignoring the coordinator's outcome for %s on debug tunable\n", __func__, dist_txnid);
+        return -1;
+    }
     if (gbl_debug_disttxn_trace) {
         logmsg(LOGMSG_USER, "DISTTXN %s dist_txnid %s\n", __func__, dist_txnid);
     }

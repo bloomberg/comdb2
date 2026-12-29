@@ -695,7 +695,8 @@ function clear_debug_tunables
                 "$TERTIARY_DBNAME|$TERTIARY_CDB2_OPTIONS" "$QUATERNARY_DBNAME|$QUATERNARY_CDB2_OPTIONS"; do
         IFS='|' read -r db opts <<< "$pair"
         for t in debug_remote_2pc_fault debug_sleep_coordinator_before_commit \
-                 debug_exit_participant_after_prepare debug_exit_coordinator_before_commit; do
+                 debug_exit_participant_after_prepare debug_exit_coordinator_before_commit \
+                 debug_participant_coordinator_unreachable_ms; do
             set_tunable $db "$opts" $t 0
         done
         set_tunable $db "$opts" disttxn_ddl_timeout_ms $DEFAULT_DDL_TIMEOUT_MS
@@ -1436,6 +1437,8 @@ function test_participant_unusable_while_coordinator_down
     make_unrelated_table $SECONDARY_DBNAME "$SECONDARY_CDB2_OPTIONS"
 
     set_tunable $DBNAME "$CDB2_OPTIONS" debug_exit_coordinator_before_commit 1
+    # for 10s after its vote, as if no coordinator master answered it: it stays prepared
+    set_tunable $QUATERNARY_DBNAME "$QUATERNARY_CDB2_OPTIONS" debug_participant_coordinator_unreachable_ms 10000
     $C_SQL "drop table t" 2>&1
     echo "drop rc $?"
     sleep 3
@@ -1554,6 +1557,17 @@ function wait_quaternary_log
 {
     local pattern=$1 max=$2 base=$3 waited=0
     while (( $(quaternary_log_count "$pattern") <= base )); do
+        (( waited++ >= max )) && return 1
+        sleep 1
+    done
+    return 0
+}
+
+# Wait up to max seconds for more than base coordinator log lines matching pattern
+function wait_coordinator_log
+{
+    local pattern=$1 max=$2 base=$3 waited=0
+    while (( $(coordinator_log_count "$pattern") <= base )); do
         (( waited++ >= max )) && return 1
         sleep 1
     done
@@ -1890,8 +1904,10 @@ function test_prepared_participant_yields_mastership
 
 ########################################
 # TEST 25: .scabort can cancel a participant whose coordinator is gone
-# The coordinator exits after every participant prepared and stays down; the
-# quaternary gives up on it after 2s and keeps asking it.  An operator who
+# The coordinator exits after every participant prepared, and the quaternary
+# behaves as if no coordinator master answered it for 10s
+# (debug_participant_coordinator_unreachable_ms): it ignores the new
+# coordinator master's abort, gives up on it after 4s and keeps asking it.  An operator who
 # restarts the quaternary with a .scabort marker must get the 2pc sc_list
 # dropped, rather than have it resumed and retried forever.
 ########################################
@@ -1904,6 +1920,8 @@ function test_scabort_cancels_participant
     local gaveup=$(quaternary_log_count "gave up on coordinator")
     set_tunable $QUATERNARY_DBNAME "$QUATERNARY_CDB2_OPTIONS" disttxn_ddl_timeout_ms 2000
     set_tunable $DBNAME "$CDB2_OPTIONS" debug_exit_coordinator_before_commit 1
+    # for 10s after its vote, as if no coordinator master answered it: it stays prepared
+    set_tunable $QUATERNARY_DBNAME "$QUATERNARY_CDB2_OPTIONS" debug_participant_coordinator_unreachable_ms 10000
     $C_SQL "drop table t" 2>&1
     echo "drop rc $?"
     if ! wait_quaternary_log "gave up on coordinator" 30 $gaveup; then
@@ -2374,6 +2392,8 @@ function test_prepared_drop_not_visible
     [[ -f $stopfile ]] && return
 
     set_tunable $DBNAME "$CDB2_OPTIONS" debug_exit_coordinator_before_commit 1
+    # for 10s after its vote, as if no coordinator master answered it: it stays prepared
+    set_tunable $QUATERNARY_DBNAME "$QUATERNARY_CDB2_OPTIONS" debug_participant_coordinator_unreachable_ms 10000
     $C_SQL "drop table t" 2>&1
     echo "drop rc $?"
     sleep 2
@@ -2409,6 +2429,8 @@ function test_prepared_create_not_writable
     [[ -f $stopfile ]] && return
 
     set_tunable $DBNAME "$CDB2_OPTIONS" debug_exit_coordinator_before_commit 1
+    # for 10s after its vote, as if no coordinator master answered it: it stays prepared
+    set_tunable $QUATERNARY_DBNAME "$QUATERNARY_CDB2_OPTIONS" debug_participant_coordinator_unreachable_ms 10000
     $C_SQL "create table t(a int unique, b int) partitioned by columns(a) on (${shards})" 2>&1
     echo "create rc $?"
     sleep 2
@@ -2444,6 +2466,8 @@ function test_prepared_participant_bad_table_fails_fast
     [[ -f $stopfile ]] && return
 
     set_tunable $DBNAME "$CDB2_OPTIONS" debug_exit_coordinator_before_commit 1
+    # for 10s after its vote, as if no coordinator master answered it: it stays prepared
+    set_tunable $QUATERNARY_DBNAME "$QUATERNARY_CDB2_OPTIONS" debug_participant_coordinator_unreachable_ms 10000
     $C_SQL "drop table t" 2>&1
     echo "drop rc $?"
     sleep 2
@@ -2490,6 +2514,8 @@ put default procedure ins2pc 'v1'
 EOF
 
     set_tunable $DBNAME "$CDB2_OPTIONS" debug_exit_coordinator_before_commit 1
+    # for 10s after its vote, as if no coordinator master answered it: it stays prepared
+    set_tunable $QUATERNARY_DBNAME "$QUATERNARY_CDB2_OPTIONS" debug_participant_coordinator_unreachable_ms 10000
     $C_SQL "create table t(a int unique, b int) partitioned by columns(a) on (${shards})" 2>&1
     echo "create rc $?"
     sleep 2
@@ -2634,6 +2660,8 @@ put default procedure sel2pc 'v1'
 EOF
 
     set_tunable $DBNAME "$CDB2_OPTIONS" debug_exit_coordinator_before_commit 1
+    # for 10s after its vote, as if no coordinator master answered it: it stays prepared
+    set_tunable $QUATERNARY_DBNAME "$QUATERNARY_CDB2_OPTIONS" debug_participant_coordinator_unreachable_ms 10000
     $C_SQL "drop table t" 2>&1
     echo "drop rc $?"
     sleep 2
@@ -2675,6 +2703,8 @@ function test_prepared_create_not_in_systables
     $S3_SQLT "$q_master" > sqlite_master_before.out 2>&1
 
     set_tunable $DBNAME "$CDB2_OPTIONS" debug_exit_coordinator_before_commit 1
+    # for 10s after its vote, as if no coordinator master answered it: it stays prepared
+    set_tunable $QUATERNARY_DBNAME "$QUATERNARY_CDB2_OPTIONS" debug_participant_coordinator_unreachable_ms 10000
     $C_SQL "create table t(a int unique, b int) partitioned by columns(a) on (${shards})" 2>&1
     echo "create rc $?"
     sleep 2
@@ -2735,6 +2765,8 @@ EOF
     set_tunable $QUATERNARY_DBNAME "$QUATERNARY_CDB2_OPTIONS" sqlenginepool.linger 1
 
     set_tunable $DBNAME "$CDB2_OPTIONS" debug_exit_coordinator_before_commit 1
+    # for 10s after its vote, as if no coordinator master answered it: it stays prepared
+    set_tunable $QUATERNARY_DBNAME "$QUATERNARY_CDB2_OPTIONS" debug_participant_coordinator_unreachable_ms 10000
     $C_SQL "create table t(a int unique, b int) partitioned by columns(a) on (${shards})" 2>&1
     echo "create rc $?"
     # idle sql threads, schemas built before the finalize, exit meanwhile
@@ -2796,6 +2828,8 @@ function test_second_ddl_on_prepared_participant
 
     # ta prepares on the quaternary, then its coordinator exits
     set_tunable $DBNAME "$CDB2_OPTIONS" debug_exit_coordinator_before_commit 1
+    # for 10s after its vote, as if no coordinator master answered it: it stays prepared
+    set_tunable $QUATERNARY_DBNAME "$QUATERNARY_CDB2_OPTIONS" debug_participant_coordinator_unreachable_ms 10000
     $C_SQL "drop table ta" > second_ddl_drop_ta.out 2>&1
     echo "drop ta rc $? ($(cat second_ddl_drop_ta.out))"
 
@@ -3413,11 +3447,13 @@ EOF
 }
 
 ########################################
-# TEST 51: a read that waits for a prepared participant's undecided drop stops
-# when its client gives up.  The coordinator exits once every participant
-# prepared, so the drop stays undecided until it comes back.  One read has
-# maxquerytime 2, the other's client is killed after 3s; neither may keep its
-# sql thread waiting for the decision.
+# TEST 51: a new coordinator master tells the prepared participants it aborted
+# an undecided drop.  The coordinator exits once every participant prepared;
+# the coordinator node elected next aborts the resumed drop and tells each
+# participant it saved in the sc_list, so they back out within seconds rather
+# than when their wait for the decision times out.  A read of t on the
+# quaternary meanwhile has its client killed after 3s: its sql thread may not
+# keep waiting for the decision.
 ########################################
 function test_pending_table_wait_stops_for_client
 {
@@ -3427,6 +3463,9 @@ function test_pending_table_wait_stops_for_client
     local host=default
     [[ -n "$CLUSTER" ]] && host="--host $(master_of $QUATERNARY_DBNAME "$QUATERNARY_CDB2_OPTIONS")"
     local q="$CDB2SQL_EXE --tabs $QUATERNARY_CDB2_OPTIONS $QUATERNARY_DBNAME $host"
+    local resumed=$(coordinator_log_count "aborting resumed 2pc schema change")
+    local told=$(coordinator_log_count "telling ${QUATERNARY_DBNAME}/.* aborted")
+    local backouts=$(quaternary_log_count "2pc schema change backout")
 
     set_tunable $DBNAME "$CDB2_OPTIONS" debug_exit_coordinator_before_commit 1
     # its client waits for the outcome, which a new coordinator master decides
@@ -3434,26 +3473,38 @@ function test_pending_table_wait_stops_for_client
     local drop_pid=$!
     sleep 2
 
-    timeout 60 $q > pending_wait_maxquerytime.out 2>&1 <<EOT &
-set maxquerytime 2
-select count(*) from t
-EOT
-    local mqt_pid=$!
     timeout 3 $q "select count(*) from t" > pending_wait_killed.out 2>&1
-    wait $mqt_pid
-    local mqt_rc=$?
-    sleep 4
+
+    # the participants wait 2 * disttxn_ddl_timeout_ms for the decision: a few
+    # seconds after the abort is the new master telling them
+    local aborted=0 backed_out=0
+    wait_coordinator_log "aborting resumed 2pc schema change" 30 $resumed && aborted=1
+    (( aborted )) && wait_quaternary_log "2pc schema change backout" 5 $backouts && backed_out=1
+    local told_now=$(coordinator_log_count "telling ${QUATERNARY_DBNAME}/.* aborted")
+    sleep 1
     local waiting=$($q "select count(*) from comdb2_connections where sql = 'select count(*) from t'" 2>&1)
     restart_db $DBNAME $DBDIR "$CDB2_OPTIONS"
     set_tunable $DBNAME "$CDB2_OPTIONS" debug_exit_coordinator_before_commit 0
     wait $drop_pid
     echo "drop: $(cat pending_wait_drop.out)"
-    echo "while the drop was undecided: maxquerytime read rc ${mqt_rc} ($(cat pending_wait_maxquerytime.out)); sql threads still waiting: ${waiting}"
+    echo "new coordinator master aborted ${aborted}, told ${QUATERNARY_DBNAME} $((told_now - told)) times, ${QUATERNARY_DBNAME} backed out ${backed_out}; sql threads still waiting: ${waiting}"
     verify_ddl_outcome drop 0
     [[ -f $stopfile ]] && return
 
-    if (( mqt_rc == 0 )) || [[ "$waiting" != "0" ]]; then
-        fail_exit "test_pending_table_wait_stops_for_client: ${QUATERNARY_DBNAME} still has ${waiting} sql threads waiting for the undecided drop after their clients gave up"
+    if (( ! aborted )); then
+        fail_exit "test_pending_table_wait_stops_for_client: no coordinator node aborted the resumed drop"
+        return
+    fi
+    if (( told_now <= told )); then
+        fail_exit "test_pending_table_wait_stops_for_client: the new coordinator master did not tell ${QUATERNARY_DBNAME} it aborted"
+        return
+    fi
+    if (( ! backed_out )); then
+        fail_exit "test_pending_table_wait_stops_for_client: ${QUATERNARY_DBNAME} did not back out its prepared drop within 5s of the abort"
+        return
+    fi
+    if [[ "$waiting" != "0" ]]; then
+        fail_exit "test_pending_table_wait_stops_for_client: ${QUATERNARY_DBNAME} still has ${waiting} sql threads waiting for the undecided drop after their client gave up"
         return
     fi
     echo "test_pending_table_wait_stops_for_client PASSED"
