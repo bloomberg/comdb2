@@ -3254,10 +3254,25 @@ function test_resumed_participant_keeps_counted_vote
 # coordinator stays up.  On the master, A's own commit needs the table B
 # locked, while B pushes to shards where A is pending: neither may wait for
 # the other until a timeout.
+# With fresh_thread, the shards' idle sql threads exit during B's sleep, so B
+# pushes on new threads, whose schemas hide t while A's drop is prepared: B's
+# push must fail at once rather than wait for A, whose commit waits for B.
 ########################################
+function shards_sqlenginepool
+{
+    local mint=$1 linger=$2 pair db opts
+    for pair in "$SECONDARY_DBNAME|$SECONDARY_CDB2_OPTIONS" "$TERTIARY_DBNAME|$TERTIARY_CDB2_OPTIONS" \
+                "$QUATERNARY_DBNAME|$QUATERNARY_CDB2_OPTIONS"; do
+        IFS='|' read -r db opts <<< "$pair"
+        set_tunable $db "$opts" sqlenginepool.mint $mint
+        set_tunable $db "$opts" sqlenginepool.linger $linger
+    done
+}
+
 function concurrent_drop_overtakes_drop
 {
-    local on_master=$1 name=test_concurrent_drop_overtakes_drop${1:+_on_master}
+    local on_master=$1 fresh_thread=$2
+    local name=test_concurrent_drop_overtakes_drop${1:+_on_master}${2:+_fresh_thread}
     echo "=== TEST: $name ==="
     if [[ -n "$on_master" && -z "$CLUSTER" ]]; then
         echo "$name needs CLUSTER: without replicants every drop already runs on the master"
@@ -3277,6 +3292,13 @@ function concurrent_drop_overtakes_drop
         sql="$CDB2SQL_EXE $CDB2_OPTIONS $DBNAME --host $master"
     fi
 
+    local old_mint old_linger
+    if [[ -n "$fresh_thread" ]]; then
+        old_mint=$($S3_SQLT "select value from comdb2_tunables where name='sqlenginepool.mint'")
+        old_linger=$($S3_SQLT "select value from comdb2_tunables where name='sqlenginepool.linger'")
+        shards_sqlenginepool 0 1
+    fi
+
     local slept=$(coordinator_log_count "before marking the remote ddl write")
     set_tunable $DBNAME "$CDB2_OPTIONS" debug_dist_ddl_sleep_before_mark_ms 10000
 
@@ -3290,6 +3312,7 @@ function concurrent_drop_overtakes_drop
         if (( waited++ >= 30 )); then
             set_tunable $DBNAME "$CDB2_OPTIONS" debug_dist_ddl_sleep_before_mark_ms 0
             wait $bpid
+            [[ -n "$fresh_thread" ]] && shards_sqlenginepool $old_mint $old_linger
             fail_exit "$name: drop B did not sleep after its first remote push"
             return
         fi
@@ -3305,6 +3328,7 @@ function concurrent_drop_overtakes_drop
     wait $bpid
     local took=$((SECONDS - start))
     echo "drop B after ${took}s: $(cat $outb)"
+    [[ -n "$fresh_thread" ]] && shards_sqlenginepool $old_mint $old_linger
 
     if ! block_until_cluster_is_up $DBNAME "$CDB2_OPTIONS" 30; then
         fail_exit "$name: coordinator ${DBNAME} went down"
@@ -3336,6 +3360,11 @@ function test_concurrent_drop_overtakes_drop
 function test_concurrent_drop_overtakes_drop_on_master
 {
     concurrent_drop_overtakes_drop 1
+}
+
+function test_concurrent_drop_overtakes_drop_on_master_fresh_thread
+{
+    concurrent_drop_overtakes_drop 1 1
 }
 
 ########################################
@@ -3912,6 +3941,7 @@ for testcase in test_coordinator_decides_abort test_replicant_hides_prepare test
                 test_prepare_record_lists_comdb2_tables test_intrans_wait_keeps_txn \
                 test_pending_table_wait_stops_for_client test_resumed_participant_keeps_counted_vote \
                 test_concurrent_drop_overtakes_drop test_concurrent_drop_overtakes_drop_on_master \
+                test_concurrent_drop_overtakes_drop_on_master_fresh_thread \
                 test_truncate_undoes_participant_create \
                 test_ddl_coordinator_loses_mastership_to_other test_ddl_coordinator_loses_mastership_to_same \
                 test_dml_coordinator_loses_mastership_to_other test_dml_coordinator_loses_mastership_to_same \

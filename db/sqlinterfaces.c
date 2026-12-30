@@ -3619,8 +3619,13 @@ int get_prepared_stmt(struct sqlthdstate *thd, struct sqlclntstate *clnt,
                     memcpy(table, name, len);
             }
         }
-        /* retry too if a decision rebuilt the schemas since */
-        int waited = table[0] ? disttxn_ddl_table_wait(table, ddl_wait_stop, &ddl_stop) : 0;
+        /* retry too if a decision rebuilt the schemas since; a 2pc participant does not wait: its coordinator may
+         * hold locks the pending dist-txn needs to decide (a concurrent drop of the table), so fail it instead */
+        int waited = 0;
+        if (table[0])
+            waited = (clnt->is_participant && clnt->dist_txnid)
+                         ? -disttxn_ddl_table_pending(table)
+                         : disttxn_ddl_table_wait(table, ddl_wait_stop, &ddl_stop);
         if (!table[0] || (!waited && rc != PREPARE_2PC_DDL_PENDING && bdb_get_dbopen_gen() == gen))
             break;
         if (waited < 0 || tries >= 16) {

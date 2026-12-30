@@ -15,12 +15,13 @@ ifeq ($(TESTSROOTDIR),)
 else
   include $(TESTSROOTDIR)/testcase.mk
 endif
-# about 12 minutes on one node; node restarts take longer on a cluster.
+# about 15 minutes on one node; node restarts take longer on a cluster,
+# about 22 minutes on a 3 node docker cluster.
 # tools/get_tests_inorder.sh greps the single export line below.
 ifeq ($(TEST_TIMEOUT),)
-  export TEST_TIMEOUT=15m
+  export TEST_TIMEOUT=25m
   ifneq ($(CLUSTER),)
-    TEST_TIMEOUT:=25m
+    TEST_TIMEOUT:=40m
   endif
 endif
 ifeq ($(SETUP_TIMEOUT),)
