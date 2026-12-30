@@ -3991,25 +3991,39 @@ static int db_recover_ddlk(Lua L)
     return push_and_return(L, rc);
 }
 
-static struct dbtable *find_and_lock_queue_table(Lua L)
+/* Doesn't raise: recover_ddlk_sp runs inside C code (e.g. a commit wait) that must not be longjmp'd out of.
+ * Sets *pdb only on success; on failure err (errlen bytes) gets the message. */
+static int lock_queue_table(SP sp, struct dbtable **pdb, char *err, size_t errlen)
 {
     if (tryrdlock_schema_lk() != 0) {
-        luaL_error(L, sqlite3ErrStr(SQLITE_SCHEMA));
-        return NULL;
+        snprintf(err, errlen, "%s", sqlite3ErrStr(SQLITE_SCHEMA));
+        return SQLITE_SCHEMA;
     }
-    SP sp = getsp(L);
     Q4SP(qname, sp->spname);
-    int rc;
+    int rc = 0;
     struct dbtable *db = getqueuebyname(qname);
     if (db) {
         rc = bdb_lock_table_read_fromlid(db->handle, bdb_get_lid_from_cursortran(sp->clnt->dbtran.cursor_tran));
     }
     unlock_schema_lk();
     if (!db) {
-        luaL_error(L, "%s not found for sp:%s", sp->consumer->type, sp->spname);
-        return NULL;
+        snprintf(err, errlen, "%s not found for sp:%s", sp->consumer->type, sp->spname);
+        return SQLITE_SCHEMA;
     } else if (rc) {
-        luaL_error(L, "read-lock failed for %s:%s\n", sp->consumer->type, sp->spname);
+        snprintf(err, errlen, "read-lock failed for %s:%s", sp->consumer->type, sp->spname);
+        return rc;
+    }
+    *pdb = db;
+    return 0;
+}
+
+static struct dbtable *find_and_lock_queue_table(Lua L)
+{
+    SP sp = getsp(L);
+    struct dbtable *db = NULL;
+    char err[256];
+    if (lock_queue_table(sp, &db, err, sizeof(err)) != 0) {
+        luaL_error(L, "%s", err);
         return NULL;
     }
     return db;
@@ -4025,7 +4039,14 @@ static int recover_ddlk_sp(struct sqlclntstate *clnt)
     LIST_FOREACH_SAFE(dbstmt, &sp->dbstmts, entries, tmp) {
         rc |= sqlite3LockStmtTablesRecover(dbstmt->stmt);
     }
-    if (sp->consumer) sp->consumer->iq.usedb = find_and_lock_queue_table(sp->lua);
+    if (sp->consumer) {
+        char err[256];
+        int qrc = lock_queue_table(sp, &sp->consumer->iq.usedb, err, sizeof(err));
+        if (qrc) {
+            logmsg(LOGMSG_ERROR, "%s: %s\n", __func__, err);
+            rc = qrc;
+        }
+    }
     return rc;
 }
 
