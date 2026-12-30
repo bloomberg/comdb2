@@ -189,6 +189,19 @@ typedef struct __rep_gen_vote {
 	int		tiebreaker;	/* Tie-breaking quasi-random int. */
 } REP_GEN_VOTE_INFO;
 
+/* Appended to VOTE1/GEN_VOTE1; older builds ignore it.  When every vote has one, all nodes
+ * rank by committed gen, committed lsn, then end of log. */
+#define REP_VOTE_TRAILER_MAGIC		0x76747231	/* "vtr1" */
+#define REP_VOTE_TRAILER_VERSION	1
+typedef struct __rep_vote_trailer {
+	u_int32_t	magic;
+	u_int32_t	version;
+	u_int32_t	committed_gen;	/* Generation of the last gen-bearing commit. */
+	u_int32_t	unused;
+	DB_LSN		committed_lsn;	/* LSN of that commit. */
+	DB_LSN		end_lsn;	/* End of the log. */
+} REP_VOTE_TRAILER;
+
 typedef struct __rep_vtally {
 	u_int32_t	egen;		/* Voter's election generation. */
 	char		*eid;		/* Voter's ID. */
