@@ -1,0 +1,2 @@
+# Child keys as full 64-bit keys, never as 32-bit offsets.
+leaf_range_cache_test_full64 1
