@@ -577,6 +577,13 @@ static int lookupName(
     pTopNC->nErr++;
   }
 
+#if defined(SQLITE_BUILDING_FOR_COMDB2)
+  /* odh2 times live in the data record, so an index alone can't supply them */
+  if( pExpr->iColumn<=-3 && pExpr->iColumn>=-5 && pMatch!=0 ){
+    pMatch->fg.usesOdhTime = 1;
+  }
+#endif /* defined(SQLITE_BUILDING_FOR_COMDB2) */
+
   /* If a column from a table in pSrcList is referenced, then record
   ** this fact in the pSrcList.a[].colUsed bitmask.  Column 0 causes
   ** bit 0 to be set.  Column 1 sets bit 1.  And so forth.  If the

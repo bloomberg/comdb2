@@ -12619,6 +12619,13 @@ void sqlite3SetConversionError(void)
             CONVERT_FAILED_INCOMPATIBLE_VALUES;
 }
 
+/* Planner: can this table hold odh2 records (so timestamps need a data read)? */
+int comdb2_table_may_have_odh2(const char *zTab)
+{
+    struct dbtable *db = get_dbtable_by_name(zTab);
+    return db && db->handle && bdb_may_have_odh2(db->handle);
+}
+
 int is_comdb2_index_disableskipscan(const char *name)
 {
     struct dbtable *db = get_dbtable_by_name(name);

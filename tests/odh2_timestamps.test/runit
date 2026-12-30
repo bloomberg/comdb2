@@ -110,6 +110,48 @@ EOF2
 nulls=$(echo "$out" | grep -E '^[0-9]+$' | tr '\n' ' ')
 assertres "$nulls" "1 1 " "timestamps are NULL on an uncommitted row"
 
+# comdb2_rowtimestamp is the row's insert time
+r=$(cdb2sql --tabs ${CDB2_OPTIONS} $dbname default \
+    "select comdb2_rowtimestamp = comdb2_insert_timestamp from t where a=1")
+assertres "$r" "1" "rowtimestamp is the insert time after updates"
+
+# An update that gets a new genid (ipu off: delete/add) keeps the insert time too
+cdb2sql ${CDB2_OPTIONS} $dbname default "create table n(a int, c int) options ipu off"
+cdb2sql ${CDB2_OPTIONS} $dbname default "insert into n(a, c) values(1, 1)"
+ins=$(cdb2sql --tabs ${CDB2_OPTIONS} $dbname default "select comdb2_insert_timestamp from n where a=1")
+gid=$(cdb2sql --tabs ${CDB2_OPTIONS} $dbname default "select comdb2_rowid from n where a=1")
+sleep 2
+cdb2sql ${CDB2_OPTIONS} $dbname default "update n set c = 2 where a=1"
+[[ $(cdb2sql --tabs ${CDB2_OPTIONS} $dbname default "select comdb2_rowid from n where a=1") != "$gid" ]] ||
+    failexit "the ipu-off update kept the genid"
+assertres "$(cdb2sql --tabs ${CDB2_OPTIONS} $dbname default "select comdb2_insert_timestamp from n where a=1")" \
+    "$ins" "a delete/add update keeps the insert time"
+r=$(cdb2sql --tabs ${CDB2_OPTIONS} $dbname default \
+    "select comdb2_rowtimestamp = comdb2_insert_timestamp and comdb2_update_timestamp > comdb2_insert_timestamp \
+        from n where a=1")
+assertres "$r" "1" "a delete/add update keeps rowtimestamp and advances update_timestamp"
+
+# A join that could use an automatic index still reads the data record's times
+cdb2sql ${CDB2_OPTIONS} $dbname default "create table s(x int)"
+cdb2sql ${CDB2_OPTIONS} $dbname default "insert into s select c from t where a=1"
+r=$(cdb2sql --tabs ${CDB2_OPTIONS} $dbname default \
+    "select count(*) from s join t on t.c = s.x where t.comdb2_update_timestamp = \
+        (select comdb2_update_timestamp from t where a=1)")
+assertres "$r" "1" "join returns the data record's update_timestamp"
+plan=$(cdb2sql --tabs ${CDB2_OPTIONS} $dbname default \
+    "explain query plan select t.comdb2_update_timestamp from s join t on t.c = s.x")
+echo "$plan"
+r=$(echo "$plan" | grep -c "TABLE t USING AUTOMATIC")
+assertres "$r" "0" "no automatic index on t when its timestamps are read"
+
+# The planner must not treat an index as covering for the timestamps (they need a data read)
+r=$(cdb2sql --tabs ${CDB2_OPTIONS} $dbname default "explain query plan select a from t" | grep -c "COVERING INDEX")
+assertres "$r" "1" "a scan of the key column alone uses the covering index"
+for col in comdb2_insert_timestamp comdb2_update_timestamp comdb2_rowtimestamp; do
+    r=$(cdb2sql --tabs ${CDB2_OPTIONS} $dbname default "explain query plan select a, $col from t" | grep -c "COVERING INDEX")
+    assertres "$r" "0" "selecting $col doesn't scan a covering index"
+done
+
 # IN over comdb2_rowid must not match an expression index (both are negative column numbers)
 cdb2sql ${CDB2_OPTIONS} $dbname default "create table e { schema { int a } keys { \"E\" = (int)\"a+1\" } }"
 cdb2sql ${CDB2_OPTIONS} $dbname default "insert into e values(1), (2)"
