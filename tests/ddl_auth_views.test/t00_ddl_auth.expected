@@ -1,0 +1,12 @@
+(rows inserted=1)
+(sleep(5)=5)
+(i=1)
+[create view v2 as select * from t1] failed with rc -3 User does not have OP credentials
+[drop view v1] failed with rc -3 User does not have OP credentials
+[drop time partition t2_tp] failed with rc -3 User does not have OP credentials
+(name='v1')
+(name='t2_tp')
+(name='t3_tp')
+[drop time partition t3_tp] failed with rc -3 User does not have OP credentials
+(name='t3_tp')
+(name='v2')
