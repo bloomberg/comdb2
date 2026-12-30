@@ -205,6 +205,21 @@ lrc_top_blk(struct lrc_top *t, uint32_t i)
 	return ((struct lrc_blk *)(uintptr_t)ATOMIC_LOAD64(t->blk[i]));
 }
 
+/* Trailing zero bits of v, which isn't 0; Sun Studio has no builtin. */
+static inline uint32_t
+lrc_ctz64(uint64_t v)
+{
+#if defined(__GNUC__) || defined(__clang__)
+	return ((uint32_t)__builtin_ctzll(v));
+#else
+	uint32_t n = 0;
+
+	for (; (v & 1) == 0; v >>= 1)
+		n++;
+	return (n);
+#endif
+}
+
 /* A block's fixed layout: capacity, encoding, class. */
 static inline uint32_t
 lrc_blk_cap(struct lrc_blk *k)
@@ -262,7 +277,8 @@ lrc_blk_bytes(uint32_t cap, uint32_t enc)
 static inline uint32_t
 lrc_blk_n(struct lrc_file *f, struct lrc_blk *k)
 {
-	uint32_t n = ATOMIC_LOAD32(k->n), cap = lrc_blk_cap(k);
+	uint32_t cap = lrc_blk_cap(k);
+	uint32_t n = ATOMIC_LOAD32(k->n);
 
 	return (n > cap ? cap : n);
 }
@@ -362,7 +378,8 @@ lrc_vm_size(void)
 static int
 lrc_lowmem(void)
 {
-	uint64_t as = ATOMIC_LOAD64(lrc_as_limit), room, keep, vm;
+	uint64_t room, keep, vm;
+	uint64_t as = ATOMIC_LOAD64(lrc_as_limit);
 
 	if ((room = lrc_as_room()) == 0 || (vm = lrc_vm_size()) == 0)
 		return (0);
@@ -1025,7 +1042,7 @@ lrc_merge(DB *dbp, PAGE *h, uint32_t indx, uint64_t lo, uint64_t hi)
 		;
 	enc = LRC_FULL64;
 	if (mono && !gbl_leaf_range_cache_test_full64) {
-		sh = or ? (uint32_t)__builtin_ctzll(or) : 0;
+		sh = or ? lrc_ctz64(or) : 0;
 		if (((prev - lo) >> sh) <= UINT32_MAX)
 			enc = LRC_D32;
 	}
