@@ -10072,8 +10072,11 @@ int osqlcomm_scl_2pc_size(struct sc_list *scl)
     sc_list_2pc_t *d = scl->dist;
     if (!d)
         return 0;
-    return 3 * sizeof(int) + SCL_STR_SIZE(d->dist_txnid) + SCL_STR_SIZE(d->coordinator_dbname) +
-           SCL_STR_SIZE(d->coordinator_tier);
+    int size = 3 * sizeof(int) + SCL_STR_SIZE(d->dist_txnid) + SCL_STR_SIZE(d->coordinator_dbname) +
+               SCL_STR_SIZE(d->coordinator_tier) + sizeof(int);
+    for (int i = 0; i < d->nparticipants; i++)
+        size += SCL_STR_SIZE(d->participant_names[i]) + SCL_STR_SIZE(d->participant_tiers[i]);
+    return size;
 }
 
 static uint8_t *scl_2pc_put(sc_list_2pc_t *d, uint8_t *p_buf, const uint8_t *p_buf_end)
@@ -10085,6 +10088,12 @@ static uint8_t *scl_2pc_put(sc_list_2pc_t *d, uint8_t *p_buf, const uint8_t *p_b
     PUTS(d->dist_txnid);
     PUTS(d->coordinator_dbname);
     PUTS(d->coordinator_tier);
+    /* appended: an older reader stops before it */
+    PUTI(d->nparticipants);
+    for (int i = 0; i < d->nparticipants; i++) {
+        PUTS(d->participant_names[i]);
+        PUTS(d->participant_tiers[i]);
+    }
     return p_buf;
 }
 
@@ -10107,6 +10116,23 @@ static const uint8_t *scl_2pc_get(sc_list_2pc_t **pd, const uint8_t *p_buf, cons
     GETS(d->coordinator_tier);
     if (!d->dist_txnid)
         return NULL;
+    /* written by an older binary: no participant list */
+    if (p_buf_end - p_buf < sizeof(int))
+        return p_buf;
+    int n = 0;
+    GETI(n);
+    if (n < 0 || n > (p_buf_end - p_buf) / (2 * sizeof(int)))
+        return NULL;
+    for (int i = 0; i < n; i++) {
+        char *name = NULL, *tier = NULL;
+        GETS(name);
+        GETS(tier);
+        int rc = (name && tier) ? sc_list_2pc_add_participant(d, name, tier) : -1;
+        free(name);
+        free(tier);
+        if (rc)
+            return NULL;
+    }
     return p_buf;
 }
 

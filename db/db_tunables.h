@@ -345,7 +345,8 @@ REGISTER_TUNABLE(
     "debug_remote_2pc_fault",
     "Remote 2pc schema change faults, comma-separated: fail_prepare, fail_commit, fail_commit_wait, "
     "fail_coordinator_commit, fail_finalize, exit_before_prepare, exit_after_give_up, commit_during_upgrade, "
-    "sleep_before_lock:MS, fail_redo_finalize[:N], resumed_lock_desired[:N]; off clears them.  (Default: off)",
+    "sleep_before_lock:MS, fail_redo_finalize[:N], resumed_lock_desired[:N], delay_propagated:MS, hold_propagate_wait; "
+    "off clears them.  (Default: off)",
     TUNABLE_STRING, &gbl_debug_remote_2pc_fault, EXPERIMENTAL | INTERNAL, NULL, NULL, debug_remote_2pc_fault_update,
     NULL);
 REGISTER_TUNABLE("debug_exit_participant_after_prepare", "Participant exits after successful prepare.  (Default: off)",
@@ -354,6 +355,11 @@ REGISTER_TUNABLE("debug_exit_participant_after_prepare", "Participant exits afte
 REGISTER_TUNABLE("debug_exit_coordinator_before_commit", "Coordinator exits before committing.  (Default: off)",
                  TUNABLE_BOOLEAN, &gbl_debug_exit_coordinator_before_commit, EXPERIMENTAL | INTERNAL, NULL, NULL, NULL,
                  NULL);
+REGISTER_TUNABLE("debug_participant_coordinator_unreachable_ms",
+                 "For this long after its vote, a prepared participant sends nothing more to its coordinator and "
+                 "ignores its outcome, as if no coordinator master answered.  (Default: 0)",
+                 TUNABLE_INTEGER, &gbl_debug_participant_coordinator_unreachable_ms, EXPERIMENTAL | INTERNAL, NULL,
+                 NULL, NULL, NULL);
 REGISTER_TUNABLE("debug_exit_coordinator_after_commit", "Coordinator exits after committing.  (Default: off)",
                  TUNABLE_BOOLEAN, &gbl_debug_exit_coordinator_after_commit, EXPERIMENTAL | INTERNAL, NULL, NULL, NULL,
                  NULL);

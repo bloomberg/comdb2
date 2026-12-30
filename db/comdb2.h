@@ -809,7 +809,9 @@ typedef struct dbtable {
     /* boolean value set to nonzero if table upgrade is in progress */
     unsigned doing_upgrade : 1;
 
-    unsigned disableskipscan : 1;
+    /* written by one thread, read by sql threads without a lock: keep it out
+     * of the bitfields, so writing it cannot clobber its neighbours */
+    int disableskipscan;
     unsigned do_local_replication : 1;
 
     /* name of the timepartition, if this is a shard */
@@ -3836,6 +3838,7 @@ static inline char *skipws(char *str)
 }
 
 void get_disable_skipscan_all();
+void get_disable_skipscan(struct dbtable *tbl, tran_type *tran);
 
 void get_client_origin(char *out, size_t outlen, struct sqlclntstate *clnt);
 void log_legacy_request(struct ireq *iq, struct sqlclntstate *clnt);

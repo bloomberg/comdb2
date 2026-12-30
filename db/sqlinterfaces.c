@@ -2832,12 +2832,6 @@ static int reload_analyze(struct sqlthdstate *thd, struct sqlclntstate *clnt, in
     if (analyze_running_flag)
         return 0;
 
-    /* a change in disableskipscan comes on replicant as a sc_analyze scdone log
-     * read here the llmeta entries for that tunable (instead of deep down in
-     * sqlite3AnalysisLoad)
-     */
-    get_disable_skipscan_all();
-
     int rc, got_curtran;
     rc = got_curtran = 0;
     if (!clnt->dbtran.cursor_tran) {
@@ -3625,8 +3619,13 @@ int get_prepared_stmt(struct sqlthdstate *thd, struct sqlclntstate *clnt,
                     memcpy(table, name, len);
             }
         }
-        /* retry too if a decision rebuilt the schemas since */
-        int waited = table[0] ? disttxn_ddl_table_wait(table, ddl_wait_stop, &ddl_stop) : 0;
+        /* retry too if a decision rebuilt the schemas since; a 2pc participant does not wait: its coordinator may
+         * hold locks the pending dist-txn needs to decide (a concurrent drop of the table), so fail it instead */
+        int waited = 0;
+        if (table[0])
+            waited = (clnt->is_participant && clnt->dist_txnid)
+                         ? -disttxn_ddl_table_pending(table)
+                         : disttxn_ddl_table_wait(table, ddl_wait_stop, &ddl_stop);
         if (!table[0] || (!waited && rc != PREPARE_2PC_DDL_PENDING && bdb_get_dbopen_gen() == gen))
             break;
         if (waited < 0 || tries >= 16) {
@@ -4723,9 +4722,6 @@ check_version:
             /* cache analyze gen first because gbl_analyze_gen is NOT protected
              * by schema_lk */
             thd->analyze_gen = gbl_analyze_gen;
-            /* The stats loaded below count as current for this analyze gen, so
-             * they must not use a disableskipscan value older than it. */
-            get_disable_skipscan_all();
             int rc = sqlite3_open_serial("db", &thd->sqldb, thd);
             if (rc != 0) {
                 logmsg(LOGMSG_ERROR, "%s:sqlite3_open_serial failed %d: %s\n", __func__,

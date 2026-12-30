@@ -68,6 +68,10 @@ int participant_prepared(const char *dist_txnid, const char *dbname, const char 
  * already counted is kept; a participant whose yes was not counted aborts the dist-txn. */
 int participant_resolve(const char *dist_txnid, const char *dbname, const char *tier);
 
+/* This coordinator's sql thread lost its master before the outcome: ask the coordinator master once.
+ * HAS_COMMITTED, HAS_ABORTED or IS_PENDING. */
+int coordinator_sql_resolve(const char *dist_txnid);
+
 /* This coordinator processes a participant's 'i-have-propagated' message */
 int participant_propagated(const char *dist_txnid, const char *dbname, const char *tier);
 
@@ -90,6 +94,10 @@ int coordinator_ddl_committed(const char *dist_txnid, int rc);
 
 struct sc_list_2pc;
 void disttxn_ddl_resume_aborted(struct sc_list_2pc *dist);
+int disttxn_ddl_save_participants(const char *dist_txnid, struct sc_list_2pc *dist);
+int disttxn_ddl_resume_abort_begin(const char *dist_txnid);
+void disttxn_ddl_resume_abort_end(const char *dist_txnid);
+int disttxn_wait_generation_durable(void);
 
 /* This coordinator will block until participants have propogated this txn */
 int coordinator_wait_propagate(const char *dist_txnid);
