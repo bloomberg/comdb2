@@ -1,0 +1,225 @@
+#!/usr/bin/env bash
+bash -n "$0" || exit 1
+# Replica write hints for writes outside socksql. In read committed and snapshot isolation (and for every autocommit
+# upsert, which comdb2 runs read committed) an UPDATE or DELETE is saved in the replica's shadow tables and shipped at
+# commit; the replica still hints the pages the master will read for the row (an UPDATE's data page, a DELETE's data
+# page and index leaf), recorded
+# when the row is saved and sent when the statement ends. Counted as in rep_write_hints_index: R's write-hint packets
+# and the hint pages the master receives.
+#
+# Cases, for each of read committed and snapshot:
+#   U   single-row UPDATE through a secondary index, one transaction each: 1 packet, the data page
+#   D   one-pass DELETE through the index, one transaction each: 1 packet, the leaf and the data page
+#   D2  two-pass DELETE (its WHERE has a subquery) through the index: same
+#   M   one transaction of 10 such UPDATEs: one packet per statement, 1 page each
+#   S   a row inserted and updated in one transaction: it is only in the shadow tables, no page
+#   R   ROLLBACK of an UPDATE: data unchanged
+# and
+#   P   autocommit upsert (INSERT ... ON CONFLICT DO UPDATE) of existing rows: 1 packet per statement, at least the
+#       row's data page
+# Every case ends with identical data on every node.
+
+DBNAME=$1
+[[ -z "$DBNAME" ]] && { echo "Usage: $0 <dbname>"; exit 1; }
+[[ -z "$CLUSTER" ]] && { echo "Test only suitable for a clustered setup"; exit 0; }
+
+NROWS=20000
+W=${TMPDIR:-/tmp}/rwhix.$$
+mkdir -p $W
+
+function fail
+{
+    echo "FAIL: $*"
+    exit 1
+}
+
+function sqlh
+{
+    local h=$1
+    shift
+    ${CDB2SQL_EXE} ${CDB2_OPTIONS} --tabs --host $h ${DBNAME} "$@"
+}
+
+function send
+{
+    sqlh $1 "exec procedure sys.cmd.send('$2')"
+}
+
+function current_master
+{
+    sqlh $1 "select host from comdb2_cluster where is_master='Y'"
+}
+
+# counter <node> <udp stat line>: 0 if the line is absent (the async lines appear once the sender starts);
+# "udp stat" is retried until it answers, so that a slow node that misses one request does not read as 0
+function counter
+{
+    local i out
+    for ((i = 0; i < 30; i++)); do
+        out=$(send $1 "udp stat") && [[ "$out" == *"udp packets sent: "* ]] && break
+        sleep 1
+    done
+    [[ "$out" == *"udp packets sent: "* ]] || { echo "FAIL: udp stat of $1 did not answer" >&2; kill -TERM $$; exit 1; }
+    echo "$out" | awk -F': ' -v k="$2" '$1 == k { s += $2 } END { print s + 0 }'
+}
+
+# hint pages the master received, write-hint packets R produced
+function master_pages
+{
+    echo $(( $(counter ${master} "udp prefault ufid hints pinned") + $(counter ${master} "udp prefault ufid hints skipped (file not open)") + $(counter ${master} "udp prefault ufid hints dropped (queue full)") ))
+}
+
+function r_packets
+{
+    echo $(( $(counter ${origin} "udp prefault async write-hint packets queued") + $(counter ${origin} "udp prefault async write-hint packets dropped (queue full)") + $(counter ${origin} "udp prefault async write-hint packets dropped (no master)") ))
+}
+
+function wait_caught_up
+{
+    local i out
+    for ((i = 0; i < 600; i++)); do
+        out=$(sqlh ${master} "select count(*) from comdb2_cluster c, comdb2_cluster m where m.is_master = 'Y' and (c.logfile != m.logfile or c.logoffset != m.logoffset)")
+        [[ "$out" == "0" ]] && return 0
+        sleep 0.5
+    done
+    fail "replicants did not catch up with the master"
+}
+
+function settle
+{
+    local i last="" now
+    wait_caught_up
+    for ((i = 0; i < 40; i++)); do
+        now=$(master_pages)
+        [[ -n "$last" && "$now" == "$last" ]] && return 0
+        last="$now"
+        sleep 0.5
+    done
+}
+
+function check_data
+{
+    local n v ref="" tb
+    wait_caught_up
+    for n in ${nodes}; do
+        v=""
+        for tb in t s t2 pt; do
+            v="$v $(sqlh $n "select count(*) || ':' || coalesce(sum(v), 0) from $tb")" || fail "query failed on $n"
+        done
+        [[ -z "$ref" ]] && ref="$v"
+        [[ "$v" == "$ref" ]] || fail "data on $n differs: '$v' vs '$ref'"
+    done
+    echo "data on every node:$ref"
+}
+
+# run <case> <file> : statements in one session on R; sets ON (master hint pages) and ONK (R packets), then checks
+# the data
+function run
+{
+    local c=$1 f=$2 p0 k0 out
+    settle
+    p0=$(master_pages); k0=$(r_packets)
+    out=$(${CDB2SQL_EXE} ${CDB2_OPTIONS} -s --host ${origin} ${DBNAME} - < $f 2>&1) || fail "$c: statements failed: $(echo "$out" | tail -3)"
+    echo "$out" | grep -i -E "error|fail" && fail "$c: statement errors"
+    settle
+    ON=$(( $(master_pages) - p0 )); ONK=$(( $(r_packets) - k0 ))
+    echo "$c: $(grep -c . $f) statements, R packets $ONK, master hint pages $ON"
+    check_data
+}
+
+# at_least <case> <what> <got> <expected> : got >= 3/4 of expected (UDP loss)
+function at_least
+{
+    (( $3 * 4 >= $4 * 3 )) || fail "$1: $2 = $3, expected about $4"
+}
+
+nodes=$(echo ${CLUSTER} | tr ' ' '\n' | sort | xargs)
+first=$(echo ${nodes} | cut -d' ' -f1)
+master=$(current_master ${first})
+[[ -n "${master}" ]] || fail "no master"
+origin=$(for n in ${nodes}; do [[ $n != ${master} ]] && echo $n; done | head -1)
+[[ -n "${origin}" ]] || fail "need a replicant"
+echo "master ${master}, R ${origin}"
+
+
+sqlh ${master} "create table t(id int primary key, a int, g int, v int, pad cstring(101))" || fail "create t"
+sqlh ${master} "create index t_a on t(a)" || fail "create t_a"
+for ((s = 1; s <= NROWS; s += 5000)); do
+    sqlh ${master} "insert into t select value, value * 3, value % 10, value, printf('%0100d', value) from generate_series($s, $((s + 4999)))" || fail "load t"
+done
+sqlh ${master} "create table s(id int primary key, v int)" || fail "create s"
+sqlh ${master} "insert into s select value, 0 from generate_series(1, $NROWS)" || fail "load s"
+sqlh ${master} "create table t2(id int primary key, v int)" || fail "create t2"
+sqlh ${master} "create table pt(id int primary key, v int)" || fail "create pt"
+check_data
+
+# txn <file> <mode> <statement>...: one transaction per statement in <mode>
+function txns
+{
+    local f=$1 mode=$2 st
+    shift 2
+    { echo "set transaction $mode"; for st in "$@"; do printf 'begin\n%s\ncommit\n' "$st"; done; } > $f
+}
+
+N=20
+base=1000
+for mode in "read committed" "snapshot"; do
+    m=${mode// /_}
+    # U: UPDATE through t_a
+    sts=(); for i in $(seq $N); do sts+=("update t set v = v + 1 where a = $(( (base + 37 * i) * 3 ))"); done
+    txns $W/${m}_u "$mode" "${sts[@]}"
+    run ${m}_U $W/${m}_u
+    (( ONK == N )) || fail "${m}_U: $ONK packets for $N statements"
+    (( ON <= N )) || fail "${m}_U: $ON pages, at most 1 per statement"
+    at_least ${m}_U "pages (data page per statement)" $ON $N
+    [[ "$(sqlh ${master} "select count(*) from t where id in ($(for i in $(seq $N); do echo -n "$(( base + 37 * i )),"; done)0) and v = id + 1")" == "$N" ]] || fail "${m}_U: updates missing"
+
+    # D: one-pass DELETE through t_a
+    sts=(); for i in $(seq $N); do sts+=("delete from t where a = $(( (base + 2000 + 37 * i) * 3 ))"); done
+    txns $W/${m}_d "$mode" "${sts[@]}"
+    run ${m}_D $W/${m}_d
+    (( ONK == N )) || fail "${m}_D: $ONK packets for $N statements"
+    (( ON <= 2 * N )) || fail "${m}_D: $ON pages, at most 2 per statement"
+    at_least ${m}_D "pages" $ON $((2 * N))
+
+    # D2: two-pass DELETE through t_a (a subquery in its WHERE)
+    sts=(); for i in $(seq $N); do sts+=("delete from t where a = $(( (base + 4000 + 37 * i) * 3 )) and exists (select 1 from s where s.id = t.id)"); done
+    txns $W/${m}_d2 "$mode" "${sts[@]}"
+    run ${m}_D2 $W/${m}_d2
+    (( ONK == N )) || fail "${m}_D2: $ONK packets for $N statements"
+    (( ON <= 2 * N )) || fail "${m}_D2: $ON pages, at most 2 per statement"
+    at_least ${m}_D2 "pages" $ON $((2 * N))
+    [[ "$(sqlh ${master} "select count(*) from t where id in ($(for i in $(seq $N); do echo -n "$(( base + 2000 + 37 * i )),$(( base + 4000 + 37 * i )),"; done)0)")" == "0" ]] || fail "${m}_D: rows left"
+
+    # M: one transaction of 10 UPDATEs
+    { echo "set transaction $mode"; echo begin; for i in $(seq 10); do echo "update t set v = v + 1 where a = $(( (base + 6000 + 37 * i) * 3 ))"; done; echo commit; } > $W/${m}_m
+    run ${m}_M $W/${m}_m
+    (( ONK == 10 )) || fail "${m}_M: $ONK packets for 10 statements"
+    (( ON <= 10 )) || fail "${m}_M: $ON pages, at most 1 per statement"
+    at_least ${m}_M "pages" $ON 10
+
+    # S: insert and update of the same row in one transaction: only in the shadow tables
+    id=$(( 50000 + base ))
+    printf 'set transaction %s\nbegin\ninsert into t values (%d, %d, 0, 0, %s)\nupdate t set v = v + 1 where id = %d\ncommit\n' "$mode" $id $(( id * 3 )) "'x'" $id > $W/${m}_s
+    run ${m}_S $W/${m}_s
+    (( ON == 0 )) || fail "${m}_S: $ON pages for a row only in the transaction's shadow tables"
+    [[ "$(sqlh ${master} "select v from t where id = $id")" == "1" ]] || fail "${m}_S: v of id $id is not 1"
+
+    # R: rollback
+    printf 'set transaction %s\nbegin\nupdate t set v = v + 1000 where a = %d\nrollback\n' "$mode" $(( (base + 7000) * 3 )) > $W/${m}_r
+    run ${m}_R $W/${m}_r
+    [[ "$(sqlh ${master} "select v from t where id = $(( base + 7000 ))")" == "$(( base + 7000 ))" ]] || fail "${m}_R: rolled-back update is visible"
+
+    base=$(( base + 8000 ))
+done
+
+# P: autocommit upsert of existing rows (comdb2 runs it read committed)
+for i in $(seq $N); do id=$(( 17000 + 37 * i )); echo "insert into t values ($id, $(( id * 3 )), 0, 0, 'x') on conflict (id) do update set v = v + 1"; done > $W/p
+run P $W/p
+(( ONK == N )) || fail "P: $ONK packets for $N upserts"
+(( ON <= 2 * N )) || fail "P: $ON pages, at most 2 per upsert"
+at_least P "pages (at least the data page per upsert)" $ON $N
+[[ "$(sqlh ${master} "select count(*) from t where id in ($(for i in $(seq $N); do echo -n "$(( 17000 + 37 * i )),"; done)0) and v = id + 1")" == "$N" ]] || fail "P: upserts missing"
+
+check_data
+echo "Success"
