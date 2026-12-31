@@ -6,6 +6,7 @@ set(BERK_C
   btree/bt_cursor.c
   btree/bt_delete.c
   btree/bt_method.c
+  btree/bt_nolock.c
   btree/bt_open.c
   btree/bt_pf.c
   btree/bt_pgcompact.c
