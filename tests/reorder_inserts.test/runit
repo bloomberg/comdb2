@@ -122,15 +122,16 @@ fi
 
 ddcount=`grep -c DEADLOCK $mlog`
 
-#adjust to account for additional work done in basic_inserts
-limit=250
+# 263 RoboRivers runs (Dec 2026): reorder on got 116-272 deadlocks (median 231),
+# reorder off got 1546-1879 (median 1720)
+limit=300
 if [[ $DBNAME == *"noreordergenerated"* ]] ; then
     if [[ $ddcount -lt $limit ]] ; then
-        failexit 'no reorder expected to get more than $limit deadlocks for this test'
+        failexit "no reorder expected to get more than $limit deadlocks for this test, got $ddcount"
     fi
 else
     if [[ $ddcount -gt $limit ]] ; then
-        failexit 'reorder expected to get less than $limit deadlocks for this test'
+        failexit "reorder expected to get less than $limit deadlocks for this test, got $ddcount"
     fi
 fi
 
