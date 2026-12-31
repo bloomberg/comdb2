@@ -658,6 +658,48 @@ for node in $REM2NODES; do
     $REM2 --host $node "put tunable 'sql_tranlevel_default' 'blocksock'" > /dev/null || failexit "default on $node"
 done
 
+# with check_constraints_on_replica, the remote fails an INSERT whose row fails
+# a CHECK at the statement; inside a transaction, a procedure ignoring that
+# error must not commit the transaction's other remote writes: like with the
+# feature off, the remote master fails the whole remote transaction
+CTBL="LOCAL_${DBNAME}.c"
+$REM default "create table c(id int, constraint c1 check (id < 10))" || failexit "create remote table c"
+$SRC default "select count(*) from ${CTBL}" > /dev/null || failexit "remote select c"
+rem_send()
+{
+    local h where
+    for h in ${CLUSTER:-default}; do
+        where="--host $h"
+        [[ $h == default ]] && where=default
+        $REM $where "exec procedure sys.cmd.send('$1')" > /dev/null || failexit "send '$1' to $h"
+    done
+}
+create_sp sp_check_fail_ignored_txn <<EOF
+    db:begin()
+    db:exec("insert into ${CTBL} values (20)")
+    db:exec("insert into ${CTBL} values (3)")
+    db:commit()
+EOF
+create_sp sp_check_fail_ignored <<EOF
+    db:exec("insert into ${CTBL} values (20)")
+    db:exec("insert into ${CTBL} values (3)")
+EOF
+for mode in 0 1; do
+    rem_send "check_constraints_on_replica $mode"
+    if [[ $mode == 1 ]]; then
+        # control: the remote rejects the row at the statement
+        out=$(printf 'SET INTRANSRESULTS ON\nBEGIN\ninsert into c values (20)\nCOMMIT\n' | $REM default - 2>&1)
+        echo "$out" | grep -q "^\[insert into c values (20)\] failed with rc 403" ||
+            failexit "remote did not reject the row at the statement: $out"
+    fi
+    for sp in sp_check_fail_ignored_txn sp_check_fail_ignored; do
+        echo "== $sp, check_constraints_on_replica $mode"
+        $SRC default "exec procedure $sp()" 2>&1
+        expect3 "$sp, check_constraints_on_replica $mode" REM "select count(*) from c" 0
+    done
+done
+rem_send "check_constraints_on_replica 0"
+
 if cat ${TESTDIR}/logs/${SECONDARY_DBNAME}*.db 2>/dev/null | grep -q "wrong sql transaction"; then
     failexit "source db ran a local write without a local transaction"
 fi

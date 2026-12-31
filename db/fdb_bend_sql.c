@@ -791,7 +791,7 @@ int fdb_svc_cursor_insert(sqlclntstate *clnt, char *tblname,
     fdb_sequence_request(clnt, clnt->dbtran.dtran->fdb_trans.top, seq);
 
     clnt->check_bits = 0; /* this row was not checked here */
-    rc = osql_insrec(&bCur, thd, row, rowlen, rowblobs, MAXBLOBS, 0);
+    rc = osql_insrec(&bCur, thd, row, rowlen, rowblobs, MAXBLOBS, 0, 0);
 
     Pthread_mutex_unlock(&clnt->dtran_mtx);
 

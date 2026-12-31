@@ -10280,6 +10280,7 @@ int sqlite3BtreeInsert(
             }
         }
         /* ondisk_buf now holds the row whether it came in SQLite format or already converted (pData == NULL) */
+        int check_reject = 0;
         int denied = 0;
         clnt->check_bits = 0;
         if (likely(pCur->cursor_class != CURSORCLASS_STAT24) && likely(pCur->bt == NULL || pCur->bt->is_remote == 0)) {
@@ -10287,7 +10288,8 @@ int sqlite3BtreeInsert(
              * denied, the error is already set for the client and they are not called, so it is not reported twice. */
             denied = access_control_check_sql_write(pCur, thd);
             if (!denied)
-                clnt->check_bits = check_constraints_replica_bits(pCur->db, pCur->ondisk_buf, pblobs, MAXBLOBS);
+                clnt->check_bits =
+                    check_constraints_replica_bits(pCur->db, pCur->ondisk_buf, pblobs, MAXBLOBS, &check_reject);
         }
 
         /* If it's a known invalid genid (see sqlite3BtreeNewRowid() for
@@ -10306,6 +10308,19 @@ int sqlite3BtreeInsert(
             is_update = 0;
         else
             is_update = 1;
+
+        /* The master is sure to fail this row's CHECK, so end the statement now with the master's error, if this
+         * row is the first thing the transaction sends and the master won't reorder it (osql_insrec() checks that).
+         * Inserts only: an update's row can be
+         * rebuilt from fresh data when the master finds the row it read has changed. Default isolation only: the other
+         * levels keep the transaction's rows on the replica until COMMIT, where a later statement can still change or
+         * delete this row, and serializable can be rerun.  Not for a statement run from Lua (stored procedure, trigger,
+         * Lua thread or function): Lua can ignore the error and commit its other rows, where the master fails them all.
+         * Nor in a write pushed from another db's transaction, whose stored procedure can do the same.  Nor while a
+         * transaction is rerun after a conflict at COMMIT: the rerun does not return this error to the client. */
+        if (is_update || clnt->dbtran.mode != TRANLEVEL_SOSQL || clnt->in_lua_sql || clnt->rempush_set.has_txnid ||
+            clnt->osql.in_replay_nested)
+            check_reject = 0;
 
         if (pCur->bt == NULL || pCur->bt->is_remote == 0) {
             if (is_sqlite_stat(pCur->db->tablename)) {
@@ -10343,9 +10358,9 @@ int sqlite3BtreeInsert(
                 clnt->log_effects.num_updated++;
                 clnt->nrows++;
             } else {
-                rc = denied
-                         ? denied
-                         : osql_insrec(pCur, thd, pCur->ondisk_buf, getdatsize(pCur->db), pblobs, MAXBLOBS, rec_flags);
+                rc = denied ? denied
+                            : osql_insrec(pCur, thd, pCur->ondisk_buf, getdatsize(pCur->db), pblobs, MAXBLOBS,
+                                          rec_flags, check_reject);
                 clnt->effects.num_inserted++;
                 clnt->log_effects.num_inserted++;
                 clnt->nrows++;
@@ -14701,15 +14716,33 @@ done:
  * with the row and the master skips those CHECKs.  The replica runs the master's code on the bytes the master will
  * check, so a CHECK that passes here passes there, unless it calls a function other than a built-in whose result
  * depends only on its arguments (lower(), abs(), ...; see stmt_nondet()): now(), random(), guid(), Lua functions and
- * the like get no bit.  None for a table with an auto-increment column, whose value only the master assigns. */
-uint64_t check_constraints_replica_bits(struct dbtable *table, uint8_t *rec, blob_buffer_t *blobs, size_t maxblobs)
+ * the like get no bit.  None for a table with an auto-increment column, whose value only the master assigns.
+ * Sets '*reject' to n+1 if the record fails CHECK n in a way the master is sure to reject too, else to 0; always 0
+ * under check_constraints_master_recheck, which leaves every decision to the master. */
+uint64_t check_constraints_replica_bits(struct dbtable *table, uint8_t *rec, blob_buffer_t *blobs, size_t maxblobs,
+                                        int *reject)
 {
     uint64_t trusted = 0;
+    *reject = 0;
     if (!gbl_check_constraints_on_replica || !gbl_check_constraints_inline || table->n_check_constraints <= 0 ||
         table->schema->has_nextseq)
         return 0;
     int rc = run_check_constraints(table, rec, blobs, maxblobs, 0, 0, &trusted);
     uint64_t failed = rc > 0 && rc <= 64 ? 1ULL << (rc - 1) : 0;
+    if ((trusted & failed) && !gbl_check_constraints_master_recheck) {
+        /* CHECK rc-1 fails on the master too.  Like verify_check_constraints(), accept the row if the builds before
+         * the CHECK fix did; that is known here only if every CHECK the old way runs, up to the one that fails, is
+         * trusted (the old way, a CHECK's result type changes how the CHECKs after it read column 0). */
+        if (gbl_err_on_check_violation || table->n_check_constraints < 2) {
+            *reject = rc;
+        } else {
+            uint64_t old_trusted = 0;
+            int old_rc = run_check_constraints(table, rec, blobs, maxblobs, 1, 0, &old_trusted);
+            uint64_t ran = old_rc > 0 && old_rc < 64 ? (1ULL << old_rc) - 1 : 0; /* CHECKs 0 .. old_rc-1 */
+            if (ran && (old_trusted & ran) == ran)
+                *reject = rc;
+        }
+    }
     return trusted & ~failed;
 }
 

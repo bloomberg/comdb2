@@ -880,6 +880,7 @@ struct sqlclntstate {
                                            which only tracks the local transaction */
     struct convert_failure fail_reason; /* detailed error */
     int early_retry;
+    int in_lua_sql; /* nesting depth of statements run from Lua on this clnt */
 
     /* analyze variables */
     int n_cmp_idx;

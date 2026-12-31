@@ -662,8 +662,8 @@ static void fixup_replicate_local_seqno(struct BtCursor *pCur, const char *ondis
  * Returns SQLITE_OK if successful.
  *
  */
-int osql_insrec(struct BtCursor *pCur, struct sql_thread *thd, char *pData,
-                int nData, blob_buffer_t *blobs, int maxblobs, int flags)
+int osql_insrec(struct BtCursor *pCur, struct sql_thread *thd, char *pData, int nData, blob_buffer_t *blobs,
+                int maxblobs, int flags, int check_reject)
 {
     struct sqlclntstate *clnt = thd->clnt;
     int restarted;
@@ -675,6 +675,19 @@ int osql_insrec(struct BtCursor *pCur, struct sql_thread *thd, char *pData,
     /* limit transaction*/
     if ((rc = check_osql_capacity(thd)))
         return rc;
+
+    /* The master is sure to fail this CHECK (1-based), see sqlite3BtreeInsert(): end the statement here instead.
+     * Only if this row is the first thing the transaction sends (no session started yet: no earlier row, DDL, SELECTV
+     * or remote write; check_osql_capacity() just counted this row; no SELECTV ranges kept for COMMIT), and the master
+     * won't reorder the ops: else the master may fail an earlier op first or rerun the transaction, so let it decide.
+     */
+    if (check_reject && clnt->osql.tran_ops == 1 && !clnt->osql.sock_started && !gbl_reorder_socksql_no_deadlock &&
+        (clnt->selectv_arr == NULL || clnt->selectv_arr->size == 0)) {
+        errstat_set_rcstrf(&clnt->osql.xerr, ERR_BLOCK_FAILED + ERR_CHECK_CONSTRAINT,
+                           "CHECK constraint violation CHECK constraint failed for '%s' unable to add record rc = %d",
+                           pCur->db->check_constraints[check_reject - 1].consname, ERR_CHECK_CONSTRAINT);
+        return SQLITE_ABORT; /* the error is in osql.xerr, as for a failed commit */
+    }
 
     fixup_replicate_local_seqno(pCur, pData, clnt);
 

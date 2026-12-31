@@ -1,0 +1,140 @@
+#!/usr/bin/env bash
+bash -n "$0" || exit 1
+
+# With check_constraints_on_replica on, a replica ends an INSERT whose row fails a CHECK with the CHECK error. A user
+# who may not write the table must still get the write-access-denied error, as with the feature off, and never the
+# CHECK error (which names the constraint and tells whether a value passes it). Its own test: PUT AUTHENTICATION ON
+# applies to the whole database and every later connection.
+dbname=$1
+SQL="$CDB2SQL_EXE $CDB2_OPTIONS $dbname"
+failed=0
+fail() { echo "FAIL: $*"; failed=1; }
+
+if [[ -z "$CLUSTER" ]]; then
+    echo "Passed (single node: no replica to reject on)"
+    exit 0
+fi
+
+master=$($SQL default --tabs "select host from comdb2_cluster where is_master='Y'")
+for n in $CLUSTER; do
+    if [[ $n != "$master" ]]; then replica=$n; break; fi
+done
+[[ -n $master && -n $replica ]] || { echo "no master or replica"; exit 1; }
+
+as() { # $1 = user (password = user name), rest = cdb2sql arguments
+    local u=$1; shift
+    COMDB2_USER=$u COMDB2_PASSWORD=$u $SQL "$@" 2>&1
+}
+feature() { # on | off
+    local n v=0
+    [[ $1 == on ]] && v=1
+    for n in $CLUSTER; do
+        as root --host $n "exec procedure sys.cmd.send('check_constraints_on_replica $v')" > /dev/null || fail "send to $n"
+        as root --host $n "exec procedure sys.cmd.send('check_constraints_master_recheck 0')" > /dev/null || fail "send to $n"
+    done
+}
+# the first error line of [$3] BEGIN; $2; COMMIT run by user $1 on the replica, reading the result of every statement
+first_txn_error() {
+    printf 'SET INTRANSRESULTS ON\n%sBEGIN\n%s\nCOMMIT\n' "$3" "$2" | as $1 -s --host $replica - | grep -m1 'failed with rc'
+}
+# runs as() and sets $out to its output and $took to its run time in ms
+timed() {
+    local t0=$(date +%s%N)
+    out=$(as "$@")
+    took=$(( ($(date +%s%N) - t0) / 1000000 ))
+}
+chk() { echo "[$1] failed with rc 403 CHECK constraint violation CHECK constraint failed for 'c1' unable to add record rc = 320"; }
+
+$SQL --host $master - > /dev/null <<'EOF' || { echo "setup failed"; exit 1; }
+CREATE TABLE t(i INT, CONSTRAINT c1 CHECK (i < 10))$$
+CREATE TABLE t2(i INT, CONSTRAINT s CHECK (sleep(2) >= 0))$$
+INSERT INTO t2 VALUES(0)
+put password 'root' for 'root'
+put password 'foo' for 'foo'
+put password 'bar' for 'bar'
+grant op to 'root'
+grant read on 't' to 'foo'
+grant read on 't' to 'bar'
+grant write on 't' to 'bar'
+grant read on 't2' to 'foo'
+grant read on 't2' to 'bar'
+grant write on 't2' to 'bar'
+set user 'root'
+set password 'root'
+put authentication on
+EOF
+for j in $(seq 1 30); do # until the replica refuses anonymous clients
+    $SQL --host $replica "select 1" > /dev/null 2>&1 || break
+    sleep 1
+done
+
+for mode in off on; do
+    feature $mode
+    # foo may read t but not write it: access denied for a bad row, a good row, in autocommit and in a transaction
+    for stmt in "INSERT INTO t VALUES(20)" "INSERT INTO t VALUES(1)" "INSERT INTO t VALUES(20), (1)"; do
+        out=$(as foo --host $replica "$stmt")
+        echo "$out" > out.$mode.$(tr -c 'a-zA-Z0-9\n' _ <<< "$stmt")
+        grep -q "Write access denied to t for user foo" <<< "$out" && ! grep -q CHECK <<< "$out" ||
+            fail "feature $mode: foo, autocommit '$stmt': expected write access denied, got '$out'"
+        out=$(first_txn_error foo "$stmt")
+        grep -q "^\[$stmt\] failed with rc .*Write access denied to t for user foo" <<< "$out" ||
+            fail "feature $mode: foo, BEGIN; '$stmt': expected write access denied at the INSERT, got '$out'"
+    done
+    n=$(as root --host $replica --tabs "SELECT COUNT(*) FROM t")
+    [[ $n == 0 ]] || fail "feature $mode: foo stored rows: COUNT(*) = '$n'"
+
+    # bar may write t: the CHECK error as before, at the INSERT with the feature on, at COMMIT with it off
+    out=$(as bar --host $replica "INSERT INTO t VALUES(20)")
+    [[ $out == "$(chk 'INSERT INTO t VALUES(20)')" ]] || fail "feature $mode: bar, autocommit bad row: got '$out'"
+    [[ $mode == on ]] && at='INSERT INTO t VALUES(21)' || at=COMMIT
+    out=$(first_txn_error bar "INSERT INTO t VALUES(21)")
+    [[ $out == "$(chk "$at")" ]] || fail "feature $mode: bar, BEGIN; bad row: got '$out', expected '$(chk "$at")'"
+    as bar --host $replica "INSERT INTO t VALUES(2)" > /dev/null
+    n=$(as root --host $replica --tabs "SELECT COUNT(*) FROM t")
+    [[ $n == 1 ]] || fail "feature $mode: bar: COUNT(*) = '$n', expected 1 (its good row)"
+    as root --host $replica "DELETE FROM t" > /dev/null
+
+    # Over the transaction size limit the size error comes, not the CHECK error: the bad row is the 2nd row, so the
+    # replica's size check stops it before the CHECK gate
+    out=$(as bar --host $replica - <<< $'SET MAXTRANSIZE 1\nINSERT INTO t VALUES(1), (20)')
+    grep -q "transaction too big" <<< "$out" && ! grep -q CHECK <<< "$out" ||
+        fail "feature $mode: bar, maxtransize 1, autocommit good + bad row: expected transaction too big, got '$out'"
+    out=$(first_txn_error bar $'INSERT INTO t VALUES(1)\nINSERT INTO t VALUES(20)' $'SET MAXTRANSIZE 1\n')
+    grep -q "transaction too big" <<< "$out" && ! grep -q CHECK <<< "$out" ||
+        fail "feature $mode: bar, maxtransize 1, BEGIN; good row; bad row: expected transaction too big, got '$out'"
+    # control: under the limit the same transaction gets the CHECK error
+    out=$(first_txn_error bar $'INSERT INTO t VALUES(1)\nINSERT INTO t VALUES(20)' $'SET MAXTRANSIZE 1000\n')
+    at=COMMIT # the bad row is not the transaction's first row op, so the master rejects it
+    [[ $out == "$(chk "$at")" ]] ||
+        fail "feature $mode: bar, maxtransize 1000, BEGIN; good row; bad row: got '$out', expected '$(chk "$at")'"
+    n=$(as root --host $replica --tabs "SELECT COUNT(*) FROM t")
+    [[ $n == 0 ]] || fail "feature $mode: maxtransize: COUNT(*) = '$n', expected 0"
+
+    # The replica does no CHECK work for a row it will deny. Each evaluation of CHECK s sleeps 2s, so the run time
+    # counts them: bar (control) pays for the master's evaluation, plus the replica's with the feature on; foo must
+    # pay for none, as with the feature off.
+    [[ $mode == on ]] && min=4000 || min=2000
+    for stmt in "INSERT INTO t2 VALUES(5)" "UPDATE t2 SET i = i WHERE i = 0"; do
+        timed bar --host $replica "$stmt"
+        echo "feature $mode: bar, '$stmt': ${took}ms"
+        (( took >= min )) || fail "feature $mode: bar, '$stmt': took ${took}ms, expected >= ${min}ms: '$out'"
+        timed foo --host $replica "$stmt"
+        echo "feature $mode: foo, '$stmt': ${took}ms"
+        grep -q "Write access denied to t2 for user foo" <<< "$out" ||
+            fail "feature $mode: foo, '$stmt': expected write access denied, got '$out'"
+        (( took < 2000 )) ||
+            fail "feature $mode: foo, '$stmt': took ${took}ms, the replica evaluated CHECK s for a row it denies"
+    done
+    n=$(as root --host $replica --tabs "SELECT COUNT(*) FROM t2 WHERE i = 5")
+    [[ $n == 1 ]] || fail "feature $mode: t2: COUNT(*) of bar's row = '$n', expected 1 (foo stored nothing)"
+    as root --host $replica "DELETE FROM t2 WHERE i = 5" > /dev/null
+done
+for f in out.off.*; do
+    diff $f out.on.${f#out.off.} > /dev/null || fail "foo: results differ with the feature on: $(cat $f) | $(cat out.on.${f#out.off.})"
+done
+
+feature off
+as root --host $master "put authentication off" > /dev/null
+
+(( failed == 0 )) || exit 1
+echo "Testcase passed."

@@ -1,0 +1,606 @@
+#!/usr/bin/env bash
+bash -n "$0" || exit 1
+
+# With check_constraints_on_replica on, an INSERT in the default isolation level whose row fails a CHECK the replica
+# can evaluate fails at the INSERT statement on the replica, with the master's rc and text. Nothing else changes: every
+# transaction ends the same as with the feature off; only the position of the error inside BEGIN ... COMMIT may move.
+dbname=$1
+SQL="$CDB2SQL_EXE $CDB2_OPTIONS $dbname"
+failed=0
+fail() { echo "FAIL: $*"; failed=1; }
+
+if [[ -z "$CLUSTER" ]]; then
+    echo "Passed (single node: no replica to reject on)"
+    exit 0
+fi
+
+find_nodes() {
+    master=""
+    for i in $(seq 1 60); do
+        master=$($SQL default --tabs "select host from comdb2_cluster where is_master='Y'" 2>/dev/null)
+        [[ -n $master ]] && $SQL --host $master "select 1" > /dev/null 2>&1 && break
+        master=""
+        sleep 1
+    done
+    [[ -n $master ]] || { fail "no master"; exit 1; }
+    replica=""
+    for n in $CLUSTER; do
+        if [[ $n != "$master" ]]; then replica=$n; break; fi
+    done
+}
+set_all() {
+    for n in $CLUSTER; do
+        $SQL --host $n "exec procedure sys.cmd.send('$1')" > /dev/null || { fail "send '$1' to $n"; exit 1; }
+    done
+}
+feature() { # on | off
+    if [[ $1 == on ]]; then
+        set_all "check_constraints_on_replica 1"
+        set_all "check_constraints_master_recheck 0"
+    else
+        set_all "check_constraints_on_replica 0"
+    fi
+}
+skipped() {
+    $SQL --host $master --tabs "select value from comdb2_metrics where name = 'check_constraints_skipped'"
+}
+rsql() { $SQL --host ${node:-$replica} --tabs "$1" 2>&1; }
+# the error line cdb2sql prints for a CHECK failure: $1 = statement, $2 = constraint, $3 = add | update
+chk() { echo "[$1] failed with rc 403 CHECK constraint violation CHECK constraint failed for '$2' unable to $3 record rc = 320"; }
+
+# Runs BEGIN; $2; COMMIT in isolation level $1 ("" = default) on the replica, reading the result of every statement,
+# and checks the first error line is $3 ("" = no error at all). $4 = 1: COMMIT must fail.
+check_txn() { # $1 = level, $2 = statements, $3 = expected first error, $4, $5 = label
+    local out first
+    out=$({ echo "SET INTRANSRESULTS ON"; [[ -n $1 ]] && echo "SET TRANSACTION $1"; echo BEGIN; echo "$2"; echo COMMIT; } |
+        $SQL -s --host ${node:-$replica} - 2>&1)
+    first=$(grep -m1 'failed with rc' <<< "$out")
+    [[ $first == "$3" ]] || fail "$5: first error is '$first', expected '$3'"
+    if [[ $4 == 1 ]]; then
+        grep -q '^\[COMMIT\] failed' <<< "$out" || fail "$5: COMMIT did not fail: $out"
+    fi
+}
+expect_count() { # $1 = query, $2 = expected, $3 = label
+    local n
+    n=$(rsql "$1")
+    [[ $n == "$2" ]] || fail "$3: '$1' gave '$n', expected '$2'"
+}
+
+# empty the tables before each run; how many rows a DELETE finds depends on the run before, so it is not compared
+reset() { $SQL -s --host $replica - < reset.sql > /dev/null 2>&1; }
+# Runs $1 (prefixed by SET TRANSACTION $2, if any) with the feature off and then on: the output must be the same.
+same_both() { # $1 = sql file, $2 = level, $3 = label
+    local f=out.$(tr ' ' _ <<< "$3")
+    feature off
+    reset
+    (if [[ -n $2 ]]; then echo "SET TRANSACTION $2"; fi; cat $1) | $SQL -s --host $replica - > $f.off 2>&1
+    feature on
+    reset
+    (if [[ -n $2 ]]; then echo "SET TRANSACTION $2"; fi; cat $1) | $SQL -s --host $replica - > $f.on 2>&1
+    diff $f.off $f.on > /dev/null || { fail "$3: results differ with check_constraints_on_replica:"; diff $f.off $f.on; }
+}
+
+find_nodes
+$SQL --host $master - > /dev/null <<'EOF' || fail "create tables"
+CREATE TABLE t1(i INT, CONSTRAINT c0 CHECK (i > -100), CONSTRAINT c1 CHECK (i < 10))$$
+CREATE TABLE f1(i INT, s VARCHAR(10), CONSTRAINT l CHECK (lower(s) = s), CONSTRAINT a CHECK (abs(i) < 100), CONSTRAINT n CHECK (length(s) < 5), CONSTRAINT c CHECK (coalesce(substr(s, 1, 1), '') <> 'q'))$$
+CREATE TABLE ai(a INT, b LONGLONG AUTOINCREMENT, CONSTRAINT c1 CHECK (a < 10))$$
+CREATE TABLE nd1(i INT, CONSTRAINT n CHECK (i < 5 OR now() IS NULL), CONSTRAINT d CHECK (i < 10))$$
+CREATE TABLE nd2(i INT, CONSTRAINT n CHECK (i < 5 OR random() IS NULL), CONSTRAINT d CHECK (i < 10))$$
+CREATE TABLE nd3(i INT, CONSTRAINT n CHECK (i < 5 OR guid() IS NULL), CONSTRAINT d CHECK (i < 10))$$
+CREATE TABLE nd4(i INT, CONSTRAINT n CHECK (i < 5 OR comdb2_host() IS NULL), CONSTRAINT d CHECK (i < 10))$$
+CREATE TABLE m1(a INT, b INT, s VARCHAR(10), CONSTRAINT ca CHECK (a > 0), CONSTRAINT cb CHECK (b > 0), CONSTRAINT cs CHECK (length(s) < 5))$$
+CREATE TABLE m2(a INT, b INT, CHECK (b > 0), CHECK (a > 0))$$
+CREATE TABLE u1(i INT UNIQUE, j INT, CONSTRAINT c1 CHECK (j < 10))$$
+CREATE TABLE cw(k INT, i INT, CONSTRAINT c1 CHECK (i < 10))$$
+EOF
+
+########## 1. autocommit INSERT: same rc and text, no row, and the master never sees it
+feature off
+off=$(rsql "INSERT INTO t1 VALUES(20)")
+feature on
+s0=$(skipped)
+on=$(rsql "INSERT INTO t1 VALUES(20)")
+s1=$(skipped)
+[[ $on == "$off" ]] || fail "1: error with feature on '$on' differs from off '$off'"
+[[ $on == "$(chk 'INSERT INTO t1 VALUES(20)' c1 add)" ]] || fail "1: unexpected error '$on'"
+(( s1 == s0 )) || fail "1: the rejected row reached the master ($s0 -> $s1 CHECKs skipped)"
+rsql "INSERT INTO t1 VALUES(1)" > /dev/null
+s2=$(skipped)
+(( s2 == s1 + 2 )) || fail "1: a good row skipped $((s2 - s1)) CHECKs on the master, expected 2"
+expect_count "SELECT COUNT(*) FROM t1 WHERE i = 20" 0 "1"
+
+########## 2. default level, inside BEGIN: the INSERT fails, COMMIT fails, nothing stored
+check_txn "" "INSERT INTO t1 VALUES(20)" "$(chk 'INSERT INTO t1 VALUES(20)' c1 add)" 1 "2: bad row"
+# the bad row is not the first row op the transaction sends: it goes to the master, which fails it at COMMIT
+check_txn "" $'INSERT INTO t1 VALUES(4)\nINSERT INTO t1 VALUES(21)' "$(chk COMMIT c1 add)" 1 "2: good row then bad row"
+expect_count "SELECT COUNT(*) FROM t1 WHERE i IN (4, 20, 21)" 0 "2"
+
+########## 2b. a row op before the bad row fails first on the master (duplicate key): the master's error, not the CHECK's
+first_case() { # $1 = label, $2 = sql run on the replica while u1 holds (1, 1)
+    local mode
+    for mode in off on; do
+        feature $mode
+        rsql "DELETE FROM u1" > /dev/null
+        rsql "INSERT INTO u1 VALUES(1, 1)" > /dev/null
+        printf '%s\n' "$2" | $SQL -s --host $replica - > out.first.$1.$mode 2>&1
+    done
+    grep -q 'failed with rc 299' out.first.$1.off || fail "2b: $1: no duplicate key error with the feature off: $(cat out.first.$1.off)"
+    diff out.first.$1.off out.first.$1.on > /dev/null || { fail "2b: $1: results differ:"; diff out.first.$1.off out.first.$1.on; }
+}
+first_case multi_row "INSERT INTO u1 VALUES(1, 2), (2, 20)"
+first_case txn $'BEGIN\nINSERT INTO u1 VALUES(1, 2)\nINSERT INTO u1 VALUES(2, 20)\nCOMMIT'
+first_case txn_results_read $'SET INTRANSRESULTS ON\nBEGIN\nINSERT INTO u1 VALUES(1, 2)\nINSERT INTO u1 VALUES(2, 20)\nCOMMIT'
+feature on
+
+########## 2c. one connection: an early reject leaves no row counted, so each later transaction's first bad INSERT is
+########## rejected early too and the transaction size limit counts only that transaction's rows
+s0=$(skipped)
+out=$(printf '%s\n' $'SET INTRANSRESULTS ON\nSET MAXTRANSIZE 2\nINSERT INTO t1 VALUES(20)\nBEGIN\nINSERT INTO t1 VALUES(7)\nINSERT INTO t1 VALUES(8)\nCOMMIT\nINSERT INTO t1 VALUES(21)\nBEGIN\nINSERT INTO t1 VALUES(26)\nCOMMIT\nBEGIN\nINSERT INTO t1 VALUES(27)\nROLLBACK\nBEGIN\nINSERT INTO t1 VALUES(28)\nCOMMIT\nINSERT INTO t1 VALUES(29)\nBEGIN\nINSERT INTO t1 VALUES(5)\nINSERT INTO t1 VALUES(6)\nCOMMIT' | $SQL -s --host $replica - 2>&1)
+s1=$(skipped)
+echo "2c: $out"
+for v in 20 21 26 27 28 29; do
+    grep -qF "$(chk "INSERT INTO t1 VALUES($v)" c1 add)" <<< "$out" || fail "2c: INSERT $v not rejected at the statement: $out"
+done
+grep -q 'too big' <<< "$out" && fail "2c: a transaction of 2 rows was too big for MAXTRANSIZE 2: $out"
+(( s1 == s0 + 8 )) || fail "2c: $((s1 - s0)) CHECKs skipped on the master, expected 8 (4 good rows, no bad row sent)"
+expect_count "SELECT COUNT(*) FROM t1 WHERE i IN (5, 6, 7, 8)" 4 "2c"
+expect_count "SELECT COUNT(*) FROM t1 WHERE i >= 20" 0 "2c"
+rsql "DELETE FROM t1 WHERE i IN (5, 6, 7, 8)" > /dev/null
+
+########## 3. input-only built-ins are evaluated on the replica
+check_txn "" "INSERT INTO f1 VALUES(1, 'ABC')" "$(chk "INSERT INTO f1 VALUES(1, 'ABC')" l add)" 1 "3: lower()"
+check_txn "" "INSERT INTO f1 VALUES(-200, 'x')" "$(chk "INSERT INTO f1 VALUES(-200, 'x')" a add)" 1 "3: abs()"
+check_txn "" "INSERT INTO f1 VALUES(1, 'abcdef')" "$(chk "INSERT INTO f1 VALUES(1, 'abcdef')" n add)" 1 "3: length()"
+check_txn "" "INSERT INTO f1 VALUES(1, 'qq')" "$(chk "INSERT INTO f1 VALUES(1, 'qq')" c add)" 1 "3: coalesce(substr())"
+expect_count "SELECT COUNT(*) FROM f1" 0 "3"
+
+########## 4. read committed, snapshot, serializable: never rejected early
+for level in "READ COMMITTED" "SNAPSHOT ISOLATION" "SERIALIZABLE"; do
+    check_txn "$level" $'INSERT INTO t1 VALUES(60)\nUPDATE t1 SET i = 6 WHERE i = 60' "" 0 "4: $level, fixed by UPDATE"
+    expect_count "SELECT COUNT(*) FROM t1 WHERE i = 6" 1 "4: $level, fixed by UPDATE"
+    check_txn "$level" $'INSERT INTO t1 VALUES(61)\nDELETE FROM t1 WHERE i = 61' "" 0 "4: $level, DELETEd"
+    check_txn "$level" "INSERT INTO t1 VALUES(62)" "$(chk COMMIT c1 add)" 1 "4: $level, left bad"
+    expect_count "SELECT COUNT(*) FROM t1 WHERE i IN (60, 61, 62)" 0 "4: $level"
+    rsql "DELETE FROM t1 WHERE i = 6" > /dev/null
+done
+
+########## 5. an UPDATE is never rejected early
+rsql "INSERT INTO t1 VALUES(9)" > /dev/null
+check_txn "" "UPDATE t1 SET i = 50 WHERE i = 9" "$(chk COMMIT c1 update)" 1 "5"
+expect_count "SELECT COUNT(*) FROM t1 WHERE i = 9" 1 "5"
+
+########## 6. CHECKs that call now(), random(), guid(), comdb2_host() stay on the master
+for t in nd1 nd2 nd3 nd4; do
+    check_txn "" "INSERT INTO $t VALUES(7)" "$(chk COMMIT n add)" 1 "6: $t"
+done
+
+########## 7. no early reject on a table with an auto-increment column
+check_txn "" "INSERT INTO ai(a) VALUES(20)" "$(chk COMMIT c1 add)" 1 "7"
+
+########## 8. feature off: the error comes at COMMIT
+feature off
+check_txn "" "INSERT INTO t1 VALUES(20)" "$(chk COMMIT c1 add)" 1 "8"
+check_txn "" "INSERT INTO f1 VALUES(1, 'ABC')" "$(chk COMMIT l add)" 1 "8: lower()"
+
+########## 9. check_constraints_inline off: no early reject
+feature on
+set_all "check_constraints_inline 0"
+check_txn "" "INSERT INTO t1 VALUES(20)" "$(chk COMMIT c1 add)" 1 "9"
+same_both same.sql "" "9: inline off"
+set_all "check_constraints_inline 1"
+
+########## 10. every transaction ends the same with the feature off and on, in every level (the
+########## client does not read results inside a transaction here, so even the error position must match)
+for level in "" "BLOCKSQL" "READ COMMITTED" "SNAPSHOT ISOLATION" "SERIALIZABLE"; do
+    same_both same.sql "$level" "same ${level:-default}"
+done
+set_all "err_on_check_violation 1"
+same_both same.sql "" "same err_on_check_violation"
+set_all "err_on_check_violation 0"
+
+########## 11. check_constraints_master_recheck on: no early reject, same outcome as feature off
+feature off
+reset
+$SQL -s --host $replica - < same.sql > out.recheck.off 2>&1
+feature on
+set_all "check_constraints_master_recheck 1"
+reset
+$SQL -s --host $replica - < same.sql > out.recheck.on 2>&1
+diff out.recheck.off out.recheck.on > /dev/null || { fail "11: results differ in recheck mode"; diff out.recheck.off out.recheck.on; }
+check_txn "" "INSERT INTO t1 VALUES(20)" "$(chk COMMIT c1 add)" 1 "11: recheck"
+check_txn "" "INSERT INTO f1 VALUES(1, 'ABC')" "$(chk COMMIT l add)" 1 "11: recheck, lower()"
+expect_count "SELECT COUNT(*) FROM t1 WHERE i = 20" 0 "11"
+expect_count "SELECT COUNT(*) FROM f1 WHERE s = 'ABC'" 0 "11"
+set_all "check_constraints_master_recheck 0"
+# chunked transaction: the same rows are committed
+same_both chunk.sql "" "chunk"
+
+########## 12. inside a stored procedure: no early reject. The SP ignores the failed INSERT's rc and inserts a good row;
+########## with the feature off the master fails the whole transaction, so no row is stored, and the same must hold on
+$SQL --host $master - > /dev/null <<'EOF' || fail "create procedures"
+CREATE TABLE sp1(i INT, CONSTRAINT c1 CHECK (i < 10))$$
+CREATE PROCEDURE sp_txn VERSION 'v1' {
+local function main()
+    db:begin()
+    db:exec("INSERT INTO sp1 VALUES(20)")
+    db:exec("INSERT INTO sp1 VALUES(3)")
+    db:emit("commit rc=" .. tostring(db:commit()))
+end
+}$$
+CREATE PROCEDURE sp_auto VERSION 'v1' {
+local function main()
+    db:exec("INSERT INTO sp1 VALUES(20)")
+    db:exec("INSERT INTO sp1 VALUES(3)")
+end
+}$$
+EOF
+sp_case() { # $1 = label, $2 = sql run on the replica
+    local mode out
+    for mode in off on; do
+        feature $mode
+        rsql "DELETE FROM sp1" > /dev/null
+        out=$(printf '%s\n' "$2" | $SQL -s --host $replica - 2>&1)
+        echo "$out" > out.sp.$1.$mode
+        expect_count "SELECT COUNT(*) FROM sp1" 0 "12: $1, feature $mode"
+    done
+    diff out.sp.$1.off out.sp.$1.on > /dev/null || { fail "12: $1: results differ:"; diff out.sp.$1.off out.sp.$1.on; }
+}
+sp_case begin_commit "EXEC PROCEDURE sp_txn()"
+sp_case implicit "EXEC PROCEDURE sp_auto()"
+sp_case client_txn $'BEGIN\nEXEC PROCEDURE sp_auto()\nCOMMIT'
+feature on
+check_txn "" "INSERT INTO sp1 VALUES(20)" "$(chk 'INSERT INTO sp1 VALUES(20)' c1 add)" 1 "12: control"
+
+########## 12b. any caller that ignores the failed INSERT's error and goes on writing: Lua scalar and aggregate
+########## functions, procedures calling them, chunked transactions. With the feature off the master fails the whole
+########## transaction (or chunk), so the feature on must store the same rows and still show the CHECK error
+$SQL --host $master - > /dev/null <<'EOF' || fail "create functions"
+CREATE TABLE lf(i INT, CONSTRAINT c1 CHECK (i < 10))$$
+CREATE PROCEDURE lf_bad_first VERSION 'v1' {
+local function lf_bad_first(x)
+    db:exec("INSERT INTO lf VALUES(20)")
+    db:exec("INSERT INTO lf VALUES(3)")
+    return x
+end
+}$$
+CREATE PROCEDURE lf_good_first VERSION 'v1' {
+local function lf_good_first(x)
+    db:exec("INSERT INTO lf VALUES(3)")
+    db:exec("INSERT INTO lf VALUES(20)")
+    return x
+end
+}$$
+CREATE PROCEDURE lf_multi VERSION 'v1' {
+local function lf_multi(x)
+    db:exec("INSERT INTO lf VALUES(3), (20)")
+    return x
+end
+}$$
+CREATE PROCEDURE lf_agg VERSION 'v1' {
+local function step(x)
+    db:exec("INSERT INTO lf VALUES(" .. x .. ")")
+end
+local function final()
+    db:exec("INSERT INTO lf VALUES(4)")
+    return 0
+end
+}$$
+CREATE PROCEDURE sp_lf VERSION 'v1' {
+local function main()
+    db:exec("SELECT lf_bad_first(1)")
+end
+}$$
+EOF
+# one per call: in a $$ batch the name would take the "$$"
+for f in "SCALAR FUNCTION lf_bad_first" "SCALAR FUNCTION lf_good_first" "SCALAR FUNCTION lf_multi" \
+    "AGGREGATE FUNCTION lf_agg"; do
+    $SQL --host $master "CREATE LUA $f" > /dev/null || fail "create lua $f"
+done
+for j in $(seq 1 30); do # until the replica has them (EXPLAIN only prepares)
+    rsql "EXPLAIN SELECT lf_bad_first(1), lf_good_first(1), lf_multi(1), (SELECT lf_agg(1))" | grep -q 'failed' || break
+    sleep 1
+done
+same_rows() { # $1 = label, $2 = sql run on ${node:-$replica}: with the feature on, lf must end with the rows it has
+              # with the feature off, and a CHECK error must show if it shows with the feature off
+    local mode out n e n_off e_off
+    for mode in off on; do
+        feature $mode
+        rsql "DELETE FROM lf" > /dev/null
+        out=$(printf '%s\n' "$2" | $SQL -s --host ${node:-$replica} - 2>&1)
+        echo "$out" > out.lf.$1.$mode
+        n=$(rsql "SELECT COUNT(*) FROM lf")
+        e=$(grep -c 'failed with rc 403' <<< "$out")
+        if [[ $mode == off ]]; then n_off=$n; e_off=$e; continue; fi
+        [[ $n == "$n_off" ]] || fail "12b: $1: $n rows with the feature on, $n_off off; on: $out; off: $(cat out.lf.$1.off)"
+        (( e_off == 0 || e > 0 )) || fail "12b: $1: no CHECK error with the feature on: $out"
+    done
+}
+# Not always 0 rows with the feature off: in autocommit, a function writing a good row then a bad row stores the good
+# one, without an error (the master logs "replay returns 0": its db:exec writes seem to commit one by one under the
+# request's cnonce, and the later ones are taken for replays). So compare with the feature off, not with 0.
+same_rows scalar_bad_first "SELECT lf_bad_first(1)"
+same_rows scalar_good_first "SELECT lf_good_first(1)"
+same_rows scalar_multi_row "SELECT lf_multi(1)"
+same_rows scalar_txn_bad_first $'BEGIN\nSELECT lf_bad_first(1)\nCOMMIT'
+same_rows scalar_txn_after_write $'BEGIN\nINSERT INTO lf VALUES(5)\nSELECT lf_bad_first(1)\nCOMMIT'
+same_rows aggregate_step_then_final "SELECT lf_agg(20)"
+same_rows aggregate_good_bad "SELECT lf_agg(value) FROM generate_series(3, 20, 17)"
+same_rows sp_calls_scalar "EXEC PROCEDURE sp_lf()"
+node=$master same_rows scalar_on_master "SELECT lf_bad_first(1)"
+# chunked: a chunk commits only if none of its rows fails a CHECK (results read, to show where the error comes)
+same_rows chunk_bad_second $'SET INTRANSRESULTS ON\nSET TRANSACTION CHUNK 2\nBEGIN\nINSERT INTO lf VALUES(1)\nINSERT INTO lf VALUES(50)\nINSERT INTO lf VALUES(2)\nINSERT INTO lf VALUES(3)\nCOMMIT'
+same_rows chunk_bad_first $'SET INTRANSRESULTS ON\nSET TRANSACTION CHUNK 2\nBEGIN\nINSERT INTO lf VALUES(50)\nINSERT INTO lf VALUES(1)\nINSERT INTO lf VALUES(2)\nCOMMIT'
+same_rows chunk_bad_in_chunk2 $'SET INTRANSRESULTS ON\nSET TRANSACTION CHUNK 2\nBEGIN\nINSERT INTO lf VALUES(1)\nINSERT INTO lf VALUES(2)\nINSERT INTO lf VALUES(50)\nINSERT INTO lf VALUES(3)\nINSERT INTO lf VALUES(4)\nCOMMIT'
+same_rows chunk_scalar $'SET TRANSACTION CHUNK 1\nBEGIN\nSELECT lf_bad_first(1)\nCOMMIT'
+
+########## 12c. a Lua function's source runs on every call before the function itself, so writes at its top level
+########## (outside the function body) are Lua writes too: same rows and error as with the feature off
+$SQL --host $master - > /dev/null <<'EOF' || fail "create top-level functions"
+CREATE PROCEDURE lf_top VERSION 'v1' {
+db:exec("INSERT INTO lf VALUES(30)")
+db:exec("INSERT INTO lf VALUES(3)")
+local function lf_top(x)
+    return x
+end
+}$$
+CREATE PROCEDURE lf_top_agg VERSION 'v1' {
+db:exec("INSERT INTO lf VALUES(30)")
+db:exec("INSERT INTO lf VALUES(3)")
+local function step(x)
+end
+local function final()
+    return 0
+end
+}$$
+EOF
+for f in "SCALAR FUNCTION lf_top" "AGGREGATE FUNCTION lf_top_agg"; do
+    $SQL --host $master "CREATE LUA $f" > /dev/null || fail "create lua $f"
+done
+for j in $(seq 1 30); do
+    rsql "EXPLAIN SELECT lf_top(1), (SELECT lf_top_agg(1))" | grep -q 'failed' || break
+    sleep 1
+done
+same_rows top_level_scalar "SELECT lf_top(1)"
+same_rows top_level_scalar_txn $'BEGIN\nSELECT lf_top(1)\nCOMMIT'
+same_rows top_level_aggregate "SELECT lf_top_agg(1)"
+same_rows top_level_aggregate_txn $'BEGIN\nSELECT lf_top_agg(value) FROM generate_series(1, 3)\nCOMMIT'
+
+########## 12d. a default-level transaction whose COMMIT fails verify is rerun on the replica (db/osql_srs.c); if the
+########## rerun's INSERT now reads a row that fails the CHECK, A's COMMIT and the rows stored must match feature off
+$SQL --host $master - > /dev/null <<'EOF' || fail "create rerun tables"
+CREATE TABLE rsrc(id INT, x INT, y INT)$$
+CREATE TABLE rt(x INT, CONSTRAINT c1 CHECK (x > 10))$$
+EOF
+replays() { $SQL --host $replica --tabs "SELECT value FROM comdb2_metrics WHERE name = 'verify_replays'"; }
+rerun_case() { # $1 = label, $2 = first line sent ("" or SET INTRANSRESULTS ON), $3 = x A reads first, $4 = x B writes,
+               # $5 = A's statements (default: the UPDATE, then the INSERT)
+    local mode r0 r1 n_rt src out pid j
+    for mode in off on; do
+        feature $mode
+        rsql "DELETE FROM rt" > /dev/null
+        rsql "DELETE FROM rsrc" > /dev/null
+        rsql "INSERT INTO rsrc VALUES(1, $3, 0)" > /dev/null
+        out=out.rerun.$1.$mode
+        rm -f rerun.fifo; mkfifo rerun.fifo
+        $SQL -s --host $replica - < rerun.fifo > $out 2>&1 &
+        pid=$!
+        exec 7> rerun.fifo
+        r0=$(replays)
+        # A: the UPDATE is sent with the row's genid; the INSERT reads x = $3
+        printf '%s\nBEGIN\n%s\nSELECT %s\n' "$2" \
+            "${5:-$'UPDATE rsrc SET y = 1 WHERE id = 1\nINSERT INTO rt SELECT x FROM rsrc WHERE id = 1'}" "'rerun_ready'" >&7
+        for j in $(seq 1 300); do grep -q rerun_ready $out && break; sleep 0.1; done
+        grep -q rerun_ready $out || fail "12d: $1, $mode: A never got to COMMIT: $(cat $out)"
+        # B: changes the row A updated, so A's COMMIT fails verify and A is rerun; the rerun's INSERT reads x = $4
+        rsql "UPDATE rsrc SET x = $4 WHERE id = 1" > /dev/null
+        echo COMMIT >&7
+        exec 7>&-
+        wait $pid
+        r1=$(replays)
+        n_rt=$(rsql "SELECT COUNT(*) FROM rt")
+        src=$(rsql "SELECT x, y FROM rsrc WHERE id = 1")
+        echo "rt rows: $n_rt; rsrc: $src" >> $out
+        (( r1 > r0 )) || fail "12d: $1, $mode: no rerun ($r0 -> $r1 verify_replays): $(cat $out)"
+    done
+    if (( $4 > 10 )); then # the rerun's INSERT passes: A commits
+        grep -q 'failed' out.rerun.$1.off && fail "12d: $1: A failed with the feature off: $(cat out.rerun.$1.off)"
+    else
+        grep -q '^\[COMMIT\] failed with rc 403' out.rerun.$1.off || fail "12d: $1: COMMIT did not fail the CHECK with the feature off: $(cat out.rerun.$1.off)"
+    fi
+    diff out.rerun.$1.off out.rerun.$1.on > /dev/null || { fail "12d: $1: results differ:"; diff out.rerun.$1.off out.rerun.$1.on; }
+}
+rerun_case results_read "SET INTRANSRESULTS ON" 20 3
+rerun_case results_not_read "" 20 3
+# A's INSERT reads stale x = 3 and fails the CHECK, but it is not A's first row op: with the feature off the master
+# fails A's UPDATE verify first, and the rerun reads x = 20 and commits
+rerun_case stale_results_read "SET INTRANSRESULTS ON" 3 20
+rerun_case stale_results_not_read "" 3 20
+# reorder_socksql_no_deadlock: the master sorts row ops by table (rsrc was created before rt) and applies the inserts
+# of a table after the updates of earlier tables, so A's INSERT, sent first, is applied after its UPDATE. With the
+# feature off the UPDATE fails verify first, the rerun reads x = 20 and commits: the INSERT is not rejected early
+set_all "reorder_socksql_no_deadlock 1"
+rerun_case reorder_ins_first_results_read "SET INTRANSRESULTS ON" 3 20 \
+    $'INSERT INTO rt SELECT x FROM rsrc WHERE id = 1\nUPDATE rsrc SET y = 1 WHERE id = 1'
+rerun_case reorder_ins_first_results_not_read "" 3 20 \
+    $'INSERT INTO rt SELECT x FROM rsrc WHERE id = 1\nUPDATE rsrc SET y = 1 WHERE id = 1'
+set_all "reorder_socksql_no_deadlock 0"
+rm -f rerun.fifo
+
+########## 12e. an op of any kind sent before the bad INSERT (DDL, SELECTV) is applied first on the master: its error,
+########## not the CHECK's, so the INSERT is not rejected early
+$SQL --host $master - > /dev/null <<'EOF' || fail "create 12e tables"
+CREATE TABLE sv(id INT)$$
+CREATE TABLE ro_u(i INT UNIQUE)$$
+CREATE TABLE ro_i(i INT, CONSTRAINT c1 CHECK (i < 10))$$
+EOF
+ddl_case() { # $1 = label, $2 = first line sent ("" or SET INTRANSRESULTS ON)
+    local mode
+    for mode in off on; do
+        feature $mode
+        $SQL --host $master "DROP TABLE IF EXISTS ddl1" > /dev/null || fail "12e: drop ddl1"
+        $SQL --host $master "CREATE TABLE ddl1(i INT)" > /dev/null || fail "12e: create ddl1"
+        printf '%s\nBEGIN\nALTER TABLE ddl1 ADD COLUMN c INT$$\nINSERT INTO t1 VALUES(20)\nCOMMIT\n' "$2" |
+            $SQL -s --host $replica - > out.ddl.$1.$mode 2>&1
+    done
+    echo "12e: ddl $1, feature off: $(grep 'failed with rc' out.ddl.$1.off | tr '\n' ' ')"
+    grep -q 'failed with rc 403' out.ddl.$1.off && fail "12e: ddl $1: the CHECK failed first with the feature off"
+    diff out.ddl.$1.off out.ddl.$1.on > /dev/null || { fail "12e: ddl $1: results differ:"; diff out.ddl.$1.off out.ddl.$1.on; }
+}
+ddl_case results_read "SET INTRANSRESULTS ON"
+ddl_case results_not_read ""
+# SELECTV sends the row's genid at once; another client deletes the row before A's COMMIT
+selectv_case() { # $1 = label, $2 = first line sent ("" or SET INTRANSRESULTS ON)
+    local mode out pid j
+    for mode in off on; do
+        feature $mode
+        rsql "DELETE FROM sv" > /dev/null
+        rsql "INSERT INTO sv VALUES(1)" > /dev/null
+        out=out.selectv.$1.$mode
+        rm -f sv.fifo; mkfifo sv.fifo
+        $SQL -s --host $replica - < sv.fifo > $out 2>&1 &
+        pid=$!
+        exec 7> sv.fifo
+        printf '%s\nBEGIN\nSELECTV id FROM sv WHERE id = 1\nINSERT INTO t1 VALUES(20)\nSELECT %s\n' "$2" "'sv_ready'" >&7
+        for j in $(seq 1 300); do grep -q sv_ready $out && break; sleep 0.1; done
+        grep -q sv_ready $out || fail "12e: selectv $1, $mode: A never got to COMMIT: $(cat $out)"
+        rsql "DELETE FROM sv WHERE id = 1" > /dev/null
+        echo COMMIT >&7
+        exec 7>&-
+        wait $pid
+    done
+    rm -f sv.fifo
+    echo "12e: selectv $1, feature off: $(grep 'failed with rc' out.selectv.$1.off | tr '\n' ' ')"
+    grep -q 'failed with rc 403' out.selectv.$1.off && fail "12e: selectv $1: the CHECK failed first with the feature off"
+    diff out.selectv.$1.off out.selectv.$1.on > /dev/null || { fail "12e: selectv $1: results differ:"; diff out.selectv.$1.off out.selectv.$1.on; }
+}
+selectv_case results_not_read ""
+selectv_case results_read "SET INTRANSRESULTS ON"
+# reorder_socksql_no_deadlock, the finding's case: a bad INSERT, then a duplicate-key UPDATE on ro_u, which sorts
+# before ro_i (created first). The UPDATE's new key of a unique index is added at the end of the transaction
+# (delayed_key_adds), so the master may still fail the INSERT's CHECK first: compare off and on
+set_all "reorder_socksql_no_deadlock 1"
+for mode in off on; do
+    feature $mode
+    rsql "DELETE FROM ro_u" > /dev/null
+    rsql "INSERT INTO ro_u VALUES(1), (2)" > /dev/null
+    printf 'BEGIN\nINSERT INTO ro_i VALUES(20)\nUPDATE ro_u SET i = 1 WHERE i = 2\nCOMMIT\n' |
+        $SQL -s --host $replica - > out.reorder_dup.$mode 2>&1
+done
+set_all "reorder_socksql_no_deadlock 0"
+echo "12e: reorder dup, feature off: $(grep 'failed with rc' out.reorder_dup.off | tr '\n' ' ')"
+diff out.reorder_dup.off out.reorder_dup.on > /dev/null || { fail "12e: reorder dup: results differ:"; diff out.reorder_dup.off out.reorder_dup.on; }
+feature on
+
+########## 13. the threads of a schema change run CHECKs inline and free their handles when they exit
+$SQL --host $master "CREATE TABLE l2(i INT, CONSTRAINT c1 CHECK (i < 1000))" > /dev/null || fail "13: create"
+$SQL --host $master "INSERT INTO l2 SELECT value FROM generate_series(1, 400)" > /dev/null || fail "13: insert"
+sqlite_allocs() { $SQL --host $master --tabs "SELECT COUNT(*) FROM comdb2_memstats WHERE name = 'SQLITE'"; }
+a0=$(sqlite_allocs)
+(( a0 > 0 )) || fail "13: no SQLITE allocators listed, so a leaked handle would not show"
+for j in 1 2 3 4 5; do
+    # fails on the rows i >= 100: the convert threads ran the new CHECK
+    $SQL --host $master "ALTER TABLE l2 ADD CONSTRAINT c2 CHECK (i < 100)" > /dev/null 2>&1 && fail "13: ALTER succeeded"
+    $SQL --host $master "REBUILD l2" > /dev/null || fail "13: rebuild"
+done
+a1=$(sqlite_allocs)
+(( a1 - a0 < 20 )) || fail "13: $((a1 - a0)) more SQLITE allocators after 10 schema changes ($a0 -> $a1)"
+
+########## 14. writers on the master and a replica prepare CHECKs while schema changes on another table commit
+$SQL --host $master "CREATE TABLE l1(i INT, CONSTRAINT c1 CHECK (i < 10))" > /dev/null || fail "14: create l1"
+$SQL --host $master "CREATE TABLE l1sc(i INT, CONSTRAINT c1 CHECK (i < 1000))" > /dev/null || fail "14: create l1sc"
+inserter() { # $1 = node, $2 = label: 150 good and 150 bad rows
+    for j in $(seq 1 300); do echo "INSERT INTO l1 VALUES($(( j % 2 ? 1 : 20 )))"; done |
+        $SQL -s --host $1 - > out.l1.$2 2>&1
+}
+inserter $replica replica &
+inserter $master master &
+for j in 1 2 3 4 5; do
+    $SQL --host $master "ALTER TABLE l1sc ADD COLUMN c$j INT" > /dev/null || fail "14: alter $j"
+done
+wait
+for n in $master $replica; do
+    $SQL --host $n "SELECT 1" > /dev/null || fail "14: $n is down"
+done
+expect_count "SELECT COUNT(*) FROM l1" 300 "14"
+for w in replica master; do
+    n=$(grep -c 'failed with rc 403 CHECK constraint violation' out.l1.$w)
+    (( n == 150 )) || fail "14: $w: $n CHECK errors, expected 150: $(grep -v 'CHECK constraint' out.l1.$w | head -3)"
+done
+
+########## 14b. writers on the master and a replica prepare l1's CHECKs while a CHECK is added to and dropped from l1
+rsql "DELETE FROM l1" > /dev/null
+inserter $replica replica_sc &
+inserter $master master_sc &
+for j in 1 2 3 4 5; do
+    $SQL --host $master "ALTER TABLE l1 ADD CONSTRAINT cx CHECK (i < 1000)" > /dev/null || fail "14b: add $j"
+    $SQL --host $master "ALTER TABLE l1 DROP CONSTRAINT cx" > /dev/null || fail "14b: drop $j"
+done
+wait
+for n in $master $replica; do
+    $SQL --host $n "SELECT 1" > /dev/null || fail "14b: $n is down"
+done
+for w in replica_sc master_sc; do
+    n=$(grep -c 'failed with rc 403 CHECK constraint violation' out.l1.$w)
+    (( n == 150 )) || fail "14b: $w: $n CHECK errors, expected 150: $(grep -v 'CHECK constraint' out.l1.$w | head -3)"
+done
+
+########## 14c. writers prepare l1's CHECKs again after each schema change (new open generation) while another table
+########## is created and dropped (the prepare takes no schema lock). A race: this only makes it likely, not certain
+rsql "DELETE FROM l1" > /dev/null
+inserter $replica replica_cd &
+inserter $master master_cd &
+for j in $(seq 1 10); do
+    $SQL --host $master "CREATE TABLE l1cd(i INT, CONSTRAINT c1 CHECK (i < 5))" > /dev/null || fail "14c: create $j"
+    $SQL --host $master "DROP TABLE l1cd" > /dev/null || fail "14c: drop $j"
+done
+wait
+for n in $master $replica; do
+    $SQL --host $n "SELECT 1" > /dev/null || fail "14c: $n is down"
+done
+for w in replica_cd master_cd; do
+    n=$(grep -c 'failed with rc 403 CHECK constraint violation' out.l1.$w)
+    (( n == 150 )) || fail "14c: $w: $n CHECK errors, expected 150: $(grep -v 'CHECK constraint' out.l1.$w | head -3)"
+done
+
+########## SQL run on the master itself: same outcome as feature off
+feature off
+off=$(node=$master rsql "INSERT INTO t1 VALUES(22)")
+feature on
+on=$(node=$master rsql "INSERT INTO t1 VALUES(22)")
+[[ $on == "$off" ]] || fail "master: error with feature on '$on' differs from off '$off'"
+# (whether the master rejects early is not specified; the client reads no results inside the transaction, so the
+# error is at COMMIT either way)
+out=$(printf 'BEGIN\nINSERT INTO t1 VALUES(23)\nCOMMIT\n' | $SQL -s --host $master - 2>&1)
+grep -q '^\[COMMIT\] failed with rc 403' <<< "$out" || fail "master: transaction did not fail: $out"
+expect_count "SELECT COUNT(*) FROM t1 WHERE i IN (22, 23)" 0 "master"
+
+########## concurrent writers on the replica
+rsql "DELETE FROM cw" > /dev/null
+writer() { # $1 = writer id: 10 good and 10 bad autocommit rows, a failing transaction, a fixed read committed one
+    for j in $(seq 1 20); do echo "INSERT INTO cw VALUES($1, $(( j % 2 ? j % 10 : 20 + j )))"; done
+    printf 'BEGIN\nINSERT INTO cw VALUES(%d, 1)\nINSERT INTO cw VALUES(%d, 99)\nCOMMIT\n' $1 $1
+    printf 'SET TRANSACTION READ COMMITTED\nBEGIN\nINSERT INTO cw VALUES(%d, 98)\nUPDATE cw SET i = 0 WHERE k = %d AND i = 98\nCOMMIT\n' $1 $1
+}
+for w in 1 2 3 4; do
+    writer $w | $SQL -s --host $replica - > out.writer$w 2>&1 &
+done
+wait
+for w in 1 2 3 4; do
+    n=$(grep -c 'failed with rc 403 CHECK constraint violation' out.writer$w)
+    (( n == 11 )) || fail "writer $w: $n CHECK errors, expected 11"
+    expect_count "SELECT COUNT(*) FROM cw WHERE k = $w" 11 "writer $w"
+done
+
+########## after a new master election the replica still rejects early
+$SQL --host $master "exec procedure sys.cmd.send('downgrade')" > /dev/null 2>&1
+sleep 5
+find_nodes
+on=$(rsql "INSERT INTO t1 VALUES(24)")
+[[ $on == "$(chk 'INSERT INTO t1 VALUES(24)' c1 add)" ]] || fail "election: unexpected error '$on'"
+check_txn "" "INSERT INTO t1 VALUES(25)" "$(chk 'INSERT INTO t1 VALUES(25)' c1 add)" 1 "election"
+expect_count "SELECT COUNT(*) FROM t1 WHERE i IN (24, 25)" 0 "election"
+feature off
+
+(( failed == 0 )) || exit 1
+echo "Testcase passed."
