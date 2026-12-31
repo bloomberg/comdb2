@@ -66,6 +66,9 @@ int64_t analyze_get_sampled_nrecs(const char *dbname, int ixnum);
  */
 int analyze_table(char *table, COMDB2BUF *sb, int scale, int override_llmeta, int bypass_auth, const char *trigger);
 
+/* saved coverage for table into *scale; leaves *scale alone if none is saved */
+void get_saved_scale(char *table, int *scale);
+
 /**
  * Scale and analyze all tables in the database.  Write the results to
  * sqlite_stat1.

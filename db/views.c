@@ -973,6 +973,36 @@ done:
 }
 
 /**
+ * One line per completed rollout, for the log: the partition, the shard that
+ * was current, the shard being retired ("truncated" or "dropped"), the new
+ * current shard, and why the rollout ran.  "event" is the cron event that
+ * triggered it; for a time partition its epoch is the scheduled roll time, so
+ * running well after it means a catch-up (e.g. the db was down); for a manual
+ * partition it is the counter value that triggered it.
+ */
+static void _log_rollout(timepart_view_t *view, struct cron_event *event, const char *old_shard,
+                         const char *retire_action, const char *retired_shard, const char *new_shard)
+{
+    char reason[128];
+
+    if (view->period == VIEW_PARTITION_MANUAL) {
+        snprintf(reason, sizeof(reason), "manual, counter %d", event->epoch);
+    } else {
+        int late = comdb2_time_epoch() - event->epoch;
+        if (late > 60)
+            snprintf(reason, sizeof(reason), "time, %s, catch-up %d secs late", period_to_name(view->period), late);
+        else
+            snprintf(reason, sizeof(reason), "time, %s", period_to_name(view->period));
+    }
+
+    logmsg(LOGMSG_USER,
+           "Partition %s rolled out (%s): old shard %s, %s shard %s, new shard "
+           "%s\n",
+           view->name, reason, old_shard ? old_shard : "none", retire_action, retired_shard ? retired_shard : "none",
+           new_shard ? new_shard : "none");
+}
+
+/**
  * Phase 1 of the rollout, create the next table
  *
  */
@@ -1160,6 +1190,7 @@ void *_view_cron_phase2(struct cron_event *event, struct errstat *err)
     int timeNextRollout = 0;
     int timeCrtRollout = 0;
     char *removeShardName = NULL;
+    char oldShardName[MAXTABLELEN + 1] = {0};
     int rc = 0;
     int bdberr;
 
@@ -1214,11 +1245,13 @@ void *_view_cron_phase2(struct cron_event *event, struct errstat *err)
 
         /* lets save this */
         timeCrtRollout = view->roll_time;
+        snprintf(oldShardName, sizeof(oldShardName), "%s", view->nshards > 0 ? view->shards[0].tblname : "");
 
         rc = _views_rollout_phase2(view, pShardName, &timeNextRollout,
                                    &removeShardName, err);
 
         if (rc == VIEW_NOERR) {
+            _log_rollout(view, event, oldShardName[0] ? oldShardName : NULL, "dropping", removeShardName, pShardName);
             /* send signal to replicants that partition configuration changed */
             rc = bdb_llog_views(
                 thedb->bdb_env, view->name,
@@ -3647,6 +3680,10 @@ void *_view_cron_new_rollout(struct cron_event *event, struct errstat *err)
         if (view) {
             /* update the current shard */
             int next_shard = (view->current_shard + 1) % view->retention;
+            char oldShardName[MAXTABLELEN + 1];
+            char newShardName[MAXTABLELEN + 1];
+            snprintf(oldShardName, sizeof(oldShardName), "%s", view->shards[view->current_shard].tblname);
+            snprintf(newShardName, sizeof(newShardName), "%s", view->shards[next_shard].tblname);
             view->shards[next_shard].low =
                 view->shards[view->current_shard].high;
             view->shards[next_shard].high = rolltime = _view_get_next_rollout(
@@ -3668,6 +3705,9 @@ void *_view_cron_new_rollout(struct cron_event *event, struct errstat *err)
                        err->errval, err->errstr);
                 goto done;
             }
+
+            /* the shard being truncated becomes the new current shard */
+            _log_rollout(view, event, oldShardName, "truncated", newShardName, newShardName);
 
             view->version = gbl_views_gen;
             rc = VIEW_NOERR;
