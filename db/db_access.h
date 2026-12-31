@@ -43,6 +43,10 @@ uint64_t get_user_authentication_count(const char *user);
 int access_control_check_sql_write(struct BtCursor *, struct sql_thread *);
 /* Validate read access to database pointed by cursor pCur */
 int access_control_check_sql_read(struct BtCursor *pCur, struct sql_thread *thd, char *rscName);
+/* OP check for the current sql client (comdb2build.c) */
+int comdb2CheckOpAccess(void);
+/* Same, ignoring auth_bypass (comdb2build.c) */
+int comdb2CheckOpAccessNoBypass(void);
 
 int access_control_check_write(struct ireq *iq, tran_type *trans, int *bdberr);
 int access_control_check_read(struct ireq *iq, tran_type *trans, int *bdberr);

@@ -429,11 +429,13 @@ int (*externalComdb2AuthenticateUserDDL)(void*, const char *tablename) = NULL;
 int (*externalComdb2CheckOpAccess)(void *) = 0;
 void (*externalComdb2AuthCacheStat)(void) = 0;
 
-static int comdb2AuthenticateUserDDL(const char *tablename)
+/* honor_bypass: let AUTH_BYPASS_ALL clients through (internal work) */
+static int authenticate_user_ddl(const char *tablename, int honor_bypass)
 {
      struct sqlclntstate *clnt = get_sql_clnt();
 
-     if ((clnt->admin && gbl_admin_bypass_externalauth) || clnt->current_user.bypass_auth)
+     if ((clnt->admin && gbl_admin_bypass_externalauth) ||
+         (honor_bypass && clnt->current_user.auth_bypass == AUTH_BYPASS_ALL))
          return SQLITE_OK;
 
      if (gbl_uses_externalauth && externalComdb2AuthenticateUserDDL) {
@@ -481,10 +483,17 @@ static int comdb2AuthenticateUserDDL(const char *tablename)
      return SQLITE_AUTH;
 }
 
-static int comdb2CheckOpAccess(void) {
+static int comdb2AuthenticateUserDDL(const char *tablename)
+{
+    return authenticate_user_ddl(tablename, 1);
+}
+
+static int check_op_access(int honor_bypass)
+{
     struct sqlclntstate *clnt = get_sql_clnt();
 
-    if ((clnt->admin && gbl_admin_bypass_externalauth) || clnt->current_user.bypass_auth)
+    if ((clnt->admin && gbl_admin_bypass_externalauth) ||
+        (honor_bypass && clnt->current_user.auth_bypass == AUTH_BYPASS_ALL))
         return SQLITE_OK;
 
     if (gbl_uses_externalauth && externalComdb2CheckOpAccess) {
@@ -502,9 +511,23 @@ static int comdb2CheckOpAccess(void) {
          ATOMIC_ADD64(gbl_num_auth_allowed, 1);
          return SQLITE_OK;
     }
-    if (comdb2AuthenticateUserDDL(""))
+    if (authenticate_user_ddl("", honor_bypass))
         return SQLITE_AUTH;
     return SQLITE_OK;
+}
+
+int comdb2CheckOpAccess(void)
+{
+    return check_op_access(1);
+}
+
+/* OP check that no auth_bypass level skips: the caller itself must have OP
+ * (or be an admin connection with admin_bypass_externalauth).  For the native
+ * sys.* functions, which internal work never calls, so a trigger or consumer
+ * that reaches them is not let through on the database's behalf. */
+int comdb2CheckOpAccessNoBypass(void)
+{
+    return check_op_access(0);
 }
 
 int comdb2IsPrepareOnly(Parse* pParse)

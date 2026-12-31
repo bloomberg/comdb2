@@ -1,0 +1,120 @@
+#!/usr/bin/env bash
+bash -n "$0" || exit 1
+
+# Under password authentication (no externalauth) the system procedures that
+# need OP check the user's OP grant, and so do the native sys.* functions
+# when a user procedure reaches them:
+#   OP: sys.cmd.send, cancel, analyze, verify, truncate_log, truncate_time,
+#       trim_sc_history, start_replication, stop_replication
+#   nothing more: sys.info.*
+
+source ${TESTSROOTDIR}/tools/runit_common.sh
+
+dbnm=$1
+[[ -z "$dbnm" ]] && failexit "need a DB name"
+
+passed=0
+failed=0
+
+pass() { echo "  PASS: $1"; passed=$((passed + 1)); }
+fail() { echo "  FAIL: $1"; failed=$((failed + 1)); }
+
+# as <user> <password> <sql>...: all statements on one connection
+as() {
+    local user=$1 pass=$2
+    shift 2
+    {
+        echo "set user $user"
+        echo "set password $pass"
+        printf '%s\n' "$@"
+    } | ${CDB2SQL_EXE} ${CDB2_OPTIONS} $dbnm default - 2>&1
+}
+
+# expect_denied <user> <password> <error pattern> <sql>...: the last statement
+# must fail with the pattern
+expect_denied() {
+    local user=$1 pass=$2 pat=$3
+    shift 3
+    local out
+    out=$(as $user $pass "$@")
+    local last="${@: -1}"
+    if echo "$out" | grep -qi "$pat"; then
+        pass "$last as $user refused"
+    else
+        fail "$last as $user not refused with '$pat': $out"
+    fi
+}
+
+# expect_success <user> <password> <sql>...: no statement may fail
+expect_success() {
+    local user=$1 pass=$2
+    shift 2
+    local out
+    out=$(as $user $pass "$@")
+    local last="${@: -1}"
+    if echo "$out" | grep -q "failed with rc"; then
+        fail "$last as $user failed: $out"
+    else
+        pass "$last as $user succeeded"
+    fi
+}
+
+echo "=== Setup ==="
+${CDB2SQL_EXE} ${CDB2_OPTIONS} $dbnm default 'create table t1 { schema { int a } keys { dup "k1" = a } }' ||
+    failexit "create t1"
+${CDB2SQL_EXE} ${CDB2_OPTIONS} $dbnm default "insert into t1 select value from generate_series(1, 100)" ||
+    failexit "insert t1"
+${CDB2SQL_EXE} ${CDB2_OPTIONS} $dbnm default "put password 'oppass' for 'op_user'" || failexit "op_user"
+${CDB2SQL_EXE} ${CDB2_OPTIONS} $dbnm default "put password 'usrpass' for 'usr'" || failexit "usr"
+${CDB2SQL_EXE} ${CDB2_OPTIONS} $dbnm default "grant op to 'op_user'" || failexit "grant op"
+${CDB2SQL_EXE} ${CDB2_OPTIONS} $dbnm default "create procedure leak_send version 'v1' {
+local function main(cmd)
+    sys.send(cmd)
+end
+}" || failexit "create leak_send"
+${CDB2SQL_EXE} ${CDB2_OPTIONS} $dbnm default "put default procedure leak_send 'v1'" || failexit "default leak_send"
+out=$(as op_user oppass "put authentication on")
+echo "$out" | grep -q "failed with rc" && failexit "authentication on: $out"
+
+echo "=== OP procedures refuse a user without OP ==="
+for sql in "exec procedure sys.cmd.send('stat')" \
+           "exec procedure sys.cmd.cancel('running')" \
+           "exec procedure sys.cmd.analyze('t1')" \
+           "exec procedure sys.cmd.verify('t1')" \
+           "exec procedure sys.cmd.truncate_log('x')" \
+           "exec procedure sys.cmd.truncate_time('x')" \
+           "exec procedure sys.cmd.trim_sc_history('t1')" \
+           "exec procedure sys.cmd.start_replication()" \
+           "exec procedure sys.cmd.stop_replication()"; do
+    expect_denied usr usrpass "OP credentials" "$sql"
+done
+
+echo "=== OP procedures run for OP ==="
+for sql in "exec procedure sys.cmd.send('stat')" \
+           "exec procedure sys.cmd.cancel('running')" \
+           "exec procedure sys.cmd.analyze('t1')" \
+           "exec procedure sys.cmd.verify('t1')" \
+           "exec procedure sys.cmd.trim_sc_history('t1')" \
+           "exec procedure sys.cmd.start_replication()" \
+           "exec procedure sys.cmd.stop_replication()"; do
+    expect_success op_user oppass "$sql"
+done
+# past the permission check, stopped by argument parsing
+expect_denied op_user oppass "Input not valid" "exec procedure sys.cmd.truncate_log('x')"
+expect_denied op_user oppass "Usage: truncate_time" "exec procedure sys.cmd.truncate_time('x')"
+
+echo "=== Procedures with no extra permission ==="
+expect_success usr usrpass "exec procedure sys.info.cluster()"
+
+echo "=== Native sys functions check OP when a user procedure reaches them ==="
+expect_denied usr usrpass "OP credentials" "exec procedure sys.info.cluster()" "exec procedure leak_send('stat')"
+expect_success op_user oppass "exec procedure sys.info.cluster()" "exec procedure leak_send('stat')"
+
+# the harness checks the db at the end without a password
+out=$(as op_user oppass "put authentication off")
+echo "$out" | grep -q "failed with rc" && fail "authentication off: $out"
+
+echo ""
+echo "Results: $passed passed, $failed failed"
+[[ $failed -gt 0 ]] && failexit "$failed tests failed"
+echo "Success"

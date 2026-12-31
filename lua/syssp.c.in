@@ -485,22 +485,6 @@ static int _db_process_command(Lua L, char *cmd, const char *colname)
         sp->max_num_instructions = 1000000; //allow large number of steps
     }
 
-    if (sp && sp->clnt) {
-        extern int (*externalComdb2CheckOpAccess)(void *);
-        if (gbl_uses_externalauth && externalComdb2CheckOpAccess) {
-            sp->clnt->authdata = get_authdata(sp->clnt);
-            if (externalComdb2CheckOpAccess(sp->clnt->authdata)) {
-                return luaL_error(L, "User doesn't have OP credentials to run this command.");
-            }
-        } else if (gbl_uses_password) {
-            int bdberr;
-            if (bdb_tbl_op_access_get(thedb->bdb_env, NULL, 0, "",
-                                      sp->clnt->current_user.name, &bdberr)) {
-                return luaL_error(L, "User doesn't have access to run this command.");
-            }
-        }
-    }
-
     lua_createtable(L, 0, 0);
 
     f = tmpfile();
@@ -673,27 +657,57 @@ static int db_comdb_physrep_tunables(Lua L)
     return 1;
 }
 
-static const luaL_Reg sys_funcs[] = {
-    { "cluster", db_cluster },
-    { "comdbg_tables", db_comdbg_tables },
-    { "send", db_send },
-    { "load", db_csvcopy},
-    { "comdb_analyze", db_comdb_analyze },
-    { "comdb_verify", db_comdb_verify },
-    { "truncate_log", db_comdb_truncate_log },
-    { "truncate_time", db_comdb_truncate_time },
-    { "start_replication", db_comdb_start_replication },
-    { "stop_replication", db_comdb_stop_replication },
-    { "physrep_tunables", db_comdb_physrep_tunables },
-    { "delete_sc_history", db_comdb_delete_sc_history },
-    { "cancel", db_unified_cancel},
-    { NULL, NULL }
-}; 
+/* The native sys.* functions.  Each one checks the permission it needs every
+ * time it is called, however it was reached: the sys.cmd.* procedure that wraps
+ * it (also checked in exec_procedure_int, see syssps[] below), a user procedure
+ * that sees the sys table left in a reused Lua VM, db:sp(), or a user override
+ * of a sys.physrep.* procedure.  The OP check ignores auth_bypass, so a
+ * consumer gets no more than its caller and a trigger, which has no identity,
+ * gets nothing. */
+struct sys_func {
+    const char *name;
+    lua_CFunction fn;
+    enum syssp_auth auth;
+};
+
+static const struct sys_func sys_funcs[] = {
+    {"cluster", db_cluster, SYSSP_AUTH_NONE},
+    {"comdbg_tables", db_comdbg_tables, SYSSP_AUTH_NONE},
+    {"send", db_send, SYSSP_AUTH_OP},
+    {"load", db_csvcopy, SYSSP_AUTH_NONE}, /* its INSERT checks the table */
+    {"comdb_analyze", db_comdb_analyze, SYSSP_AUTH_OP},
+    {"comdb_verify", db_comdb_verify, SYSSP_AUTH_OP},
+    {"truncate_log", db_comdb_truncate_log, SYSSP_AUTH_OP},
+    {"truncate_time", db_comdb_truncate_time, SYSSP_AUTH_OP},
+    {"start_replication", db_comdb_start_replication, SYSSP_AUTH_OP},
+    {"stop_replication", db_comdb_stop_replication, SYSSP_AUTH_OP},
+    {"physrep_tunables", db_comdb_physrep_tunables, SYSSP_AUTH_NONE},
+    {"delete_sc_history", db_comdb_delete_sc_history, SYSSP_AUTH_OP},
+    {"cancel", db_unified_cancel, SYSSP_AUTH_OP},
+};
+
+static int sys_func_call(Lua L)
+{
+    const struct sys_func *f = lua_touserdata(L, lua_upvalueindex(1));
+    char *err = NULL;
+    if (syssp_check_auth(f->auth, &err)) {
+        lua_pushfstring(L, "sys.%s: %s", f->name, err);
+        free(err);
+        return lua_error(L);
+    }
+    return f->fn(L);
+}
 
 struct sp_source {
     char *name;
     char *source;
     char *override;
+    /* What the caller needs beyond the Read check on the procedure; checked in
+     * exec_procedure_int before the procedure runs, so a direct call is refused
+     * up front with an access error.  The native functions it calls check again
+     * (sys_funcs[]); keep the two in step.  Entries without one (sys.info.*, the
+     * CMake-generated sys.physrep.* list) get SYSSP_AUTH_NONE. */
+    enum syssp_auth auth;
 };
 
 static struct sp_source syssps[] = {
@@ -718,7 +732,8 @@ static struct sp_source syssps[] = {
         "        db:emit(v)\n"
         "    end\n"
         "end\n",
-        NULL
+        NULL,
+        SYSSP_AUTH_NONE
     },
 
     {
@@ -744,7 +759,8 @@ static struct sp_source syssps[] = {
         "        db:emit(v)\n"
         "    end\n"
         "end\n",
-        NULL
+        NULL,
+        SYSSP_AUTH_NONE
     },
 
     {
@@ -763,7 +779,8 @@ static struct sp_source syssps[] = {
         "        db:emit(v)\n"
         "    end\n"
         "end\n",
-        NULL
+        NULL,
+        SYSSP_AUTH_OP
     },
 
     {
@@ -783,7 +800,8 @@ static struct sp_source syssps[] = {
         "        db:emit(v)\n"
         "    end\n"
         "end\n",
-        NULL
+        NULL,
+        SYSSP_AUTH_OP
     }
     ,{
         // to call verify for a table: cdb2sql adidb local 'exec procedure sys.cmd.verify("t1")'
@@ -791,35 +809,32 @@ static struct sp_source syssps[] = {
         "local function main(tbl, mode, verbose, fix)\n"
         "    sys.comdb_verify(tbl, mode, verbose, fix)\n"
         "end\n",
-        NULL
+        NULL,
+        SYSSP_AUTH_OP
     }
     ,{
         "sys.cmd.load",
         "local function main(csv,tbl,seperator, header)\n"
         "sys.load(db,csv,tbl,seperator,header)\n"
         "end\n",
-        NULL
+        NULL,
+        SYSSP_AUTH_NONE
     }
     ,{
         "sys.cmd.truncate_log",
         "local function main(lsn)\n"
         "sys.truncate_log(lsn)\n"
         "end\n",
-        NULL
+        NULL,
+        SYSSP_AUTH_OP
     }
     ,{
         "sys.cmd.truncate_time",
         "local function main(time)\n"
         "sys.truncate_time(time)\n"
         "end\n",
-        NULL
-    }
-    ,{
-        "sys.cmd.apply_log",
-        "local function main(lsn, blob, newfile)\n"
-        "sys.apply_log(lsn, blob, newfile)\n"
-        "end\n",
-        NULL
+        NULL,
+        SYSSP_AUTH_OP
     }
     /* starts and stop replication*/
     ,{
@@ -827,14 +842,16 @@ static struct sp_source syssps[] = {
         "local function main()\n"
         "sys.start_replication()\n"
         "end\n",
-        NULL
+        NULL,
+        SYSSP_AUTH_OP
     }
     ,{
         "sys.cmd.stop_replication",
         "local function main()\n"
         "sys.stop_replication()\n"
         "end\n",
-        NULL
+        NULL,
+        SYSSP_AUTH_OP
     }
     ,{
         /* delete all but the last N rows from llmeta for this table */
@@ -864,7 +881,8 @@ static struct sp_source syssps[] = {
         "    db:emit('Failed to delete from sc_history for tablename '..t)\n"
         "  end \n"
         "end\n",
-        NULL
+        NULL,
+        SYSSP_AUTH_OP
     }
     ,{
         "sys.cmd.cancel",
@@ -882,7 +900,8 @@ static struct sp_source syssps[] = {
         "        db:emit(v)\n"
         "    end\n"
         "end\n",
-        NULL
+        NULL,
+        SYSSP_AUTH_OP
     },
     @CMAKE_SYSSP_LIST@
 };
@@ -897,6 +916,15 @@ char* find_syssp(const char *s, char **override) {
     return NULL;
 }
 
+enum syssp_auth syssp_auth(const char *s)
+{
+    for (int i = 0; i < sizeof(syssps) / sizeof(syssps[0]); i++) {
+        if (strcmp(syssps[i].name, s) == 0)
+            return syssps[i].auth;
+    }
+    return SYSSP_AUTH_NONE;
+}
+
 /* We call this while creating new globals is disabled (because we only want to
  * expose these functions for SPs in the _SP.sys namespace). Use raw writes to 
  * avoid triggering the metatable methods that block it. */
@@ -904,7 +932,11 @@ void init_sys_funcs(Lua L) {
     lua_getglobal(L, "_G");
     lua_pushstring(L, "sys");
     lua_newtable(L);
-    luaL_openlib(L, NULL, sys_funcs, 0);
+    for (int i = 0; i < sizeof(sys_funcs) / sizeof(sys_funcs[0]); i++) {
+        lua_pushlightuserdata(L, (void *)&sys_funcs[i]);
+        lua_pushcclosure(L, sys_func_call, 1);
+        lua_setfield(L, -2, sys_funcs[i].name);
+    }
     lua_rawset(L, -3);
     lua_pop(L, 1);
 }

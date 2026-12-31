@@ -1,0 +1,86 @@
+#!/usr/bin/env bash
+bash -n "$0" || exit 1
+
+# With admin_bypass_externalauth, an admin connection runs the OP system
+# procedures without OP; a normal connection with the same identity is still
+# refused.  simpleauth_syssp covers an admin connection without the tunable.
+
+source ${TESTSROOTDIR}/tools/runit_common.sh
+
+dbnm=$1
+[[ -z "$dbnm" ]] && failexit "need a DB name"
+
+OP="bpi:procauth:cluster:test:user:op:bpkg:setup"
+SA="${TESTSBUILDDIR}/simpleauth_test $dbnm"
+sa() { $SA "$OP" "$1"; }
+
+passed=0
+failed=0
+
+pass() { echo "  PASS: $1"; passed=$((passed + 1)); }
+fail() { echo "  FAIL: $1"; failed=$((failed + 1)); }
+
+grant() {
+    sa "insert into comdb2_simple_auth values('*', '$1', '*', '$2', '$3', '$4') on conflict do nothing" ||
+        failexit "grant $1 $2 $3 $4"
+}
+
+# cdb2sql sends no identity: simpleauth sees bpi:anonymous
+run() {
+    local admin=$1 sql=$2
+    ${CDB2SQL_EXE} $admin ${CDB2_OPTIONS} $dbnm default "$sql" 2>&1
+}
+
+expect_success() {
+    local out
+    if out=$(run "$1" "$2"); then
+        pass "$2 ${1:-normal} succeeded"
+    else
+        fail "$2 ${1:-normal} failed: $out"
+    fi
+}
+
+expect_denied() {
+    local out
+    if out=$(run "$1" "$2"); then
+        fail "$2 ${1:-normal} succeeded, expected '$3'"
+    elif echo "$out" | grep -qi "$3"; then
+        pass "$2 ${1:-normal} refused"
+    else
+        fail "$2 ${1:-normal} failed without '$3': $out"
+    fi
+}
+
+echo "=== Setup ==="
+sa "create table if not exists comdb2_simple_auth(cluster cstring(20) default '*', user cstring(20) default '*', bpkg cstring(50) default '*', verb cstring(20) default '*', resourcetype cstring(20) default '*', resourcename cstring(50) default '*')" ||
+    failexit "create auth table"
+sa "create unique index if not exists comdb2_simple_auth_ix on comdb2_simple_auth(cluster, user, bpkg, verb, resourcetype, resourcename)" ||
+    failexit "create auth index"
+grant '*' '*' '*' '*'
+grant '*' Connect '*' '*'
+grant '*' Read table comdb2_simple_auth
+grant op '*' '*' '*'
+sa 'create table t1 { schema { int a } keys { dup "k1" = a } }' || failexit "create t1"
+# Read on the procedures for everyone, so the OP check is what decides
+for sp in send verify stop_replication; do
+    grant '*' Read stored-procedure sys.cmd.$sp
+done
+sa "delete from comdb2_simple_auth where cluster='*' and user='*' and bpkg='*' and verb='*' and resourcetype='*' and resourcename='*'" ||
+    failexit "remove wildcard rule"
+
+echo "=== Normal connection without OP is refused ==="
+expect_denied "" "exec procedure sys.cmd.send('stat')" "OP credentials"
+expect_denied "" "exec procedure sys.cmd.verify('t1')" "OP credentials"
+expect_denied "" "exec procedure sys.cmd.stop_replication()" "OP credentials"
+
+echo "=== Admin connection bypasses the OP check ==="
+expect_success "--admin" "exec procedure sys.cmd.send('stat')"
+expect_success "--admin" "exec procedure sys.cmd.verify('t1')"
+expect_success "--admin" "exec procedure sys.cmd.stop_replication()"
+
+sa "insert into comdb2_simple_auth values('*', '*', '*', '*', '*', '*') on conflict do nothing"
+
+echo ""
+echo "Results: $passed passed, $failed failed"
+[[ $failed -gt 0 ]] && failexit "$failed tests failed"
+echo "Success"

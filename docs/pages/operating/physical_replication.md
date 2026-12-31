@@ -236,8 +236,8 @@ CREATE TABLE comdb2_physrep_sources(dbname CSTRING(60),
 
 ## Stored procedures
 
-* sys.cmd.start_replication: Start replication threads
-* sys.cmd.stop_replication: Stop replication threads
+* sys.cmd.start_replication: Start replication threads (requires OP)
+* sys.cmd.stop_replication: Stop replication threads (requires OP)
 
 Note: Based on the current lrls (and existence of replication matadata tables)
 the replication threads are created automatically on start.

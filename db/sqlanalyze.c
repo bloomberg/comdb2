@@ -1117,7 +1117,7 @@ int analyze_table(char *table, COMDB2BUF *sb, int scale, int override_llmeta, in
         td.get_authdata = clnt->plugin.get_authdata;
         td.free_authdata = clnt->plugin.free_authdata;
     }
-    td.current_user.bypass_auth = bypass_auth;
+    td.current_user.auth_bypass = bypass_auth ? AUTH_BYPASS_ALL : AUTH_BYPASS_NONE;
 
     if (sampled_tables_enabled) {
         flush_db();

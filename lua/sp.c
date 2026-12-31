@@ -4058,7 +4058,7 @@ static void reset_clnt_after_sp(struct sqlclntstate *clnt,
     clnt->recover_ddlk_fail = NULL;
     clnt->dohsql_disable = saved_dohsql_disable;
     clnt->osql_max_trans = saved_osql_max_trans;
-    clnt->current_user.bypass_auth = 0;
+    clnt->current_user.auth_bypass = AUTH_BYPASS_NONE;
     clnt->use_db_identity = 0;
 }
 
@@ -7132,6 +7132,24 @@ static int push_args_and_run_sp(struct sqlclntstate *clnt, const char *arg_str, 
 }
 
 
+/* Check the permission a system procedure or native sys.* function needs beyond
+ * the Read check every procedure gets.  Called before a sys.* procedure runs
+ * and by every native sys.* function (syssp.c). */
+int syssp_check_auth(enum syssp_auth auth, char **err)
+{
+    switch (auth) {
+    case SYSSP_AUTH_NONE:
+        return 0;
+    case SYSSP_AUTH_OP:
+        /* no auth_bypass: triggers and consumers get no OP of their own */
+        if (comdb2CheckOpAccessNoBypass() == SQLITE_OK)
+            return 0;
+        *err = strdup("User doesn't have OP credentials to run this procedure");
+        return -1;
+    }
+    return 0;
+}
+
 static int exec_procedure_int(struct sqlthdstate *thd,
                               struct sqlclntstate *clnt, char **err, int trigger)
 {
@@ -7179,8 +7197,9 @@ static int exec_procedure_int(struct sqlthdstate *thd,
 
     if (IS_SYS(spname)) init_sys_funcs(L);
 
+    /* run by the trigger thread, no client identity */
     if (trigger)
-        clnt->current_user.bypass_auth = 1;
+        clnt->current_user.auth_bypass = AUTH_BYPASS_ALL;
 
     /* Remote writes fall back to the db's identity when the client has none */
     if (trigger || consumer)
@@ -7196,8 +7215,13 @@ static int exec_procedure_int(struct sqlthdstate *thd,
         return SQLITE_ACCESS;
     }
 
+    if (IS_SYS(spname) && syssp_check_auth(syssp_auth(spname), err))
+        return SQLITE_ACCESS;
+
+    /* the consumer's table reads and writes are not checked against the caller;
+     * DDL, OP and sys.* functions still are */
     if (consumer)
-        clnt->current_user.bypass_auth = 1;
+        clnt->current_user.auth_bypass = AUTH_BYPASS_TABLES;
 
     if (gbl_is_physical_replicant && consumer) {
         rc = -3;

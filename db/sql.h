@@ -653,6 +653,18 @@ struct sql_hist_cost {
     int64_t rows;
 };
 
+/* Which permission checks to skip for a client (struct user.auth_bypass) */
+enum auth_bypass {
+    AUTH_BYPASS_NONE = 0,
+    /* Table Read/Write checks only.  Set while a consumer runs: its body reads
+     * and writes tables for the caller, who only needs Read on the consumer.
+     * DDL, OP and other checks still apply to the caller. */
+    AUTH_BYPASS_TABLES = 1,
+    /* Every check.  For work the database does itself with no client identity:
+     * internal sql, analyze, triggers run by the trigger thread. */
+    AUTH_BYPASS_ALL = 2
+};
+
 struct user {
     char name[MAX_USERNAME_LEN];
     char password[MAX_PASSWORD_LEN];
@@ -662,9 +674,7 @@ struct user {
     /* 1 if the user is retrieved from a client certificate */
     uint8_t is_x509_user;
 
-    /* Set to allow automatically triggered operations, like autoanalyze, to
-       go through. */
-    uint8_t bypass_auth;
+    enum auth_bypass auth_bypass;
 };
 
 enum remsql_type {

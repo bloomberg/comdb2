@@ -1,0 +1,271 @@
+#!/usr/bin/env bash
+bash -n "$0" || exit 1
+
+# Permissions system procedures need under externalauth, beyond the Read check
+# on the procedure itself:
+#   OP:    sys.cmd.send, cancel, analyze, verify, truncate_log, truncate_time,
+#          trim_sc_history, start_replication, stop_replication
+#   nothing more: sys.cmd.load (its INSERT checks the table), sys.info.*
+# A user with Read on every procedure but no OP must be refused the OP ones.
+# The native sys.* functions check the same permissions themselves, so user
+# procedures and consumers that reach them get no further.
+
+source ${TESTSROOTDIR}/tools/runit_common.sh
+
+dbnm=$1
+[[ -z "$dbnm" ]] && failexit "need a DB name"
+
+OP="bpi:procauth:cluster:test:user:op:bpkg:setup"
+USR="bpi:procauth:cluster:test:user:usr:bpkg:app"
+NOBODY="bpi:procauth:cluster:test:user:nobody:bpkg:app"
+
+SA="${TESTSBUILDDIR}/simpleauth_test $dbnm"
+sa() { $SA "$OP" "$1"; }
+
+passed=0
+failed=0
+
+pass() { echo "  PASS: $1"; passed=$((passed + 1)); }
+fail() { echo "  FAIL: $1"; failed=$((failed + 1)); }
+
+# expect_denied <principal> <sql> <error pattern>
+expect_denied() {
+    local out
+    if out=$($SA "$1" "$2" 2>&1); then
+        fail "$2 as ${1##*user:} succeeded, expected '$3'"
+    elif echo "$out" | grep -qi "$3"; then
+        pass "$2 as ${1##*user:} refused"
+    else
+        fail "$2 as ${1##*user:} failed without '$3': $out"
+    fi
+}
+
+# expect_success <principal> <sql>
+expect_success() {
+    local out
+    if out=$($SA "$1" "$2" 2>&1); then
+        pass "$2 as ${1##*user:} succeeded"
+    else
+        fail "$2 as ${1##*user:} failed: $out"
+    fi
+}
+
+# expect_denied_after <principal> <sql1> <sql2> <error pattern>: both on one
+# connection, so sql2 runs in the Lua VM sql1 left behind
+expect_denied_after() {
+    local out
+    if out=$($SA "$1" "$2" "$3" 2>&1); then
+        fail "$3 after $2 as ${1##*user:} succeeded, expected '$4'"
+    elif echo "$out" | grep -qi "$4"; then
+        pass "$3 after $2 as ${1##*user:} refused"
+    else
+        fail "$3 after $2 as ${1##*user:} failed without '$4': $out"
+    fi
+}
+
+expect_success_after() {
+    local out
+    if out=$($SA "$1" "$2" "$3" 2>&1); then
+        pass "$3 after $2 as ${1##*user:} succeeded"
+    else
+        fail "$3 after $2 as ${1##*user:} failed: $out"
+    fi
+}
+
+grant() {
+    sa "insert into comdb2_simple_auth values('*', '$1', '*', '$2', '$3', '$4') on conflict do nothing" ||
+        failexit "grant $1 $2 $3 $4"
+}
+
+echo "=== Setup ==="
+sa "create table if not exists comdb2_simple_auth(cluster cstring(20) default '*', user cstring(20) default '*', bpkg cstring(50) default '*', verb cstring(20) default '*', resourcetype cstring(20) default '*', resourcename cstring(50) default '*')" ||
+    failexit "create auth table"
+sa "create unique index if not exists comdb2_simple_auth_ix on comdb2_simple_auth(cluster, user, bpkg, verb, resourcetype, resourcename)" ||
+    failexit "create auth index"
+grant '*' '*' '*' '*'
+grant '*' Connect '*' '*'
+grant '*' Read table comdb2_simple_auth
+sa 'create table t1 { schema { int a } keys { dup "k1" = a } }' || failexit "create t1"
+sa "insert into t1 select value from generate_series(1, 100)" || failexit "insert t1"
+
+# op gets everything; usr gets Read on every sys procedure and Read/Write on t1
+grant op '*' '*' '*'
+for sp in send cancel analyze verify load truncate_log truncate_time \
+          start_replication stop_replication trim_sc_history apply_log; do
+    grant usr Read stored-procedure sys.cmd.$sp
+done
+grant usr Read stored-procedure sys.info.cluster
+# cdb2sql sends no identity (bpi:anonymous): Read on send for everyone, so
+# the OP check is what decides for an admin connection below
+grant '*' Read stored-procedure sys.cmd.send
+grant usr Read table t1
+grant usr Write table t1
+
+# Procedures that reach the native sys.* functions without going through a
+# sys.cmd.* procedure.  They only see the sys table when the connection's Lua
+# VM ran a sys.* procedure before.  usr has Read on them but no OP, and no
+# grant on t2.
+sa 'create table t2 { schema { int a } }' || failexit "create t2"
+sa "create procedure leak_send version 'v1' {
+local function main(cmd)
+    sys.send(cmd)
+end
+}" || failexit "create leak_send"
+sa "create procedure leak_sp version 'v1' {
+local function main(name, arg)
+    db:sp(name)(arg)
+end
+}" || failexit "create leak_sp"
+sa "create procedure cons_send version 'v1' {
+local function main()
+    sys.send('stat')
+end
+}" || failexit "create cons_send"
+sa "create procedure cons_stop version 'v1' {
+local function main()
+    sys.stop_replication()
+end
+}" || failexit "create cons_stop"
+sa "create procedure cons_write version 'v1' {
+local function main()
+    db:exec('insert into t2 values(1)')
+end
+}" || failexit "create cons_write"
+for sp in leak_send leak_sp cons_send cons_stop cons_write; do
+    sa "put default procedure $sp 'v1'" || failexit "default $sp"
+    grant usr Read stored-procedure $sp
+done
+for sp in cons_send cons_stop cons_write; do
+    sa "create lua consumer $sp on (table t1 for insert)" || failexit "consumer $sp"
+done
+
+# A trigger runs on the trigger thread with no identity.  Named after a
+# sys.physrep.* override it gets the sys table; it must still get no OP.
+sa 'create table t3 { schema { int a } }' || failexit "create t3"
+sa 'create table trig_out { schema { cstring r[16] } }' || failexit "create trig_out"
+sa "create procedure 'sys.physrep.topology' version 'v1' {
+local function main(event)
+    local ok = pcall(sys.send, 'stat')
+    db:exec(\"insert into trig_out values('\" .. (ok and 'ran' or 'refused') .. \"')\")
+    return 0
+end
+}" || failexit "create trigger procedure"
+sa "put default procedure 'sys.physrep.topology' 'v1'" || failexit "default trigger procedure"
+sa "create lua trigger 'sys.physrep.topology' on (table t3 for insert)" || failexit "create trigger"
+sa "delete from comdb2_simple_auth where cluster='*' and user='*' and bpkg='*' and verb='*' and resourcetype='*' and resourcename='*'" ||
+    failexit "remove wildcard rule"
+
+echo "=== OP procedures refuse a user without OP ==="
+expect_denied "$USR" "exec procedure sys.cmd.send('stat')" "OP credentials"
+expect_denied "$USR" "exec procedure sys.cmd.cancel('running')" "OP credentials"
+expect_denied "$USR" "exec procedure sys.cmd.analyze('t1')" "OP credentials"
+expect_denied "$USR" "exec procedure sys.cmd.verify('t1')" "OP credentials"
+expect_denied "$USR" "exec procedure sys.cmd.verify('t1', 'serial', NULL, 'fix')" "OP credentials"
+# Malformed arguments: these fail argument parsing, which runs after the
+# permission check, so a missed check can't truncate anything. Nothing guards
+# a real LSN or time (the minimum-truncate check is compiled out).
+expect_denied "$USR" "exec procedure sys.cmd.truncate_log('x')" "OP credentials"
+expect_denied "$USR" "exec procedure sys.cmd.truncate_time('x')" "OP credentials"
+expect_denied "$USR" "exec procedure sys.cmd.trim_sc_history('t1')" "OP credentials"
+
+# the refused analyze must not have run
+out=$(sa "select count(*) as cnt from sqlite_stat1 where tbl='t1'")
+if echo "$out" | grep -q "(cnt=0)"; then
+    pass "refused analyze wrote no stats"
+else
+    fail "refused analyze wrote stats: $out"
+fi
+
+echo "=== OP procedures run for OP ==="
+expect_success "$OP" "exec procedure sys.cmd.send('stat')"
+expect_success "$OP" "exec procedure sys.cmd.cancel('running')"
+expect_success "$OP" "exec procedure sys.cmd.analyze('t1')"
+expect_success "$OP" "exec procedure sys.cmd.verify('t1')"
+expect_success "$OP" "exec procedure sys.cmd.trim_sc_history('t1')"
+# past the permission check, stopped by argument parsing
+expect_denied "$OP" "exec procedure sys.cmd.truncate_log('x')" "Input not valid"
+expect_denied "$OP" "exec procedure sys.cmd.truncate_time('x')" "Usage: truncate_time"
+
+out=$(sa "select count(*) as cnt from sqlite_stat1 where tbl='t1'")
+if echo "$out" | grep -q "(cnt=0)"; then
+    fail "analyze as op wrote no stats"
+else
+    pass "analyze as op wrote stats"
+fi
+
+echo "=== Native sys functions check permissions however they are reached ==="
+# on a fresh connection a user procedure can't see sys at all
+expect_denied "$USR" "exec procedure leak_send('stat')" "Global variables not allowed"
+# after a sys.* procedure the sys table is still in the VM
+expect_denied_after "$USR" "exec procedure sys.info.cluster()" "exec procedure leak_send('stat')" "OP credentials"
+expect_denied_after "$USR" "exec procedure sys.info.cluster()" "exec procedure leak_sp('sys.cmd.send', 'stat')" "OP credentials"
+expect_denied_after "$USR" "exec procedure sys.info.cluster()" "exec procedure leak_sp('sys.cmd.truncate_log', 'x')" "OP credentials"
+expect_success_after "$OP" "exec procedure sys.info.cluster()" "exec procedure leak_send('stat')"
+
+echo "=== Consumers skip table checks only ==="
+# AUTH_BYPASS_TABLES: no OP through a consumer
+expect_denied_after "$USR" "exec procedure sys.info.cluster()" "exec procedure cons_send()" "OP credentials"
+expect_denied_after "$USR" "exec procedure sys.info.cluster()" "exec procedure cons_stop()" "OP credentials"
+# but the consumer still writes a table its caller can't
+expect_denied "$USR" "insert into t2 values(1)" "write access denied"
+expect_success "$USR" "exec procedure cons_write()"
+out=$(sa "select count(*) as cnt from t2")
+if echo "$out" | grep -q "(cnt=1)"; then
+    pass "consumer wrote t2 for usr"
+else
+    fail "consumer did not write t2: $out"
+fi
+
+echo "=== Triggers get no OP ==="
+sa "insert into t3 values(1)" || failexit "insert t3"
+out=""
+for i in $(seq 1 30); do
+    out=$(sa "select r from trig_out")
+    [[ -n "$out" ]] && break
+    sleep 1
+done
+if [[ "$out" == *"(r='refused')"* ]]; then
+    pass "trigger refused sys.send"
+else
+    fail "trigger sys.send not refused: '$out'"
+fi
+sa "drop lua trigger 'sys.physrep.topology'" || fail "drop trigger"
+
+echo "=== Replication procedures need OP ==="
+# start/stop_replication are no-ops on a database that isn't a physrep
+# source or replicant, so they succeed once allowed.  Write on the procedure
+# is not enough.
+grant usr Write stored-procedure sys.cmd.start_replication
+grant usr Write stored-procedure sys.cmd.stop_replication
+expect_denied "$USR" "exec procedure sys.cmd.start_replication()" "OP credentials"
+expect_denied "$USR" "exec procedure sys.cmd.stop_replication()" "OP credentials"
+expect_success "$OP" "exec procedure sys.cmd.start_replication()"
+expect_success "$OP" "exec procedure sys.cmd.stop_replication()"
+
+echo "=== Procedures with no extra permission ==="
+expect_success "$USR" "exec procedure sys.info.cluster()"
+# load checks Write on the table; this one stops at the path check
+expect_denied "$USR" "exec procedure sys.cmd.load('/etc/hosts', 't1')" "not in database directory"
+
+echo "=== Read on the procedure is still required ==="
+expect_denied "$NOBODY" "exec procedure sys.info.cluster()" "access denied"
+expect_denied "$NOBODY" "exec procedure sys.cmd.stop_replication()" "access denied"
+
+echo "=== Admin connection needs OP without admin_bypass_externalauth ==="
+# simpleauth_syssp_admin covers the tunable on
+out=$(${CDB2SQL_EXE} --admin ${CDB2_OPTIONS} $dbnm default "exec procedure sys.cmd.send('stat')" 2>&1)
+if [[ $? -ne 0 ]] && echo "$out" | grep -qi "OP credentials"; then
+    pass "admin connection without OP refused sys.cmd.send"
+else
+    fail "admin connection without OP not refused sys.cmd.send: $out"
+fi
+
+echo "=== sys.cmd.apply_log is gone ==="
+expect_denied "$OP" "exec procedure sys.cmd.apply_log('{1:0}', x'00', 0)" "no such procedure"
+
+sa "insert into comdb2_simple_auth values('*', '*', '*', '*', '*', '*') on conflict do nothing"
+
+echo ""
+echo "Results: $passed passed, $failed failed"
+[[ $failed -gt 0 ]] && failexit "$failed tests failed"
+echo "Success"

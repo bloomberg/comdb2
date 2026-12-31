@@ -5245,7 +5245,7 @@ void sqlengine_work_appsock(struct sqlthdstate *thd, struct sqlclntstate *clnt)
     clnt->added_to_hist = clnt->isselect = 0;
     clnt->was_consumer = 0;
     if ((gbl_uses_externalauth || gbl_uses_externalauth_connect) && !(clnt->admin && gbl_admin_bypass_externalauth) &&
-        !clnt->current_user.bypass_auth && clnt->osql.replay == OSQL_RETRY_NONE)
+        clnt->current_user.auth_bypass != AUTH_BYPASS_ALL && clnt->osql.replay == OSQL_RETRY_NONE)
         clnt->authdata = get_authdata(clnt); /* drops the last statement's old authn; verify retries keep it */
     if (clnt->osql.replay == OSQL_RETRY_NONE)
         reset_authz_hash(clnt, 0); /* authz_cache is per statement */
@@ -7514,7 +7514,7 @@ void start_internal_sql_clnt_named(struct sqlclntstate *clnt, int bypass_auth, c
     clnt->internal_api_type = name;
     clnt->origin = gbl_myhostname;
     clnt->conninfo.pid = gbl_mypid;
-    clnt->current_user.bypass_auth = bypass_auth;
+    clnt->current_user.auth_bypass = bypass_auth ? AUTH_BYPASS_ALL : AUTH_BYPASS_NONE;
 }
 
 void start_internal_sql_clnt(struct sqlclntstate *clnt, int bypass_auth)

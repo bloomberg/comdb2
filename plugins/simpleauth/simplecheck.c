@@ -120,13 +120,14 @@ static void parseVerb(const char *verb, char **verbout)
     return;
 }
 
-static void parseResource(const char *resource, char **database, char **table)
+static void parseResource(const char *resource, char **database, char **table, char **procedure)
 {
     int off = 0;
     int ltok = 0;
     char rlen = strlen(resource);
     *database = NULL;
     *table = NULL;
+    *procedure = NULL;
 
     for (;;) {
         int flen = 0;
@@ -141,6 +142,8 @@ static void parseResource(const char *resource, char **database, char **table)
             *database = tokdup(value, ltok);
         } else if (tokcmp(field, flen, "table") == 0) {
             *table = tokdup(value, ltok);
+        } else if (tokcmp(field, flen, "stored-procedure") == 0) {
+            *procedure = tokdup(value, ltok);
         }
     }
 }
@@ -159,8 +162,8 @@ int simpleAuthCheck(const char *principal, const char *verb_in, const char *reso
     parsePrincipal(principal, &cluster, &user, &bpkg);
     char *verb;
     parseVerb(verb_in, &verb);
-    char *database, *table;
-    parseResource(resource, &database, &table);
+    char *database, *table, *procedure;
+    parseResource(resource, &database, &table, &procedure);
 
     if (verb_in && (strcmp(verb_in, "DDL") == 0 || strcmp(verb_in, "OP") == 0) && table &&
         strcmp(table, "comdb2_simple_auth") == 0)
@@ -190,13 +193,21 @@ int simpleAuthCheck(const char *principal, const char *verb_in, const char *reso
         strcat(sql, verb);
         strcat(sql, "' ");
     }
-    strcat(sql, ") and ((resourcetype='table' or resourcetype='*') and resourcename='*' ");
-    if (table) {
-        strcat(sql, "or resourcename='");
-        strcat(sql, table);
-        strcat(sql, "' ");
+    if (procedure) {
+        /* stored-procedure resources match rules for that procedure by name */
+        strcat(sql, ") and ((resourcetype='stored-procedure' or resourcetype='*') and (resourcename='*' "
+                    "or resourcename='");
+        strcat(sql, procedure);
+        strcat(sql, "')))");
+    } else {
+        strcat(sql, ") and ((resourcetype='table' or resourcetype='*') and resourcename='*' ");
+        if (table) {
+            strcat(sql, "or resourcename='");
+            strcat(sql, table);
+            strcat(sql, "' ");
+        }
+        strcat(sql, "))");
     }
-    strcat(sql, "))");
 
     start_internal_sql_clnt_named(&clnt, 1, "internal_simpleauth_check");
     clnt.admin = 1;
@@ -217,6 +228,7 @@ int simpleAuthCheck(const char *principal, const char *verb_in, const char *reso
     free(verb);
     free(database);
     free(table);
+    free(procedure);
 
     return allowed ? 0 : -1;
 }

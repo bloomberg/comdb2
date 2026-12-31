@@ -130,4 +130,12 @@ int db_csvcopy(Lua lua);
 
 char* find_syssp(const char *, char **override);
 
+/* Extra permission a system procedure needs, checked before it runs. */
+enum syssp_auth {
+    SYSSP_AUTH_NONE = 0, /* only the Read check every procedure gets */
+    SYSSP_AUTH_OP        /* OP on the database */
+};
+enum syssp_auth syssp_auth(const char *spname);
+int syssp_check_auth(enum syssp_auth, char **err);
+
 #endif

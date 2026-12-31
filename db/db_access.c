@@ -163,7 +163,7 @@ int check_user_password(struct sqlclntstate *clnt)
 
     if ((gbl_uses_externalauth || gbl_uses_externalauth_connect) &&
         (externalComdb2AuthenticateUserMakeRequest || debug_switch_ignore_null_auth_func()) &&
-        !(clnt->admin && gbl_admin_bypass_externalauth) && !clnt->current_user.bypass_auth) {
+        !(clnt->admin && gbl_admin_bypass_externalauth) && clnt->current_user.auth_bypass != AUTH_BYPASS_ALL) {
         clnt->authdata = get_authdata(clnt);
         if (clnt->allow_make_request)
             return 0;
@@ -217,7 +217,7 @@ int check_user_password(struct sqlclntstate *clnt)
         }
     }
 
-    if (!gbl_uses_password || clnt->current_user.bypass_auth) {
+    if (!gbl_uses_password || clnt->current_user.auth_bypass == AUTH_BYPASS_ALL) {
         return 0;
     }
 
@@ -334,7 +334,7 @@ int access_control_check_sql_write(struct BtCursor *pCur,
     }
 
     if (gbl_uses_externalauth && !(clnt->admin && gbl_admin_bypass_externalauth) && (thd->clnt->in_sqlite_init == 0) &&
-        externalComdb2AuthenticateUserWrite && !clnt->current_user.bypass_auth) {
+        externalComdb2AuthenticateUserWrite && clnt->current_user.auth_bypass == AUTH_BYPASS_NONE) {
         if ((authdata = get_authdata(clnt)) != NULL)
             clnt->authdata = authdata;
         char client_info[1024];
@@ -355,7 +355,8 @@ int access_control_check_sql_write(struct BtCursor *pCur,
     if ((gbl_passwords_with_externalauth && !clnt->admin) || !gbl_uses_externalauth) {
         /* Check write access via password ACLs. */
         /* Check it only if engine is open already. */
-        if (gbl_uses_password && !clnt->current_user.bypass_auth && (thd->clnt->in_sqlite_init == 0)) {
+        if (gbl_uses_password && clnt->current_user.auth_bypass == AUTH_BYPASS_NONE &&
+            (thd->clnt->in_sqlite_init == 0)) {
             rc = bdb_check_user_tbl_access(pCur->db->dbenv->bdb_env, thd->clnt->current_user.name, pCur->db->tablename,
                                            ACCESS_WRITE, &bdberr);
             if (rc != 0) {
@@ -405,7 +406,7 @@ int access_control_check_sql_read(struct BtCursor *pCur, struct sql_thread *thd,
     /* Check read access if its not user schema. */
     /* Check it only if engine is open already. */
     if (gbl_uses_externalauth && (thd->clnt->in_sqlite_init == 0) && externalComdb2AuthenticateUserRead &&
-        !(clnt->admin && gbl_admin_bypass_externalauth) && !clnt->current_user.bypass_auth /* not analyze */) {
+        !(clnt->admin && gbl_admin_bypass_externalauth) && clnt->current_user.auth_bypass == AUTH_BYPASS_NONE) {
         if ((authdata = get_authdata(clnt)) != NULL)
             clnt->authdata = authdata;
         char client_info[1024];
@@ -423,7 +424,8 @@ int access_control_check_sql_read(struct BtCursor *pCur, struct sql_thread *thd,
         }
     }
     if ((gbl_passwords_with_externalauth && !clnt->admin) || !gbl_uses_externalauth) {
-        if (gbl_uses_password && !clnt->current_user.bypass_auth && table_name && thd->clnt->in_sqlite_init == 0) {
+        if (gbl_uses_password && clnt->current_user.auth_bypass == AUTH_BYPASS_NONE && table_name &&
+            thd->clnt->in_sqlite_init == 0) {
             rc = bdb_check_user_tbl_access(thedb->bdb_env, thd->clnt->current_user.name, (char *)table_name,
                                            ACCESS_READ, &bdberr);
             if (rc != 0) {
