@@ -28,3 +28,8 @@ setattr REP_PROCESSORS 0
 # The fdb watchdog pings the coordinator, which unsetup stops first; a ping
 # still retrying it stalls the shard's clean exit past exitalarmsec
 fdb_watchdog_sec 0
+
+# Several cases wait for or count INFO and DEBUG log lines, which the default
+# log level filters out.  Do not rely on tests/setup adding this, it is skipped
+# when SKIPDEBUG is set.
+logmsg level debug
