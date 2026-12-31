@@ -37,6 +37,8 @@ set -x
 #     coordinator still waits for votes aborts, rather than count as a yes vote
 # 38. A participant killed after it may vote but before it prepares, and
 #     restarted while the coordinator still waits for votes, aborts too
+# 54. A participant that rolls back a prepared drop still reads the blob an
+#     index of the table reads when a cascade forms that index's keys
 ################################################################################
 
 # Validate required environment variables
@@ -762,6 +764,77 @@ function test_coordinator_decides_abort
     [[ -f $stopfile ]] && return
 
     echo "test_coordinator_decides_abort PASSED"
+}
+
+########################################
+# TEST 54: A rolled back drop keeps the blob reads of its indexes
+# t's expression index reads the vutf8 blob j, so a cascade into t loads the old
+# blob to form the key it deletes.  A participant that prepared the drop rebuilds
+# its schema while t is still undecided; after the rollback a cascade into t
+# must still find its keys.
+########################################
+function test_aborted_drop_keeps_blob_index
+{
+    echo "=== TEST: test_aborted_drop_keeps_blob_index ==="
+
+    setup_testcase
+    [[ -f $stopfile ]] && return
+
+    local pairs=("$DBNAME|$CDB2_OPTIONS" "$SECONDARY_DBNAME|$SECONDARY_CDB2_OPTIONS"
+                 "$TERTIARY_DBNAME|$TERTIARY_CDB2_OPTIONS" "$QUATERNARY_DBNAME|$QUATERNARY_CDB2_OPTIONS")
+    local pair db opts i=0 n
+    for pair in "${pairs[@]}"; do
+        IFS='|' read -r db opts <<< "$pair"
+        $CDB2SQL_EXE $opts $db default "drop table if exists bp"
+        if ! $CDB2SQL_EXE $opts $db default "create table bp(id int primary key)"; then
+            fail_exit "test_aborted_drop_keeps_blob_index: could not create bp on $db"
+            return
+        fi
+    done
+    if ! $P_SQL "create table t(a int unique, b int, j vutf8(4), index (cast(json_extract(j, '\$.x') as int)),
+                 foreign key (b) references bp(id) on delete cascade) partitioned by columns(a) on (${shards})"; then
+        fail_exit "test_aborted_drop_keeps_blob_index: could not create t"
+        return
+    fi
+    verify_table t
+    [[ -f $stopfile ]] && return
+
+    set_tunable $QUATERNARY_DBNAME "$QUATERNARY_CDB2_OPTIONS" debug_remote_2pc_fault fail_prepare
+    $C_SQL "drop table t"
+    local rc=$?
+    set_tunable $QUATERNARY_DBNAME "$QUATERNARY_CDB2_OPTIONS" debug_remote_2pc_fault off
+    if (( rc == 0 )); then
+        fail_exit "test_aborted_drop_keeps_blob_index: drop should have failed"
+        return
+    fi
+    verify_ddl_outcome drop 0
+    [[ -f $stopfile ]] && return
+
+    for pair in "${pairs[@]}"; do
+        IFS='|' read -r db opts <<< "$pair"
+        i=$((i + 1))
+        $CDB2SQL_EXE $opts $db default "insert into bp values(1)"
+        $CDB2SQL_EXE $opts $db default "insert into t(a, b, j) values($i, 1, '{\"x\": $i, \"pad\": \"longer than the inline part\"}')"
+        if ! $CDB2SQL_EXE $opts $db default "delete from bp where id = 1"; then
+            fail_exit "test_aborted_drop_keeps_blob_index: cascade into t failed on $db"
+            return
+        fi
+        n=$($CDB2SQL_EXE --tabs $opts $db default "select count(*) from t")
+        if [[ "$n" != "0" ]]; then
+            fail_exit "test_aborted_drop_keeps_blob_index: cascade left $n rows in t on $db"
+            return
+        fi
+    done
+
+    $P_SQL "drop table t"
+    verify_table_gone t
+    [[ -f $stopfile ]] && return
+    for pair in "${pairs[@]}"; do
+        IFS='|' read -r db opts <<< "$pair"
+        $CDB2SQL_EXE $opts $db default "drop table bp"
+    done
+
+    echo "test_aborted_drop_keeps_blob_index PASSED"
 }
 
 ########################################
@@ -3520,7 +3593,7 @@ echo "========================================="
 echo "Running 2pc outcome tests"
 echo "========================================="
 
-for testcase in test_coordinator_decides_abort test_replicant_hides_prepare test_ddl_timeout \
+for testcase in test_coordinator_decides_abort test_aborted_drop_keeps_blob_index test_replicant_hides_prepare test_ddl_timeout \
                 test_ddl_deadlock_timeout test_participant_resume_aborts test_participant_prepared_restart \
                 test_participant_prepared_restart_abort \
                 test_coordinator_resume_aborts test_participant_gives_up_then_commits \

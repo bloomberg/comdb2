@@ -165,6 +165,8 @@ void create_sqlite_master()
 
     sqlmaster = new_arr;
     sqlmaster_nentries = local_nentries;
+
+    set_ix_blob_for_db();
 }
 
 inline static void fill_mem_str(Mem *m, char *str)
@@ -397,25 +399,26 @@ const char *get_sqlite_entry_tblname(struct sql_thread *thd, int n)
 int get_copy_rootpages_custom(struct sql_thread *thd, master_entry_t *ents,
                               int nents)
 {
-    int i;
-    if (thd->rootpages)
-        destroy_sqlite_master(thd->rootpages, thd->rootpage_nentries);
+    destroy_sqlite_master(thd->rootpages, thd->rootpage_nentries);
+    thd->rootpages = NULL;
+    thd->rootpage_nentries = 0;
 
-    thd->rootpages = calloc(nents, sizeof(master_entry_t));
-    if (!thd->rootpages)
+    master_entry_t *copy = calloc(nents, sizeof(master_entry_t));
+    if (!copy)
         return -1;
-    memcpy(thd->rootpages, ents, nents * sizeof(master_entry_t));
-    for (i = 0; i < nents; i++) {
-        thd->rootpages[i].tblname = strdup(ents[i].tblname);
-        if (!thd->rootpages[i].tblname)
+    for (int i = 0; i < nents; i++) {
+        copy[i] = ents[i];
+        copy[i].tblname = strdup(ents[i].tblname);
+        copy[i].isstrdup = 1;
+        copy[i].entry = malloc(ents[i].entry_size);
+        if (!copy[i].tblname || !copy[i].entry) {
+            /* free only the copies made so far, never the caller's strings */
+            destroy_sqlite_master(copy, i + 1);
             return -1;
-        thd->rootpages[i].isstrdup = 1;
-        thd->rootpages[i].entry = malloc(thd->rootpages[i].entry_size);
-        if (!thd->rootpages[i].entry)
-            return -1;
-        memcpy(thd->rootpages[i].entry, ents[i].entry,
-               thd->rootpages[i].entry_size);
+        }
+        memcpy(copy[i].entry, ents[i].entry, ents[i].entry_size);
     }
+    thd->rootpages = copy;
     thd->rootpage_nentries = nents;
 
     return 0;
