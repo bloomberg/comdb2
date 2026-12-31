@@ -9,6 +9,16 @@ set -e
 mach=`cdb2sql --tabs ${CDB2_OPTIONS} $dbnm default 'select comdb2_host()'`
 echo "target machine is $mach"
 
+# A user procedure, not a sys one: a sys procedure's Lua VM is closed when it
+# returns, so it would leave no per-connection LUA allocator to count below.
+cdb2sql -s --host $mach ${CDB2_OPTIONS} $dbnm default - >/dev/null <<'EOF'
+create procedure keepvm version 'v1' {
+local function main()
+end
+}$$
+put default procedure keepvm 'v1'
+EOF
+
 for i in `seq 1 8`; do
   cdb2sql -s --host $mach ${CDB2_OPTIONS} -f stmts.sql $dbnm default >/dev/null &
 done
@@ -42,8 +52,6 @@ fi
 
 sqlengcnt=`cdb2sql --tabs --host $mach ${CDB2_OPTIONS} $dbnm default 'SELECT COUNT(*) FROM comdb2_memstats WHERE name="LUA"'`
 echo "# LUA allocators: $sqlengcnt"
-# There used to be 9 here as we used sys.cmd.send("memstat") which counted as 1 more LUA allocator.
-# With the new system table we do not need the extra allocator.
 if [[ $sqlengcnt -lt 8 ]]; then
   echo "Expecting >= 8 (8 open connections) LUA allocators."
   echo "Failed."

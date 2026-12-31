@@ -901,10 +901,8 @@ char* find_syssp(const char *s, char **override) {
  * expose these functions for SPs in the _SP.sys namespace). Use raw writes to 
  * avoid triggering the metatable methods that block it. */
 void init_sys_funcs(Lua L) {
-    lua_getglobal(L, "_G");
-    lua_pushstring(L, "sys");
+    lua_pushliteral(L, "sys");
     lua_newtable(L);
     luaL_openlib(L, NULL, sys_funcs, 0);
-    lua_rawset(L, -3);
-    lua_pop(L, 1);
+    lua_rawset(L, LUA_GLOBALSINDEX);
 }

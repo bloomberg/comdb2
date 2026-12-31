@@ -1,0 +1,15 @@
+set user user
+set password password
+create procedure "sys.physrep.reset_nodes" version 'v1' {
+local function main()
+    local s, rc = db:exec('select "sys.physrep.reset_nodes"(1)')
+    if s then s:fetch() end
+    return 0
+end
+}
+$$
+create lua scalar function "sys.physrep.reset_nodes"
+exec procedure sys.physrep.reset_nodes()
+drop lua scalar function "sys.physrep.reset_nodes"
+drop procedure "sys.physrep.reset_nodes" version 'v1'
+select 1

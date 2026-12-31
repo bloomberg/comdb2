@@ -1,2 +1,2 @@
-exec procedure sys.cmd.send("stat")
+exec procedure keepvm()
 select sleep(5)
