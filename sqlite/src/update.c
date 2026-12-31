@@ -809,6 +809,13 @@ void sqlite3Update(
       sqlite3VdbeAddOp2(v, OP_Rowid, iDataCur, regOldRowid);
       if( eOnePass==ONEPASS_OFF ){
         aRegIdx[nAllIdx] = ++pParse->nMem;
+#if defined(SQLITE_BUILDING_FOR_COMDB2)
+        /* Replica write hints: the scan's cursors are on the row it selects
+        ** for writing, so hint the row's index leaves now (P5 0: an UPDATE).
+        ** The cursors are closed before the pass that writes it. */
+        sqlite3VdbeAddOp3(v, OP_Comdb2RowHint, iDataCur, regOldRowid,
+                          comdb2WhereScanIdxCur(pWInfo)+1);
+#endif /* defined(SQLITE_BUILDING_FOR_COMDB2) */
         sqlite3VdbeAddOp3(v, OP_Insert, iEph, regRowSet, regOldRowid);
       }else{
         if( ALWAYS(addrOpen) ) sqlite3VdbeChangeToNoop(v, addrOpen);

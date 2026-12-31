@@ -608,6 +608,13 @@ void sqlite3DeleteFrom(
       }else{
         /* Add the rowid of the row to be deleted to the RowSet */
         nKey = 1;  /* OP_DeferredSeek always uses a single rowid */
+#if defined(SQLITE_BUILDING_FOR_COMDB2)
+        /* Replica write hints: hint the row's index and blob leaves while the
+        ** scan's cursors are on it (P5 1: a DELETE); see update.c */
+        sqlite3VdbeAddOp3(v, OP_Comdb2RowHint, iTabCur, iKey,
+                          comdb2WhereScanIdxCur(pWInfo)+1);
+        sqlite3VdbeChangeP5(v, 1);
+#endif /* defined(SQLITE_BUILDING_FOR_COMDB2) */
         sqlite3VdbeAddOp2(v, OP_RowSetAdd, iRowSet, iKey);
       }
       sqlite3WhereEnd(pWInfo);

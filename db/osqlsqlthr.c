@@ -60,6 +60,107 @@
 extern int gbl_partial_indexes;
 extern int gbl_expressions_indexes;
 extern int gbl_reorder_socksql_no_deadlock;
+void bdb_send_write_hints(bdb_state_type *bdb_state, int send);
+void bdb_rwh_begin(bdb_state_type *bdb_state, int on);
+void bdb_rwh_mark_row(bdb_state_type *bdb_state, bdb_cursor_ifn_t *cur, unsigned long long genid);
+extern int gbl_rep_write_hints;
+extern __thread int rwh_recording;
+
+/* The cursor that read the row written through pCur: pCur, or the table cursor of an index cursor */
+static bdb_cursor_ifn_t *rwh_dta_cursor(struct BtCursor *pCur)
+{
+    struct BtCursor *c = pCur->ixnum == -1 ? pCur : pCur->pCursorHintTableCursor;
+    return c ? c->bdbcur : NULL;
+}
+
+void bdb_rwh_mark_blobs(bdb_state_type *bdb_state, unsigned long long genid, unsigned int mask);
+void bdb_rwh_mark_ix_row(bdb_cursor_ifn_t *ixcur, unsigned long long genid);
+
+/* Whether upd_record (db/record.c) surely skips the old value of a blob an update leaves unchanged: inplace blobs and
+ * their optimization on (read-only settings, assumed the same as the master's), and an inplace update that keeps the
+ * genid (table with inplace updates); no check constraint or blob index, which read it.  It reads it anyway during a
+ * live schema change or for a trigger on a blob field, which a replica does not know. */
+static int rwh_master_skips_unchanged_blob(struct dbtable *db)
+{
+    return gbl_inplace_blobs && gbl_inplace_blob_optimization && bdb_have_ipu(db->handle) &&
+           db->n_check_constraints == 0 && !db->ix_blob && !db->schema->ix_blob;
+}
+
+/* The blobs in which (bit n: blob n) that updCols marks unchanged by an osql update */
+static unsigned int osql_unchanged_blobs(struct dbtable *db, int *updCols, unsigned int which)
+{
+    unsigned int mask = 0;
+    int i, idx;
+
+    for (i = 0; i < db->schema->numblobs; i++) {
+        if (!(which & (1U << i)))
+            continue;
+        idx = get_schema_blob_field_idx(db, ".ONDISK", i);
+        if (idx >= 0 && idx < updCols[0] && updCols[idx + 1] == -1)
+            mask |= 1U << i;
+    }
+    return mask;
+}
+
+/* Replica write hints for an osql delete of the row pCur is on: its data page, every blob (a delete deletes them
+ * all), and the index leaf if pCur is an index cursor (one-pass DELETE) */
+static void rwh_mark_del(struct BtCursor *pCur)
+{
+    bdb_rwh_mark_row(pCur->db->handle, rwh_dta_cursor(pCur), pCur->genid);
+    if (pCur->db->numblobs > 0)
+        bdb_rwh_mark_blobs(pCur->db->handle, pCur->genid, ~0U);
+    if (pCur->ixnum != -1)
+        bdb_rwh_mark_ix_row(pCur->bdbcur, pCur->genid);
+}
+
+/* Replica write hints for an osql update of the row pCur is on: its data page and the old blobs the master reads,
+ * those the update changes, and those it leaves unchanged (unchanged: from updCols) unless the master skips them
+ * (skip_unchanged) */
+static void rwh_mark_upd(struct BtCursor *pCur, int skip_unchanged, unsigned int unchanged)
+{
+    bdb_rwh_mark_row(pCur->db->handle, rwh_dta_cursor(pCur), pCur->genid);
+    if (pCur->db->numblobs > 0)
+        bdb_rwh_mark_blobs(pCur->db->handle, pCur->genid, skip_unchanged ? ~unchanged : ~0U);
+}
+
+/* Outside socksql (read committed, snapshot, serializable; an autocommit upsert runs read committed) a write is
+ * saved in the shadow tables and shipped at commit (db/osqlshadtbl.c), after the statement: hint its pages when it
+ * is saved, while pCur is still on the row.  The statement sends them when it ends (sqlite_done), before the commit
+ * ships the rows; a commit before that (osql_sock_commit) sends them first. */
+static void rwh_mark_saved_del(struct BtCursor *pCur, osqlstate_t *osql)
+{
+    if (!rwh_recording)
+        return;
+    rwh_mark_del(pCur);
+    osql->rwh_wrote = 1;
+}
+
+static void rwh_mark_saved_upd(struct BtCursor *pCur, osqlstate_t *osql, int *updCols)
+{
+    int skip;
+
+    if (!rwh_recording)
+        return;
+    skip = updCols && rwh_master_skips_unchanged_blob(pCur->db);
+    rwh_mark_upd(pCur, skip, skip ? osql_unchanged_blobs(pCur->db, updCols, ~0U) : 0);
+    osql->rwh_wrote = 1;
+}
+
+/* Replica write hints: at the end of a statement (sqlite_done, lua_end_step), or before a commit ships, send the pages
+ * the statement recorded if it shipped an osql write (osql.rwh_wrote), and forget them */
+void osql_send_write_hints(struct sqlclntstate *clnt)
+{
+    bdb_send_write_hints(thedb->bdb_env, clnt->osql.rwh_wrote);
+    clnt->osql.rwh_wrote = 0;
+}
+
+/* Replica write hints: forget the recorded pages without sending them, at the start of a statement (stmt), which
+ * records its own if rep_write_hints is on and it can write, and on abort (stmt NULL), which records nothing more */
+void osql_reset_write_hints(struct sqlclntstate *clnt, sqlite3_stmt *stmt)
+{
+    bdb_rwh_begin(thedb->bdb_env, gbl_rep_write_hints && stmt != NULL && !sqlite3_stmt_readonly(stmt));
+    clnt->osql.rwh_wrote = 0;
+}
 
 int gbl_allow_bplog_restarts = 600;
 int gbl_not_durable_retries = 100;
@@ -73,9 +174,8 @@ static int osql_send_delidx_logic(struct BtCursor *pCur,
                                   struct sqlclntstate *clnt, int nettype);
 static int osql_send_insidx_logic(struct BtCursor *pCur,
                                   struct sqlclntstate *clnt, int nettype);
-static int osql_send_qblobs_logic(struct BtCursor *pCur, osqlstate_t *osql,
-                                  int *updCols, blob_buffer_t *blobs,
-                                  int nettype);
+static int osql_send_qblobs_logic(struct BtCursor *pCur, osqlstate_t *osql, unsigned int unused_blobs,
+                                  blob_buffer_t *blobs, int nettype);
 static int osql_send_recordgenid_logic(struct BtCursor *pCur,
                                        struct sql_thread *thd,
                                        unsigned long long genid, int nettype);
@@ -469,6 +569,9 @@ static int osql_send_del_logic(struct BtCursor *pCur, struct sql_thread *thd)
             return rc;
         }
     }
+    if (rwh_recording)
+        rwh_mark_del(pCur);
+    osql->rwh_wrote = 1;
     osql->replicant_numops++;
     DEBUG_PRINT_NUMOPS();
 
@@ -514,7 +617,10 @@ int osql_delrec(struct BtCursor *pCur, struct sql_thread *thd)
             return rc;
     }
 
-    return osql_save_delrec(pCur, thd);
+    rc = osql_save_delrec(pCur, thd);
+    if (rc == SQLITE_OK && clnt->dbtran.mode != TRANLEVEL_SOSQL)
+        rwh_mark_saved_del(pCur, &clnt->osql);
+    return rc;
 }
 
 /**
@@ -581,7 +687,7 @@ static int osql_send_ins_logic(struct BtCursor *pCur, struct sql_thread *thd,
         }
     }
 
-    rc = osql_send_qblobs_logic(pCur, osql, NULL, blobs, NET_OSQL_SOCK_RPL);
+    rc = osql_send_qblobs_logic(pCur, osql, 0, blobs, NET_OSQL_SOCK_RPL);
     if (rc != SQLITE_OK) {
         logmsg(LOGMSG_ERROR, "%s:%d %s - failed to send socksql row rc=%d\n",
                __FILE__, __LINE__, __func__, rc);
@@ -602,6 +708,7 @@ static int osql_send_ins_logic(struct BtCursor *pCur, struct sql_thread *thd,
             return rc;
         }
     }
+    /* an insert hints no page: the master chooses where the row goes */
     osql->replicant_numops++;
     DEBUG_PRINT_NUMOPS();
     return SQLITE_OK;
@@ -733,7 +840,20 @@ static int osql_send_upd_logic(struct BtCursor *pCur, struct sql_thread *thd,
         }
     }
 
-    rc = osql_send_qblobs_logic(pCur, osql, updCols, blobs, NET_OSQL_SOCK_RPL);
+    /* The blobs updCols marks unchanged, looked up once for both their users: blob filler tokens
+     * (osql_blob_optimization) for those sent, and the write hints, which skip them if the master does */
+    int rwh_skip_unchanged = rwh_recording && updCols && rwh_master_skips_unchanged_blob(pCur->db);
+    unsigned int need = rwh_skip_unchanged ? ~0U : 0, unchanged = 0;
+    if (updCols && gbl_osql_blob_optimization) {
+        for (int i = 0; i < pCur->db->schema->numblobs; i++) {
+            if (blobs[i].exists && blobs[i].length > 0)
+                need |= 1U << i;
+        }
+    }
+    if (need)
+        unchanged = osql_unchanged_blobs(pCur->db, updCols, need);
+
+    rc = osql_send_qblobs_logic(pCur, osql, gbl_osql_blob_optimization ? unchanged : 0, blobs, NET_OSQL_SOCK_RPL);
     if (rc != SQLITE_OK) {
         logmsg(LOGMSG_ERROR, "%s:%d %s - failed to send socksql row rc=%d\n",
                __FILE__, __LINE__, __func__, rc);
@@ -771,6 +891,9 @@ static int osql_send_upd_logic(struct BtCursor *pCur, struct sql_thread *thd,
         }
     }
 
+    if (rwh_recording)
+        rwh_mark_upd(pCur, rwh_skip_unchanged, unchanged);
+    osql->rwh_wrote = 1;
     osql->replicant_numops++;
     DEBUG_PRINT_NUMOPS();
     return SQLITE_OK;
@@ -832,7 +955,10 @@ int osql_updrec(struct BtCursor *pCur, struct sql_thread *thd, char *pData,
     if (rc != SQLITE_OK)
         return rc;
 
-    return osql_save_updrec(pCur, thd, pData, nData, flags);
+    rc = osql_save_updrec(pCur, thd, pData, nData, flags);
+    if (rc == SQLITE_OK && clnt->dbtran.mode != TRANLEVEL_SOSQL)
+        rwh_mark_saved_upd(pCur, &clnt->osql, updCols);
+    return rc;
 }
 
 /**
@@ -1099,6 +1225,10 @@ int osql_sock_retry_dispatch(struct sqlclntstate *clnt)
 extern int gbl_is_physical_replicant;
 int osql_sock_commit(struct sqlclntstate *clnt, int type, enum trans_clntcomm sideeffects)
 {
+    int rwh_rec = rwh_recording;
+    osql_send_write_hints(clnt); /* before the commit ships */
+    if (sideeffects == TRANS_CLNTCOMM_CHUNK)
+        rwh_recording = rwh_rec; /* a chunk commit: the statement goes on, record its next chunks */
     osqlstate_t *osql = &clnt->osql;
     int rc = 0, rc2;
     int rcout = 0;
@@ -1451,6 +1581,7 @@ done:
  */
 int osql_sock_abort(struct sqlclntstate *clnt, int type)
 {
+    osql_reset_write_hints(clnt, NULL); /* nothing to hint for an aborted transaction */
     int rcout = 0;
     int rc = 0;
     int bdberr = 0;
@@ -1697,9 +1828,8 @@ static int osql_send_delidx_logic(struct BtCursor *pCur,
     return rc;
 }
 
-static int osql_send_qblobs_logic(struct BtCursor *pCur, osqlstate_t *osql,
-                                  int *updCols, blob_buffer_t *blobs,
-                                  int nettype)
+static int osql_send_qblobs_logic(struct BtCursor *pCur, osqlstate_t *osql, unsigned int unused_blobs,
+                                  blob_buffer_t *blobs, int nettype)
 {
     int rc = 0;
 
@@ -1713,24 +1843,18 @@ static int osql_send_qblobs_logic(struct BtCursor *pCur, osqlstate_t *osql,
         if (!blobs[i].exists)
             continue;
 
-        /* Send length of -2 if this isn't being used in this update. */
-        if (updCols && gbl_osql_blob_optimization && blobs[i].length > 0) {
-            int idx =
-                get_schema_blob_field_idx(pCur->db, ".ONDISK", i);
-            /* AZ: is pCur->db->schema not set to ondisk so we can instead call
-             * get_schema_blob_field_idx_sc(pCur->db,i); ?? */
-            int ncols = updCols[0];
-            if (idx >= 0 && idx < ncols && -1 == updCols[idx + 1]) {
-                /* Put a token on the network if this isn't going to be used */
-                rc = osql_send_qblob(osql->target_host, osql->rqid, osql->uuid, i,
-                                     pCur->genid, nettype, NULL, OSQL_BLOB_FILLER_LENGTH);
-                if (rc)
-                    break; /* break out from while loop so we can return rc */
-                osql->replicant_numops++;
-                DEBUG_PRINT_NUMOPS();
+        /* Send length of -2 if this isn't being used in this update
+         * (unused_blobs: osql_blob_optimization, see osql_send_upd_logic). */
+        if ((unused_blobs & (1U << i)) && blobs[i].length > 0) {
+            /* Put a token on the network if this isn't going to be used */
+            rc = osql_send_qblob(osql->target_host, osql->rqid, osql->uuid, i, pCur->genid, nettype, NULL,
+                                 OSQL_BLOB_FILLER_LENGTH);
+            if (rc)
+                break; /* break out from while loop so we can return rc */
+            osql->replicant_numops++;
+            DEBUG_PRINT_NUMOPS();
 
-                continue;
-            }
+            continue;
         }
 
         (void)odhfy_blob_buffer(pCur->db, blobs + i, i);
