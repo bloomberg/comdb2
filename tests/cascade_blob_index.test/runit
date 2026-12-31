@@ -125,13 +125,17 @@ do_verify c2
 do_verify c3
 
 # Before any schema change parses again, make the restarted node master: it knows only what its startup parse
-# found.  No index of these tables reads a blob, so cascades into them must not read old blobs
+# found.  No index of these tables reads a blob, so cascades into them must not read old blobs.  Ties in an
+# election are broken at random, so raise the restarted node's election priority until it is master
+bias() { [[ -z "$CLUSTER" ]] || cdb2sql ${CDB2_OPTIONS} --host $master $dbnm "put tunable elect_priority_bias $1" > /dev/null || failexit "set elect_priority_bias $1"; }
+bias 100
 for i in 1 2 3 4 5 6; do
     m=$(get_master)
     [[ -z "$CLUSTER" || "$m" == "$master" ]] && break
     downgrade_master 120 > /dev/null || failexit "downgrade $m"
 done
 [[ -z "$CLUSTER" || "$m" == "$master" ]] || failexit "could not make the restarted node $master master, it is $m"
+bias 0
 m=${m:-$master}
 msql() { cdb2sql --tabs ${CDB2_OPTIONS} --host $m $dbnm "$1"; }
 if [[ -n "$CLUSTER" ]]; then mlog=${TESTDIR}/logs/${dbnm}.${m}.db; else mlog=${TESTDIR}/logs/${dbnm}.db; fi
