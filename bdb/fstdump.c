@@ -1000,12 +1000,12 @@ struct dtadump *bdb_dtadump_start(bdb_state_type *bdb_state, int *bdberr,
 }
 
 /* returns 0 on record found, 1 on end of records, -1 on error */
-int bdb_dtadump_next(bdb_state_type *bdb_state, struct dtadump *dump,
-                     void **dta, int *len, int *rrn, unsigned long long *genid,
-                     uint8_t *ver, int *bdberr)
+int bdb_dtadump_next(bdb_state_type *bdb_state, struct dtadump *dump, void **dta, int *len, int *rrn,
+                     unsigned long long *genid, uint8_t *ver, uint32_t *insert_secs, uint32_t *update_secs, int *bdberr)
 {
     int rc = 0;
     *bdberr = 0;
+    *insert_secs = *update_secs = 0;
 
     size_t retklen;
     size_t retdlen;
@@ -1098,6 +1098,8 @@ int bdb_dtadump_next(bdb_state_type *bdb_state, struct dtadump *dump,
             *dta = odh.recptr;
             *len = odh.length;
             *ver = odh.csc2vers;
+            *insert_secs = odh.insert_secs;
+            *update_secs = odh.update_secs;
 
             /* warning: comparison is always true due to limited range of data
             *type

@@ -20,6 +20,9 @@
 #define COMDB2_MAX_RECORD_SIZE 16384
 #define LONG_REQMS 2000
 #define MAXBLOBLENGTH ((1 << 28) - 1)   /* (1 << ODH_LENGTH_BITS) - 1 */
+/* odh2 cap: 1GB, below SQLite's 1GiB-1 SQLITE_MAX_LENGTH so a row with a full-size blob still
+ * fits one SQLite record (sorts, subqueries) and passes fdb's row-length check */
+#define MAXBLOBLENGTH2 1000000000
 #define MAXBLOBS 15                     /* Should be bdb's MAXDTAFILES - 1 */
 #define MAXCOLNAME 99                   /* not incl. \0 */
 #define MAXCOLUMNS 1024

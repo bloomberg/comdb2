@@ -614,6 +614,12 @@ static enum comdb2_import_op bulk_import_data_load(const char *table_name,
         rc = COMDB2_IMPORT_TMPDB_RC_NO_ODH_OPTION;
         goto err;
     }
+    if (get_db_odh2_tran(db, &p_data->odh2, tran) && gbl_import_mode) {
+        __import_logmsg(LOGMSG_ERROR, "Failed to get odh2 option for table %s\n", table_name);
+        rc = COMDB2_IMPORT_TMPDB_RC_NO_ODH_OPTION;
+        goto err;
+    }
+    p_data->has_odh2 = 1;
 
     p_data->n_data_files = p_data->dtastripe;
     p_data->data_files = malloc(sizeof(char *) * p_data->n_data_files);
@@ -1161,6 +1167,8 @@ static enum comdb2_import_op bulkimport_switch_files(struct schema_change_type *
     put_db_inplace_updates(db, tran, p_foreign_data->ipu);
     put_db_instant_schema_change(db, tran, p_foreign_data->isc);
     put_db_datacopy_odh(db, tran, p_foreign_data->dc_odh);
+    /* The imported records keep the source's header format */
+    put_db_odh2(db, tran, p_foreign_data->has_odh2 ? p_foreign_data->odh2 : 0);
     for (i = 1; i <= p_foreign_data->n_csc2; ++i) {
         put_csc2_file(db->tablename, tran, i, p_foreign_data->csc2[i - 1]);
     }

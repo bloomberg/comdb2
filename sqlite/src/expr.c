@@ -2197,7 +2197,12 @@ int sqlite3ExprCanBeNull(const Expr *p){
     case TK_COLUMN:
       return ExprHasProperty(p, EP_CanBeNull) ||
              p->y.pTab==0 ||  /* Reference to column of index on expression */
-             (p->iColumn>=0 && p->y.pTab->aCol[p->iColumn].notNull==0);
+             (p->iColumn>=0 && p->y.pTab->aCol[p->iColumn].notNull==0)
+#if defined(SQLITE_BUILDING_FOR_COMDB2)
+             /* comdb2 timestamp pseudo-columns (-3..-5) are NULL on synthetic rows */
+             || p->iColumn<=-3
+#endif
+             ;
     default:
       return 1;
   }
@@ -2267,12 +2272,27 @@ int sqlite3IsComdb2RowTimestamp(Table *pTab, const char *z){
     if (IsVirtual(pTab))
         return 0;
 #endif
-  if (comdb2genidcontainstime()){
-      return 
-          (sqlite3StrICmp(z, "COMDB2_ROW_TIMESTAMP") == 0 ||
-           sqlite3StrICmp(z, "COMDB2_ROWTIMESTAMP") == 0);
-  }
-  return 0;
+  /* Not gated on comdb2genidcontainstime(): odh2 records carry the time in
+   * their header, odh1 ones in a time-based genid (NULL under genid48). */
+  return
+      (sqlite3StrICmp(z, "COMDB2_ROW_TIMESTAMP") == 0 ||
+       sqlite3StrICmp(z, "COMDB2_ROWTIMESTAMP") == 0);
+}
+
+int sqlite3IsComdb2InsertTimestamp(Table *pTab, const char *z){
+#ifndef SQLITE_OMIT_VIRTUALTABLE
+    if (IsVirtual(pTab))
+        return 0;
+#endif
+  return (sqlite3StrICmp(z, "COMDB2_INSERT_TIMESTAMP") == 0);
+}
+
+int sqlite3IsComdb2UpdateTimestamp(Table *pTab, const char *z){
+#ifndef SQLITE_OMIT_VIRTUALTABLE
+    if (IsVirtual(pTab))
+        return 0;
+#endif
+  return (sqlite3StrICmp(z, "COMDB2_UPDATE_TIMESTAMP") == 0);
 }
 #endif /* defined(SQLITE_BUILDING_FOR_COMDB2) */
 
@@ -2493,7 +2513,12 @@ int sqlite3FindInIndex(
     sqlite3TableLock(pParse, iDb, pTab->tnum, 0, pTab->zName);
 
     assert(v);  /* sqlite3GetVdbe() has always been previously called */
+#if defined(SQLITE_BUILDING_FOR_COMDB2)
+    /* Only the real rowid can be seeked; comdb2 pseudo-columns are negative too */
+    if( nExpr==1 && pEList->a[0].pExpr->iColumn==XN_ROWID ){
+#else
     if( nExpr==1 && pEList->a[0].pExpr->iColumn<0 ){
+#endif
       /* The "x IN (SELECT rowid FROM table)" case */
       int iAddr = sqlite3VdbeAddOp0(v, OP_Once);
       VdbeCoverage(v);
@@ -2515,6 +2540,11 @@ int sqlite3FindInIndex(
       for(i=0; i<nExpr && affinity_ok; i++){
         Expr *pLhs = sqlite3VectorFieldSubexpr(pX->pLeft, i);
         int iCol = pEList->a[i].pExpr->iColumn;
+#if defined(SQLITE_BUILDING_FOR_COMDB2)
+        /* comdb2 pseudo-columns (comdb2_rowid, timestamps) aren't in any index, and their negative
+        ** numbers would match XN_EXPR (-2) index columns: use an ephemeral table instead */
+        if( iCol<0 ){ affinity_ok = 0; break; }
+#endif /* defined(SQLITE_BUILDING_FOR_COMDB2) */
         char idxaff = sqlite3TableColumnAffinity(pTab,iCol); /* RHS table */
         char cmpaff = sqlite3CompareAffinity(pLhs, idxaff);
         testcase( cmpaff==SQLITE_AFF_BLOB );
@@ -3421,6 +3451,10 @@ void sqlite3ExprCodeGetColumnOfTable(
       sqlite3VdbeAddOp3(v, OP_Rowid, iTabCur, regOut, 1);
     }else if( iCol == -3 ){
       sqlite3VdbeAddOp3(v, OP_Rowid, iTabCur, regOut, 2);
+    }else if( iCol == -4 ){
+      sqlite3VdbeAddOp3(v, OP_Rowid, iTabCur, regOut, 3); /* comdb2_insert_timestamp */
+    }else if( iCol == -5 ){
+      sqlite3VdbeAddOp3(v, OP_Rowid, iTabCur, regOut, 4); /* comdb2_update_timestamp */
     }else{
       sqlite3VdbeAddOp2(v, OP_Rowid, iTabCur, regOut);
     }
@@ -6472,8 +6506,14 @@ default_prec:
         return NULL;
 
       assert(pExpr->y.pTab &&
-        (pExpr->iColumn >= -3 && pExpr->y.pTab->nCol > pExpr->iColumn));
+        (pExpr->iColumn >= -5 && pExpr->y.pTab->nCol > pExpr->iColumn));
       switch(pExpr->iColumn) {
+      case -5:
+        name = "comdb2_update_timestamp";
+        break;
+      case -4:
+        name = "comdb2_insert_timestamp";
+        break;
       case -3:
         name = "comdb2_rowtimestamp";
         break;

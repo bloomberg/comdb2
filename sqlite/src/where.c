@@ -51,6 +51,14 @@ int comdb2_shard_table_constraints(Parse *pParse,
         const char *zName, const char *zDatabase, Expr **pWhere);
 int is_comdb2_index_unique(const char *tbl, char *idx);
 int comdb2_get_planner_effort();
+int comdb2_table_may_have_odh2(const char *zTab);
+
+/* True if reading pSrc through an index also costs a data-record read per row:
+** the query reads an odh2 timestamp, which is only in the data record. */
+static int comdb2OdhTimeNeedsLookup(struct SrcList_item *pSrc){
+  return pSrc->fg.usesOdhTime && pSrc->pTab
+      && comdb2_table_may_have_odh2(pSrc->pTab->zName);
+}
 
 static char *comdb2IndexName(char *src, char *dest)
 {
@@ -549,7 +557,12 @@ static int isDistinctRedundant(
   */
   for(i=0; i<pDistinct->nExpr; i++){
     Expr *p = sqlite3ExprSkipCollate(pDistinct->a[i].pExpr);
+#if defined(SQLITE_BUILDING_FOR_COMDB2)
+    /* rowid and comdb2_rowid are unique; the timestamp pseudo-columns (-3..-5) are not */
+    if( p->op==TK_COLUMN && p->iTable==iBase && p->iColumn<0 && p->iColumn>=-2 ) return 1;
+#else
     if( p->op==TK_COLUMN && p->iTable==iBase && p->iColumn<0 ) return 1;
+#endif
   }
 
   /* Loop through all indices on the table, checking each to see if it makes
@@ -2743,7 +2756,11 @@ static int whereLoopAddBtreeIndex(
     ** visiting the rows in the main table.  */
     rCostIdx = pNew->nOut + 1 + (15*pProbe->szIdxRow)/pSrc->pTab->szTabRow;
     pNew->rRun = sqlite3LogEstAdd(rLogSize, rCostIdx);
-    if( (pNew->wsFlags & (WHERE_IDX_ONLY|WHERE_IPK))==0 ){
+    if( (pNew->wsFlags & (WHERE_IDX_ONLY|WHERE_IPK))==0
+#if defined(SQLITE_BUILDING_FOR_COMDB2)
+     || ( (pNew->wsFlags & WHERE_IPK)==0 && comdb2OdhTimeNeedsLookup(pSrc) )
+#endif /* defined(SQLITE_BUILDING_FOR_COMDB2) */
+    ){
       pNew->rRun = sqlite3LogEstAdd(pNew->rRun, pNew->nOut + 16);
     }
     ApplyCostMultiplier(pNew->rRun, pProbe->pTable->costMult);
@@ -2987,6 +3004,9 @@ static int whereLoopAddBtree(
    && HasRowid(pTab)         /* Not WITHOUT ROWID table. (FIXME: Why not?) */
    && !pSrc->fg.isCorrelated /* Not a correlated subquery */
    && !pSrc->fg.isRecursive  /* Not a recursive common table expression. */
+#if defined(SQLITE_BUILDING_FOR_COMDB2)
+   && !pSrc->fg.usesOdhTime  /* An auto-index can't carry the data record's odh2 times */
+#endif /* defined(SQLITE_BUILDING_FOR_COMDB2) */
   ){
     /* Generate auto-index WhereLoops */
     WhereTerm *pTerm;
@@ -3111,12 +3131,18 @@ static int whereLoopAddBtree(
         m = pSrc->colUsed & pProbe->colNotIdxed;
         pNew->wsFlags = (m==0) ? (WHERE_IDX_ONLY|WHERE_INDEXED) : WHERE_INDEXED;
       }
+#if defined(SQLITE_BUILDING_FOR_COMDB2)
+      /* Keep the index-only plan, but cost (and gate) it like a table lookup */
+      int needLookup = m!=0 || comdb2OdhTimeNeedsLookup(pSrc);
+#else
+      int needLookup = m!=0;
+#endif /* defined(SQLITE_BUILDING_FOR_COMDB2) */
 
       /* Full scan via index */
       if( b
        || !HasRowid(pTab)
        || pProbe->pPartIdxWhere!=0
-       || ( m==0
+       || ( !needLookup
          && pProbe->bUnordered==0
          && (pProbe->szIdxRow<pTab->szTabRow)
          && (pWInfo->wctrlFlags & WHERE_ONEPASS_DESIRED)==0
@@ -3130,7 +3156,7 @@ static int whereLoopAddBtree(
         ** between 1.1 and 3.0, depending on the relative sizes of the
         ** index and table rows. */
         pNew->rRun = rSize + 1 + (15*pProbe->szIdxRow)/pTab->szTabRow;
-        if( m!=0 ){
+        if( needLookup ){
           /* If this is a non-covering index scan, add in the cost of
           ** doing table lookups.  The cost will be 3x the number of
           ** lookups.  Take into account WHERE clause terms that can be

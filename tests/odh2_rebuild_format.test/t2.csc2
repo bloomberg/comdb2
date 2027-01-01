@@ -1,0 +1,9 @@
+schema {
+    int a
+    int c null=yes
+}
+
+keys {
+    "a" = a
+    dup "c" = c
+}

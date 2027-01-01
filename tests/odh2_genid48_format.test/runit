@@ -1,0 +1,45 @@
+#!/usr/bin/env bash
+# Under genid48 the odh2 header holds a row's only times: a rebuild to odh1 loses both, and going back
+# to odh2 can't recover them, though later updates record an update time again.
+bash -n "$0" || exit 1
+source ${TESTSROOTDIR}/tools/runit_common.sh
+
+dbname=$1
+[[ -z "$dbname" ]] && failexit "dbname missing"
+master=$(getmaster)
+[[ -z "$master" ]] && failexit "could not find master"
+
+sql() { cdb2sql --tabs ${CDB2_OPTIONS} $dbname default "$@" || failexit "failed: $*"; }
+put() { cdb2sql ${CDB2_OPTIONS} $dbname --host $master "put tunable init_with_odh2 $1" || failexit "put failed"; }
+count() { sql "select count(*) from t where $1"; }
+touchrows() { sleep 2; sql "update t set c = c + 1" > /dev/null; }
+
+sql "create table t { `cat t.csc2` }"
+sql "insert into t(a, c) select value, value from generate_series(1, 100)"
+touchrows
+assertres "$(count "comdb2_insert_timestamp < comdb2_update_timestamp")" "100" "odh2 rows have insert < update times"
+assertres "$(count "comdb2_rowtimestamp is null")" "0" "odh2 rows have a rowtimestamp under genid48"
+
+# Back to odh1: the genid has no time, so both times are gone.
+put 0
+sql "rebuild t"
+assertres "$(count "comdb2_insert_timestamp is null and comdb2_update_timestamp is null")" "100" \
+    "odh1 rows lost insert and update times"
+assertres "$(count "comdb2_rowtimestamp is null")" "100" "odh1 rows have no rowtimestamp under genid48"
+touchrows
+assertres "$(count "comdb2_update_timestamp is null")" "100" "odh1 updates record no time"
+do_verify t
+
+# Back to odh2: nothing to recover, but updates record an update time again.
+put 1
+sql "rebuild t"
+assertres "$(count "comdb2_insert_timestamp is null and comdb2_update_timestamp is null")" "100" \
+    "the upgrade can't recover lost times"
+touchrows
+assertres "$(count "comdb2_update_timestamp is not null and comdb2_insert_timestamp is null")" "100" \
+    "updates after the upgrade record an update time"
+do_verify t
+assertcnt t 100
+
+echo "passed"
+exit 0

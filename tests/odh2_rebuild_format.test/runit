@@ -1,0 +1,55 @@
+#!/usr/bin/env bash
+# A full rebuild converts every row to the current init_with_odh2 format; an alter keeping the data keeps it.
+# Under time-based genids a downgrade keeps the insert time (the genid's) and loses the update time.
+bash -n "$0" || exit 1
+source ${TESTSROOTDIR}/tools/runit_common.sh
+
+dbname=$1
+[[ -z "$dbname" ]] && failexit "dbname missing"
+master=$(getmaster)
+[[ -z "$master" ]] && failexit "could not find master"
+
+sql() { cdb2sql --tabs ${CDB2_OPTIONS} $dbname default "$@" || failexit "failed: $*"; }
+put() { cdb2sql ${CDB2_OPTIONS} $dbname --host $master "put tunable init_with_odh2 $1" || failexit "put failed"; }
+odh2rows() { sql "select count(*) from t where comdb2_insert_timestamp < comdb2_update_timestamp"; }
+touchrows() { sleep 2; sql "update t set c = c + 1" > /dev/null; }
+
+sql "create table t { `cat t.csc2` }"
+sql "insert into t(a, c) select value, value from generate_series(1, 100)"
+touchrows
+assertres "$(odh2rows)" "100" "updated odh2 rows show insert < update"
+
+# An index-only alter reuses the data file, so its rows stay odh2.
+put 0
+sql "alter table t { `cat t2.csc2` }"
+assertres "$(odh2rows)" "100" "alter keeping the data keeps odh2"
+touchrows
+assertres "$(odh2rows)" "100" "table kept writing odh2 after the alter"
+
+# A full rebuild downgrades every row, and later writes stay odh1.  Under time-based genids the
+# insert time survives (it's the genid's, as ipu updates keep the genid) but the update time is lost.
+inserts=$(sql "select a, comdb2_insert_timestamp from t order by a")
+rowtimes=$(sql "select a, comdb2_rowtimestamp from t order by a")
+sql "rebuild t"
+assertres "$(odh2rows)" "0" "rebuild downgraded every row to odh1"
+assertres "$(sql "select a, comdb2_insert_timestamp from t order by a")" "$inserts" "odh1 rows keep their insert time"
+assertres "$(sql "select a, comdb2_rowtimestamp from t order by a")" "$rowtimes" "odh1 rows keep their rowtimestamp"
+assertres "$(sql "select count(*) from t where comdb2_update_timestamp = comdb2_insert_timestamp")" "100" \
+    "odh1 rows lost their update time"
+touchrows
+assertres "$(odh2rows)" "0" "writes after the downgrade are odh1"
+do_verify t
+
+# A full rebuild upgrades every row back: the insert time comes along, the lost update time doesn't.
+put 1
+sql "rebuild t"
+assertres "$(sql "select a, comdb2_insert_timestamp from t order by a")" "$inserts" "odh2 rows keep their insert time"
+assertres "$(sql "select count(*) from t where comdb2_update_timestamp = comdb2_insert_timestamp")" "100" \
+    "the upgrade can't recover update times"
+touchrows
+assertres "$(odh2rows)" "100" "rebuild upgraded every row to odh2"
+do_verify t
+assertcnt t 100
+
+echo "passed"
+exit 0

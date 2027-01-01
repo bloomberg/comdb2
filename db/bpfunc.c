@@ -565,6 +565,12 @@ static int exec_genid48_enable(void *tran, bpfunc_t *func, struct errstat *err)
         return -1;
     }
 
+    /* Rows written under genid48 have no time in their genids; time-based again, they'd be misread as one */
+    if (!gn->enable) {
+        errstat_set_rcstrf(err, -1, "%s -- genid48 cannot be disabled: existing genids carry no time", __func__);
+        return -1;
+    }
+
     /* Set flags: we'll actually set the format in the block processor */
     struct ireq *iq = (struct ireq *)func->info->iq;
     iq->osql_genid48_enable = gn->enable;

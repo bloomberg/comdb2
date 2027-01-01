@@ -1,0 +1,60 @@
+#!/usr/bin/env bash
+# genid48 enable on a db with odh1 and odh2 tables.  The db starts with time-based genids, so odh1
+# rows have their time in the genid and odh2 rows in their header.  After genid48 enable, odh1 rows'
+# genids can't be read as a time any more (NULL), odh2 rows keep theirs, and genid48 can't be disabled.
+bash -n "$0" || exit 1
+source ${TESTSROOTDIR}/tools/runit_common.sh
+
+dbname=$1
+[[ -z "$dbname" ]] && failexit "dbname missing"
+
+master=$(getmaster)
+[[ -z "$master" ]] && failexit "could not find master"
+
+sql() { cdb2sql --tabs ${CDB2_OPTIONS} $dbname default "$@" || failexit "failed: $*"; }
+put() { cdb2sql ${CDB2_OPTIONS} $dbname --host $master "$@" || failexit "failed: $*"; }
+nulls() { sql "select count(*) from $1 where comdb2_rowtimestamp is null or comdb2_insert_timestamp is null"; }
+
+# odh1 table t (odh2 off) and odh2 table u, under time-based genids.
+sql "create table t { `cat t.csc2` }"
+sql "insert into t(a, c) select value, value from generate_series(1, 100)"
+assertres "$(nulls t)" "0" "odh1 rows report their genid time"
+put "put tunable init_with_odh2 1"
+sql "create table u { `cat t.csc2` }"
+sql "insert into u(a, c) select value, value from generate_series(1, 100)"
+utimes=$(sql "select a, comdb2_insert_timestamp, comdb2_update_timestamp from u order by a")
+
+# genid48 enable is allowed with an odh1 table.
+put "put genid48 enable"
+sleep 2
+
+# odh1 rows' times are gone; odh2 rows keep theirs.
+assertres "$(nulls t)" "100" "odh1 rows report NULL times under genid48"
+assertres "$(sql "select a, comdb2_insert_timestamp, comdb2_update_timestamp from u order by a")" "$utimes" \
+    "odh2 rows keep their times under genid48"
+
+# New rows: none in the odh1 table, real ones in the odh2 table.
+sql "insert into t(a, c) select value, value from generate_series(101, 110)"
+sql "insert into u(a, c) select value, value from generate_series(101, 110)"
+assertres "$(nulls t)" "110" "new odh1 rows have no time under genid48"
+assertres "$(nulls u)" "0" "new odh2 rows carry their times"
+
+# Rebuilt as odh2, t's existing rows still have no time to recover; an update gives one.
+put "rebuild t"
+assertres "$(sql "select count(*) from t where comdb2_insert_timestamp is null")" "110" \
+    "rebuilt rows keep no time they never had"
+sql "update t set c = c + 1 where a <= 10"
+assertres "$(sql "select count(*) from t where a <= 10 and comdb2_update_timestamp is not null")" "10" \
+    "updates after the rebuild record an update time"
+
+# genid48 can't be disabled.
+out=$(cdb2sql ${CDB2_OPTIONS} $dbname --host $master "put genid48 disable" 2>&1)
+echo "$out" | grep -q "cannot be disabled" || failexit "genid48 disable was allowed: $out"
+
+do_verify t
+do_verify u
+assertcnt t 110
+assertcnt u 110
+
+echo "passed"
+exit 0

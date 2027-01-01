@@ -2834,6 +2834,9 @@ struct SrcList {
       unsigned isCorrelated :1;  /* True if sub-query is correlated */
       unsigned viaCoroutine :1;  /* Implemented as a co-routine */
       unsigned isRecursive :1;   /* True for recursive reference in WITH */
+#if defined(SQLITE_BUILDING_FOR_COMDB2)
+      unsigned usesOdhTime :1;   /* Reads comdb2_{row,insert,update}_timestamp */
+#endif /* defined(SQLITE_BUILDING_FOR_COMDB2) */
     } fg;
     int iCursor;      /* The VDBE cursor number used to access this table */
     Expr *pOn;        /* The ON clause of a join */
