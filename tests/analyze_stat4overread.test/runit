@@ -1,0 +1,30 @@
+#!/usr/bin/env bash
+bash -n "$0" || exit 1
+
+# ANALYZE first dumps the table's sqlite_stat4 samples to the trace file
+# (stat4dump).  The dump used to trust the sample's record header, so a header
+# declaring a field longer than the sample made it read far past the sample.
+
+source ${TESTSROOTDIR}/tools/runit_common.sh
+
+dbnm=$1
+
+cdb2sql ${CDB2_OPTIONS} $dbnm default "create table t1 (i int)" || failexit "create table"
+cdb2sql ${CDB2_OPTIONS} $dbnm default "create index t1_i on t1(i)" || failexit "create index"
+cdb2sql ${CDB2_OPTIONS} $dbnm default "insert into t1 select value from generate_series(1, 1000)" ||
+    failexit "insert"
+cdb2sql ${CDB2_OPTIONS} $dbnm default "analyze t1" || failexit "first analyze"
+
+# 8-byte sample: a 6-byte record header declaring one 1 GiB blob field
+# (serial type 0x8000000c, varint 88 80 80 80 0c), followed by 2 bytes of data
+sample="06888080800c4142"
+cdb2sql ${CDB2_OPTIONS} $dbnm default "update sqlite_stat4 set sample = x'$sample' where tbl = 't1'" ||
+    failexit "update sqlite_stat4"
+
+timeout 60 cdb2sql ${CDB2_OPTIONS} $dbnm default "analyze t1"
+rc=$?
+[[ $rc -eq 124 ]] && failexit "analyze with an oversized sample field did not finish"
+[[ $rc -ne 0 ]] && failexit "analyze with an oversized sample field failed rc $rc"
+cdb2sql ${CDB2_OPTIONS} $dbnm default "select 1" || failexit "database not available after analyze"
+
+echo "Success"
