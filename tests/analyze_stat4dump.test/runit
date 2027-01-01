@@ -1,0 +1,29 @@
+#!/usr/bin/env bash
+bash -n "$0" || exit 1
+
+# ANALYZE first dumps the table's sqlite_stat4 samples to the trace file
+# (stat4dump).  A sample whose record header is 256 bytes or longer used to
+# make that dump loop forever, so ANALYZE never returned.
+
+source ${TESTSROOTDIR}/tools/runit_common.sh
+
+dbnm=$1
+
+cdb2sql ${CDB2_OPTIONS} $dbnm default "create table t1 (i int)" || failexit "create table"
+cdb2sql ${CDB2_OPTIONS} $dbnm default "create index t1_i on t1(i)" || failexit "create index"
+cdb2sql ${CDB2_OPTIONS} $dbnm default "insert into t1 select value from generate_series(1, 1000)" ||
+    failexit "insert"
+cdb2sql ${CDB2_OPTIONS} $dbnm default "analyze t1" || failexit "first analyze"
+
+# Record header of 256 bytes: 253 NULL column types, then a 2-byte type
+# (0x80 0x00) at offsets 255 and 256
+sample="8200$(printf '00%.0s' $(seq 253))8000"
+cdb2sql ${CDB2_OPTIONS} $dbnm default "update sqlite_stat4 set sample = x'$sample' where tbl = 't1'" ||
+    failexit "update sqlite_stat4"
+
+timeout 60 cdb2sql ${CDB2_OPTIONS} $dbnm default "analyze t1"
+rc=$?
+[[ $rc -eq 124 ]] && failexit "analyze with a 256-byte sample header did not finish"
+[[ $rc -ne 0 ]] && failexit "analyze with a 256-byte sample header failed rc $rc"
+
+echo "Success"
