@@ -114,9 +114,9 @@ enum {
     NET_STATISTICS_CHANGED = 111,
     NET_PREFAULT2_OPS = 112,
     NET_FLUSH_ALL = 113,
-    NET_CHECK_SC_OK = 114,
-    NET_START_SC = 115,
-    NET_STOP_SC = 116,
+    NET_CHECK_SC_OK = 114, /* obsolete, acked for older masters */
+    NET_START_SC = 115,    /* obsolete, acked for older masters */
+    NET_STOP_SC = 116,     /* obsolete, not sent since 8.1.226; don't reuse */
     NET_ODH_OPTIONS = 117,
     NET_OSQL_BLOCK_REQ = 118, /* obsolete */
     NET_OSQL_BLOCK_RPL = 119, /* obsolete */

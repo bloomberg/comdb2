@@ -149,37 +149,17 @@ static int mark_sc_in_llmeta(struct schema_change_type *s)
 
 static int propose_sc(struct schema_change_type *s)
 {
-    /* Check that all nodes are ready to do this schema change. */
-    int rc = broadcast_sc_start(s->tablename, s->iq->sc_seed, s->iq->sc_host,
-                                time(NULL));
-    if (rc != 0) {
-        rc = SC_PROPOSE_FAIL;
-        sc_errf(s, "unable to gain agreement from all nodes to do schema "
-                   "change\n");
-        sc_errf(s, "check that all nodes are connected ('send bdb "
-                   "cluster')\n");
-    } else {
-        /* if we're not actually changing the schema then everything is fully
-         * replicated so we don't actually need all the replicants online to
-         * do this safely.  this helps save fastinit. */
-        if (!s->same_schema) {
-            if (check_sc_ok(s) != 0) {
-                rc = SC_PROPOSE_FAIL;
-            } else {
-                rc = broadcast_sc_ok();
-                if (rc != 0) {
-                    sc_errf(s, "cannot perform schema change; not all nodes "
-                               "acknowledged readiness\n");
-                    rc = SC_PROPOSE_FAIL;
-                }
-            }
-        }
+    int rc = SC_OK;
 
-        if (s->force) {
-            sc_printf(s, "Performing schema change regardless in force "
-                         "mode\n");
-            rc = SC_OK;
-        }
+    /* if we're not actually changing the schema then everything is fully
+     * replicated so we don't actually need all the replicants online to
+     * do this safely.  this helps save fastinit. */
+    if (!s->same_schema && check_sc_ok(s) != 0)
+        rc = SC_PROPOSE_FAIL;
+
+    if (s->force) {
+        sc_printf(s, "Performing schema change regardless in force mode\n");
+        rc = SC_OK;
     }
     return rc;
 }

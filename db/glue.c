@@ -3358,59 +3358,12 @@ static void net_close_all_dbs(void *hndl, void *uptr, char *fromnode,
     net_ack_message(hndl, rc == 0 ? 0 : 1);
 }
 
-struct net_sc_msg {
-    char table[MAXTABLELEN + 1];
-    uint64_t seed;
-    int64_t time;
-    char host[1];
-};
-
-static void net_start_sc(void *hndl, void *uptr, char *fromnode,
-                         struct interned_string *frominterned,
-                         int usertype, void *dtap, int dtalen, uint8_t is_tcp)
+/* NET_START_SC and NET_CHECK_SC_OK are no longer sent.  Older masters still
+ * send them before altering a legacy queue and only look at the ack. */
+static void net_ack_obsolete_sc(void *hndl, void *uptr, char *fromnode, struct interned_string *frominterned,
+                                int usertype, void *dtap, int dtalen, uint8_t is_tcp)
 {
-    struct net_sc_msg *sc;
-    bdb_state_type *bdb_state = thedb->bdb_env;
-    if (!bdb_state)
-        return;
-
-    sc = (struct net_sc_msg *)dtap;
-    sc->table[sizeof(sc->table) - 1] = '\0';
-    sc->seed = flibc_ntohll(sc->seed);
-    sc->time = flibc_ntohll(sc->time);
-
-    BDB_READLOCK("start_sc");
     net_ack_message(hndl, 0);
-    BDB_RELLOCK();
-}
-
-static void net_stop_sc(void *hndl, void *uptr, char *fromnode,
-                        struct interned_string *frominterned, int usertype,
-                        void *dtap, int dtalen, uint8_t is_tcp)
-{
-    struct net_sc_msg *sc;
-    bdb_state_type *bdb_state = thedb->bdb_env;
-    if (!bdb_state)
-        return;
-
-    sc = (struct net_sc_msg *)dtap;
-
-    sc->table[sizeof(sc->table) - 1] = '\0';
-    sc->seed = flibc_ntohll(sc->seed);
-
-    BDB_READLOCK("stop_sc");
-    net_ack_message(hndl, 0);
-    BDB_RELLOCK();
-}
-
-static void net_check_sc_ok(void *hndl, void *uptr, char *fromnode,
-                            struct interned_string *frominterned,
-                            int usertype, void *dtap, int dtalen,
-                            uint8_t is_tcp)
-{
-    int rc;
-    rc = check_sc_ok(NULL);
-    net_ack_message(hndl, rc == 0 ? 0 : 1);
 }
 
 static void net_flush_all(void *hndl, void *uptr, char *fromnode,
@@ -3761,7 +3714,6 @@ int send_to_all_nodes(void *dta, int len, int type, int waittime)
 }
 
 int gbl_msgwaittime = 10000;
-int gbl_scwaittime = 1000;
 
 /* Send an async message to the master node reminding it that I appear to be
  * incoherent and would it kindly let me know if this isn't th case anymore. */
@@ -3773,36 +3725,6 @@ int send_forgetmenot(void)
                                 NULL, 0, 0, 0);
     else
         return -1;
-}
-
-const char *get_hostname_with_crc32(bdb_state_type *bdb_state,
-                                    unsigned int hash);
-int broadcast_sc_start(const char *table, uint64_t seed, uint32_t host,
-                       time_t t)
-{
-    struct net_sc_msg *sc;
-    int len;
-    const char *from = get_hostname_with_crc32(thedb->bdb_env, host);
-    if (from == NULL) {
-        from = "unknown";
-    }
-
-    len = offsetof(struct net_sc_msg, host) + strlen(from) + 1;
-    sc = alloca(len);
-    if (table)
-        strncpy0(sc->table, table, sizeof(sc->table));
-    else
-        sc->table[0] = '\0';
-    sc->seed = flibc_htonll(seed);
-    sc->time = flibc_htonll(t);
-    strcpy(sc->host, intern(from));
-
-    return send_to_all_nodes(sc, len, NET_START_SC, gbl_scwaittime);
-}
-
-int broadcast_sc_ok(void)
-{
-    return send_to_all_nodes(NULL, 0, NET_CHECK_SC_OK, gbl_scwaittime);
 }
 
 int broadcast_procedure_op(int op, const char *name, const char *param)
@@ -4089,14 +4011,9 @@ int open_bdb_env(struct dbenv *dbenv)
         if (net_register_handler(dbenv->handle_sibling, NET_CLOSE_ALL_DBS,
                                  "close_all_dbs", net_close_all_dbs))
             return -1;
-        if (net_register_handler(dbenv->handle_sibling, NET_CHECK_SC_OK,
-                                 "check_sc_ok", net_check_sc_ok))
+        if (net_register_handler(dbenv->handle_sibling, NET_CHECK_SC_OK, "check_sc_ok", net_ack_obsolete_sc))
             return -1;
-        if (net_register_handler(dbenv->handle_sibling, NET_START_SC,
-                                 "start_sc", net_start_sc))
-            return -1;
-        if (net_register_handler(dbenv->handle_sibling, NET_STOP_SC, "stop_sc",
-                                 net_stop_sc))
+        if (net_register_handler(dbenv->handle_sibling, NET_START_SC, "start_sc", net_ack_obsolete_sc))
             return -1;
         if (net_register_handler(dbenv->handle_sibling, NET_FLUSH_ALL,
                                  "flush_all", net_flush_all))
