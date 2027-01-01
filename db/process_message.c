@@ -1952,7 +1952,10 @@ clipper_usage:
             logmsg(LOGMSG_USER, "cache retry: %u\n", ATOMIC_LOAD32(rcache_retry));
         }
 #endif
-        else if (tokcmp(tok, ltok, "autoanalyze") == 0) {
+        else if (tokcmp(tok, ltok, "lrcache") == 0) {
+            extern void lrc_print_stats(void);
+            lrc_print_stats();
+        } else if (tokcmp(tok, ltok, "autoanalyze") == 0) {
             stat_auto_analyze();
         } else if (tokcmp(tok, ltok, "alias") == 0) {
             fdb_stat_alias();

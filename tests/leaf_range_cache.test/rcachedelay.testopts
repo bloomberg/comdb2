@@ -1,0 +1,3 @@
+# The root cache on, with the delay of delay.testopts.
+rcache
+leaf_range_cache_test_delay_us 2000

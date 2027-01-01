@@ -1,0 +1,3 @@
+# The root cache on: leaf range cache misses then descend from a cached
+# root copy, and walks may copy parents into the cache from it.
+rcache

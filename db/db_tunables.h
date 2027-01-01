@@ -720,6 +720,32 @@ REGISTER_TUNABLE("inflatelog", NULL, TUNABLE_INTEGER, &gbl_inflate_log,
 REGISTER_TUNABLE("init_with_bthash", NULL, TUNABLE_INTEGER,
                  &gbl_init_with_bthash, READONLY | NOZERO, NULL, NULL, NULL,
                  NULL);
+REGISTER_TUNABLE("leaf_range_cache",
+                 "Cache of data B-tree leaf pages by genid range, for exact "
+                 "genid reads. (Default: on)",
+                 TUNABLE_BOOLEAN, &gbl_leaf_range_cache, EXPERIMENTAL, NULL, NULL, NULL, NULL);
+REGISTER_TUNABLE("leaf_range_cache_slots",
+                 "Most leaf slots one data file's leaf range cache may "
+                 "allocate, in blocks of a parent page's children; 0: "
+                 "limited only by the total for all files (see "
+                 "leaf_range_cache_mb). (Default: 0)",
+                 TUNABLE_INTEGER, &gbl_leaf_range_cache_slots, READONLY | EXPERIMENTAL, NULL, NULL, NULL, NULL);
+REGISTER_TUNABLE("leaf_range_cache_mb",
+                 "Most memory, in MB, all data files' leaf range caches may "
+                 "allocate together; 0: 1/64 of the buffer pool, at most 1/8 of "
+                 "the address space limit beyond the pool; below 0: no limit. "
+                 "Caching every leaf takes about 0.21% of the data files' size. "
+                 "(Default: 0)",
+                 TUNABLE_INTEGER, &gbl_leaf_range_cache_mb, EXPERIMENTAL | SIGNED, NULL, NULL, NULL, NULL);
+REGISTER_TUNABLE("leaf_range_cache_test_delay_us",
+                 "Pause between finding a cached leaf and locking it. Testing "
+                 "only. (Default: 0)",
+                 TUNABLE_INTEGER, &gbl_leaf_range_cache_test_delay_us, READONLY | EXPERIMENTAL | INTERNAL, NULL, NULL,
+                 NULL, NULL);
+REGISTER_TUNABLE("leaf_range_cache_test_full64",
+                 "Store every cached parent's child keys as full 64-bit keys, "
+                 "never as 32-bit offsets. Testing only. (Default: off)",
+                 TUNABLE_BOOLEAN, &gbl_leaf_range_cache_test_full64, EXPERIMENTAL | INTERNAL, NULL, NULL, NULL, NULL);
 REGISTER_TUNABLE("init_with_compr", NULL, TUNABLE_ENUM, &gbl_init_with_compr,
                  READONLY, init_with_compr_value, NULL, init_with_compr_update,
                  NULL);
