@@ -1,0 +1,1 @@
+Verify that CREATE VIEW, DROP VIEW and DROP TIME PARTITION require DDL/OP credentials when authentication is on.

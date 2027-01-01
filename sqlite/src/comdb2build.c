@@ -1776,6 +1776,9 @@ void comdb2DropPartition(Parse* pParse, Token* partition_name)
     }
     strncpy0(tp->partition_name, partition_name->z, partition_name->n + 1);
 
+    if (authenticateSC(tp->partition_name, pParse))
+        goto clean_arg;
+
     comdb2prepareNoRows(v, pParse, 0, arg, &comdb2SendBpfunc,
                         (vdbeFuncArgFree) &free_bpfunc_arg);
 
@@ -7796,6 +7799,9 @@ void comdb2_create_view(Parse *pParse, const char *view_name, int view_name_len,
         goto out;
     }
 
+    if (authenticateSC(sc->tablename, pParse))
+        goto out;
+
     sc->newcsc2 = strdup(zStmt); /* Freed by free_schema_change_type() */
     if (sc->newcsc2 == NULL) {
         setError(pParse, SQLITE_NOMEM, "Out of Memory");
@@ -7845,6 +7851,9 @@ void comdb2_drop_view(Parse *pParse, SrcList *pName)
         goto out;
     }
     memcpy(sc->tablename, pName->a[0].zName, sc->tablename_len);
+
+    if (authenticateSC(sc->tablename, pParse))
+        goto out;
 
     sc->kind = SC_DROP_VIEW;
     sc->nothrevent = 1;
