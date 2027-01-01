@@ -156,6 +156,9 @@ int add_record(struct ireq *iq, void *trans, const uint8_t *p_buf_tag_name,
     void *record = p_buf_rec;
     size_t reclen = p_buf_rec_end - p_buf_rec;
     unsigned long long vgenid = 0;
+    /* taken here so a nested add_record() (a live schema change's copy into the new table) gets none */
+    uint64_t check_bits = iq->check_bits;
+    iq->check_bits = 0;
 
     *ixfailnum = -1;
 
@@ -471,7 +474,7 @@ int add_record(struct ireq *iq, void *trans, const uint8_t *p_buf_tag_name,
         ERR("failed to reform index expressions rc %d", rc);
     }
 
-    rc = verify_check_constraints(iq->usedb, od_dta, blobs, maxblobs, 1);
+    rc = verify_check_constraints(iq->usedb, od_dta, blobs, maxblobs, check_bits);
     if (rc < 0) {
         reqerrstr(iq, ERR_INTERNAL, "Internal error during CHECK constraint");
         *opfailcode = ERR_INTERNAL;
@@ -850,6 +853,8 @@ int upd_record(struct ireq *iq, void *trans, void *primkey, int rrn,
     blob_buffer_t *add_idx_blobs = NULL;
     blob_buffer_t *del_idx_blobs = NULL;
     const char *ondisktag = (is_event_from_sc(flags)) ? ".NEW..ONDISK" : ".ONDISK";
+    uint64_t check_bits = iq->check_bits; /* see add_record() */
+    iq->check_bits = 0;
 
     *ixfailnum = -1;
 
@@ -1368,7 +1373,7 @@ int upd_record(struct ireq *iq, void *trans, void *primkey, int rrn,
         }
     }
 
-    rc = verify_check_constraints(iq->usedb, od_dta, blobs, maxblobs, 0);
+    rc = verify_check_constraints(iq->usedb, od_dta, blobs, maxblobs, check_bits);
     if (rc < 0) {
         reqerrstr(iq, ERR_INTERNAL, "Internal error during CHECK constraint");
         *opfailcode = ERR_INTERNAL;

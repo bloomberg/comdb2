@@ -1,0 +1,47 @@
+(test='1. 5.5 into an int column, stored as 5')
+[INSERT INTO t1 VALUES(5.5)] failed with rc 403 CHECK constraint violation CHECK constraint failed for 'c1' unable to add record rc = 320
+(rows inserted=1)
+(i=6)
+(test='2. text compared with a number')
+[INSERT INTO t1 VALUES('3')] failed with rc 403 CHECK constraint violation CHECK constraint failed for 'c1' unable to add record rc = 320
+[INSERT INTO t1 VALUES(3)] failed with rc 403 CHECK constraint violation CHECK constraint failed for 'c1' unable to add record rc = 320
+(test='3. CHECK results NULL, 2.5 and text')
+(rows inserted=1)
+[INSERT INTO t1 VALUES(1, 2.5, NULL)] failed with rc 403 CHECK constraint violation CHECK constraint failed for 'b' unable to add record rc = 320
+[INSERT INTO t1 VALUES(1, NULL, 'x')] failed with rc 403 CHECK constraint violation CHECK constraint failed for 'c' unable to add record rc = 320
+[INSERT INTO t1 VALUES(2, 1, '1')] failed with rc 403 CHECK constraint violation CHECK constraint failed for 'b' unable to add record rc = 320
+(i=NULL, r=NULL, s=NULL)
+(test='4. error inside a CHECK')
+[INSERT INTO t1 VALUES(-9223372036854775808)] failed with rc 304 Internal error during CHECK constraint unable to add record rc = 177
+[INSERT INTO t1 VALUES(20)] failed with rc 403 CHECK constraint violation CHECK constraint failed for 'b' unable to add record rc = 320
+(rows inserted=1)
+(i=1)
+(test='5. CHECK that calls a Lua function')
+(version='v1')
+[INSERT INTO t1 VALUES(3)] failed with rc 304 Internal error during CHECK constraint unable to add record rc = 177
+[INSERT INTO t1 VALUES(200)] failed with rc 403 CHECK constraint violation CHECK constraint failed for 'a' unable to add record rc = 320
+(test='6. auto-increment column')
+(rows inserted=1)
+(rows inserted=1)
+[INSERT INTO t1(a) VALUES(3)] failed with rc 403 CHECK constraint violation CHECK constraint failed for 'c1' unable to add record rc = 320
+(a=1, b=1)
+(a=2, b=2)
+(test='7. update that leaves a blob alone')
+(rows inserted=1)
+(rows updated=1)
+[UPDATE t1 SET i = 20] failed with rc 403 CHECK constraint violation CHECK constraint failed for 'c1' unable to update record rc = 320
+(i=2, b=x'0102')
+(test='8. upserts')
+(rows inserted=1)
+[INSERT INTO t1 VALUES(1, 20) ON CONFLICT(i) DO NOTHING] failed with rc 403 CHECK constraint violation CHECK constraint failed for 'c1' unable to add record rc = 320
+(rows inserted=0)
+[INSERT INTO t1 VALUES(1, 50) ON CONFLICT(i) DO UPDATE SET j = excluded.j] failed with rc 403 CHECK constraint violation CHECK constraint failed for 'c1' unable to update record rc = 320
+(rows inserted=1)
+[REPLACE INTO t1 VALUES(1, 70)] failed with rc 403 CHECK constraint violation CHECK constraint failed for 'c1' unable to add record rc = 320
+(i=1, j=7)
+(test='9. transaction that writes a bad row and then fixes it')
+[COMMIT] failed with rc 403 CHECK constraint violation CHECK constraint failed for 'c1' unable to add record rc = 320
+(test='10. datetime, client in another time zone')
+(rows inserted=1)
+[INSERT INTO t1 VALUES('2026-01-01T060000')] failed with rc 403 CHECK constraint violation CHECK constraint failed for 'c1' unable to add record rc = 320
+(d="2026-01-01T030000.000 UTC")

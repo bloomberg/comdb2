@@ -543,6 +543,24 @@ int osql_updstat(struct BtCursor *pCur)
     return 0;
 }
 
+/* Tell the master which CHECK constraints the row passes. Sent where the blobs are, right before the row. Not when
+ * the ops are reordered: the master then sorts all ops of a genid before its row ops, so with two updates of one row
+ * in a transaction the second row's CHECKs would go with the first. */
+static int osql_send_checks_logic(struct sqlclntstate *clnt, int nettype)
+{
+    osqlstate_t *osql = &clnt->osql;
+    if (clnt->check_bits == 0 || osql->is_reorder_on)
+        return SQLITE_OK;
+    int rc = osql_send_checks(osql->target_host, osql->rqid, osql->uuid, clnt->check_bits, nettype);
+    if (rc) {
+        logmsg(LOGMSG_ERROR, "%s:%d %s - failed to send socksql checks rc=%d\n", __FILE__, __LINE__, __func__, rc);
+        return rc;
+    }
+    osql->replicant_numops++;
+    DEBUG_PRINT_NUMOPS();
+    return SQLITE_OK;
+}
+
 /**
  * Process the sending part for insrec
  */
@@ -580,6 +598,10 @@ static int osql_send_ins_logic(struct BtCursor *pCur, struct sql_thread *thd,
             return rc;
         }
     }
+
+    rc = osql_send_checks_logic(thd->clnt, NET_OSQL_SOCK_RPL);
+    if (rc != SQLITE_OK)
+        return rc;
 
     rc = osql_send_qblobs_logic(pCur, osql, NULL, blobs, NET_OSQL_SOCK_RPL);
     if (rc != SQLITE_OK) {
@@ -640,8 +662,8 @@ static void fixup_replicate_local_seqno(struct BtCursor *pCur, const char *ondis
  * Returns SQLITE_OK if successful.
  *
  */
-int osql_insrec(struct BtCursor *pCur, struct sql_thread *thd, char *pData,
-                int nData, blob_buffer_t *blobs, int maxblobs, int flags)
+int osql_insrec(struct BtCursor *pCur, struct sql_thread *thd, char *pData, int nData, blob_buffer_t *blobs,
+                int maxblobs, int flags, int check_reject)
 {
     struct sqlclntstate *clnt = thd->clnt;
     int restarted;
@@ -653,6 +675,19 @@ int osql_insrec(struct BtCursor *pCur, struct sql_thread *thd, char *pData,
     /* limit transaction*/
     if ((rc = check_osql_capacity(thd)))
         return rc;
+
+    /* The master is sure to fail this CHECK (1-based), see sqlite3BtreeInsert(): end the statement here instead.
+     * Only if this row is the first thing the transaction sends (no session started yet: no earlier row, DDL, SELECTV
+     * or remote write; check_osql_capacity() just counted this row; no SELECTV ranges kept for COMMIT), and the master
+     * won't reorder the ops: else the master may fail an earlier op first or rerun the transaction, so let it decide.
+     */
+    if (check_reject && clnt->osql.tran_ops == 1 && !clnt->osql.sock_started && !gbl_reorder_socksql_no_deadlock &&
+        (clnt->selectv_arr == NULL || clnt->selectv_arr->size == 0)) {
+        errstat_set_rcstrf(&clnt->osql.xerr, ERR_BLOCK_FAILED + ERR_CHECK_CONSTRAINT,
+                           "CHECK constraint violation CHECK constraint failed for '%s' unable to add record rc = %d",
+                           pCur->db->check_constraints[check_reject - 1].consname, ERR_CHECK_CONSTRAINT);
+        return SQLITE_ABORT; /* the error is in osql.xerr, as for a failed commit */
+    }
 
     fixup_replicate_local_seqno(pCur, pData, clnt);
 
@@ -732,6 +767,10 @@ static int osql_send_upd_logic(struct BtCursor *pCur, struct sql_thread *thd,
             return rc;
         }
     }
+
+    rc = osql_send_checks_logic(thd->clnt, NET_OSQL_SOCK_RPL);
+    if (rc != SQLITE_OK)
+        return rc;
 
     rc = osql_send_qblobs_logic(pCur, osql, updCols, blobs, NET_OSQL_SOCK_RPL);
     if (rc != SQLITE_OK) {

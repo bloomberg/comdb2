@@ -154,3 +154,20 @@ constraints
 [INSERT INTO t2 VALUES(-1, NULL)] failed with rc 403 CHECK constraint violation CHECK constraint failed for '$CONSTRAINT_5FEADA4A' unable to add record rc = 320
 (rows inserted=1)
 (a=1, b=NULL)
+(test='13. Several CHECKs on one table')
+(rows inserted=1)
+[INSERT INTO t1 VALUES(-1, NULL)] failed with rc 403 CHECK constraint violation CHECK constraint failed for 'A' unable to add record rc = 320
+[INSERT INTO t1 VALUES(20, NULL)] failed with rc 403 CHECK constraint violation CHECK constraint failed for 'B' unable to add record rc = 320
+[INSERT INTO t1 VALUES(0, NULL)] failed with rc 403 CHECK constraint violation CHECK constraint failed for 'C' unable to add record rc = 320
+[INSERT INTO t1 VALUES(5, 2.5)] failed with rc 403 CHECK constraint violation CHECK constraint failed for 'D' unable to add record rc = 320
+[INSERT INTO t1 VALUES(20, 2.5)] failed with rc 403 CHECK constraint violation CHECK constraint failed for 'B' unable to add record rc = 320
+(rows inserted=1)
+[UPDATE t1 SET i = 0 WHERE i = 5] failed with rc 403 CHECK constraint violation CHECK constraint failed for 'C' unable to update record rc = 320
+(i=NULL, r=NULL)
+(i=5, r=NULL)
+(test='14. CHECK that calls a Lua function')
+(version='v1')
+[INSERT INTO t1 VALUES(3)] failed with rc 304 Internal error during CHECK constraint unable to add record rc = 177
+[INSERT INTO t1 VALUES(7)] failed with rc 304 Internal error during CHECK constraint unable to add record rc = 177
+(rows updated=0)
+(rows updated=0)

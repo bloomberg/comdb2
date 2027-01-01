@@ -1510,6 +1510,9 @@ struct ireq {
     int helper_thread;
     int queryid;
     int osql_flags;
+    /* CHECK constraints the replica found the next row passes (bit i = CHECK i), set by OSQL_CHECKS and
+     * consumed by the add_record()/upd_record() of that row */
+    uint64_t check_bits;
     uint32_t priority;
     int tranddl;
     int tptlock; /* need to know if we need to wrap whole txn in a view_lock */
@@ -3731,9 +3734,11 @@ int cdb2buf_fread_timeout(char *ptr, int size, int nitems, COMDB2BUF *sb, int *w
 unsigned long long verify_indexes(struct dbtable *db, uint8_t *rec,
                                   blob_buffer_t *blobs, size_t maxblobs,
                                   int is_alter);
-int verify_check_constraints(struct dbtable *table, uint8_t *rec,
-                             blob_buffer_t *blobs, size_t maxblobs,
-                             int is_alter);
+int verify_check_constraints(struct dbtable *table, uint8_t *rec, blob_buffer_t *blobs, size_t maxblobs,
+                             uint64_t replica_passed);
+uint64_t check_constraints_replica_bits(struct dbtable *table, uint8_t *rec, blob_buffer_t *blobs, size_t maxblobs,
+                                        int *reject);
+void verify_inline_thread_done(void);
 
 /* Blob mem. */
 extern comdb2bma blobmem; // blobmem for db layer

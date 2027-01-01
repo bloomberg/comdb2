@@ -612,6 +612,26 @@ REGISTER_TUNABLE(
     "Enable caching of query plans for internal sql statements (Default: on)",
     TUNABLE_BOOLEAN, &gbl_enable_internal_sql_stmt_caching, READONLY | NOARG,
     NULL, NULL, NULL, NULL);
+REGISTER_TUNABLE("check_constraints_inline",
+                 "Evaluate CHECK constraints on the thread applying the write, with each "
+                 "constraint statement prepared once per thread, instead of handing them to "
+                 "the sql thread pool, so the pool limits and injected failures do not reach them (Default: on)",
+                 TUNABLE_BOOLEAN, &gbl_check_constraints_inline, 0, NULL, NULL, NULL, NULL);
+REGISTER_TUNABLE("check_constraints_on_replica",
+                 "Replicas evaluate CHECK constraints on each row they send to the master and tell it which ones "
+                 "passed. Only CHECKs that use columns, operators, casts and built-in functions whose result "
+                 "depends only on their arguments (lower, abs, length, ...) are reported; not CHECKs that call time, "
+                 "random, guid, Lua or node functions, nor any CHECK on a table with an auto-increment column. "
+                 "In the default isolation level, an INSERT not run from Lua that fails a reported CHECK fails at the "
+                 "statement, even right after an ALTER that drops or loosens that CHECK, until the replica loads the "
+                 "new schema. "
+                 "Needs check_constraints_inline. Turn on only once every node runs a build that knows "
+                 "OSQL_CHECKS: an older master fails the transaction. (Default: off)",
+                 TUNABLE_BOOLEAN, &gbl_check_constraints_on_replica, 0, NULL, NULL, NULL, NULL);
+REGISTER_TUNABLE("check_constraints_master_recheck",
+                 "The master still evaluates the CHECK constraints a replica says passed, and logs a row where one "
+                 "fails, and replicas reject no INSERT themselves. When off, the master skips them. (Default: off)",
+                 TUNABLE_BOOLEAN, &gbl_check_constraints_master_recheck, 0, NULL, NULL, NULL, NULL);
 REGISTER_TUNABLE("enable_sql_stmt_caching",
                  "Enable caching of query plans. If followed by \"all\" will "
                  "cache all queries, including those without parameters. "

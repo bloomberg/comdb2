@@ -62,8 +62,8 @@ int osql_delrec(struct BtCursor *pCur, struct sql_thread *thd);
  * Returns SQLITE_OK if successful.
  *
  */
-int osql_insrec(struct BtCursor *pCur, struct sql_thread *thd, char *pData,
-                int nData, blob_buffer_t *blobs, int maxblobs, int flags);
+int osql_insrec(struct BtCursor *pCur, struct sql_thread *thd, char *pData, int nData, blob_buffer_t *blobs,
+                int maxblobs, int flags, int check_reject);
 
 /**
  * Process a sqlite insert row request

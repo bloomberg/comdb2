@@ -651,8 +651,7 @@ static int prepare_and_verify_newdb_record(struct convert_record_data *data,
 
     assert(data->trans != NULL);
 
-    rc = verify_check_constraints(data->iq.usedb, p_buf_data, data->wrblb,
-                                  MAXBLOBS, 1);
+    rc = verify_check_constraints(data->iq.usedb, p_buf_data, data->wrblb, MAXBLOBS, 0);
     if (rc < 0) {
         logmsg(LOGMSG_DEBUG, "%s:%d internal error during CHECK constraint\n",
                __func__, __LINE__);

@@ -1183,6 +1183,16 @@ static int lua_get_prepare_flags();
 static int lua_prepare_sql(SP, const char *sql, sqlite3_stmt **);
 static int lua_prepare_sql_with_temp_ddl(SP, const char *sql, sqlite3_stmt **);
 
+/* Every statement Lua runs is stepped here, so a replica knows the write came
+ * from Lua and leaves its CHECK failure to the master. */
+static int lua_maybe_step(struct sqlclntstate *clnt, sqlite3_stmt *stmt)
+{
+    clnt->in_lua_sql++;
+    int rc = sqlite3_maybe_step(clnt, stmt);
+    clnt->in_lua_sql--;
+    return rc;
+}
+
 /*
 ** Finalize a prepared statement from a Lua context. Clears this thread's
 ** fingerprint runtime-stats TLS slot (armed at prepare time) before
@@ -1264,7 +1274,7 @@ static struct sp_tmptbl *create_temp_table(Lua lua, const char **name)
     Pthread_mutex_init(&tmptbl->lk, NULL);
     set_tmptbl(tmptbl);
     lua_begin_step(sp->clnt, sp, stmt);
-    while ((rc = sqlite3_maybe_step(sp->clnt, stmt)) == SQLITE_ROW) {
+    while ((rc = lua_maybe_step(sp->clnt, stmt)) == SQLITE_ROW) {
         lua_another_step(sp->clnt, stmt, rc);
     }
     lua_end_step(sp->clnt, sp, stmt);
@@ -1381,7 +1391,7 @@ static int lua_sql_step(Lua lua, sqlite3_stmt *stmt)
 {
     SP sp = getsp(lua);
     struct sqlclntstate *clnt = sp->clnt;
-    int rc = sqlite3_maybe_step(clnt, stmt);
+    int rc = lua_maybe_step(clnt, stmt);
 
     if (rc == SQLITE_DONE) {
         lua_end_step(clnt, sp, stmt);
@@ -2449,7 +2459,7 @@ static int dbtable_insert(Lua lua)
     lua_pop(lua, 1); /* Keep just dbtable on stack. */
 
     lua_begin_step(sp->clnt, sp, stmt);
-    while ((rc = sqlite3_maybe_step(sp->clnt, stmt)) == SQLITE_ROW) {
+    while ((rc = lua_maybe_step(sp->clnt, stmt)) == SQLITE_ROW) {
         lua_another_step(sp->clnt, stmt, rc);
     }
     lua_end_step(sp->clnt, sp, stmt);
@@ -2526,7 +2536,7 @@ static int dbtable_copyfrom(Lua lua)
     }
 
     lua_begin_step(sp->clnt, sp, stmt);
-    while ((rc = sqlite3_maybe_step(sp->clnt, stmt)) == SQLITE_ROW) {
+    while ((rc = lua_maybe_step(sp->clnt, stmt)) == SQLITE_ROW) {
         lua_another_step(sp->clnt, stmt, rc);
     }
     lua_end_step(sp->clnt, sp, stmt);
@@ -3462,7 +3472,7 @@ static int dbstmt_exec(Lua lua)
     setup_first_sqlite_step(sp, dbstmt, 0);
     sqlite3_stmt *stmt = dbstmt->stmt;
     lua_begin_step(sp->clnt, sp, stmt);
-    while ((rc = sqlite3_maybe_step(sp->clnt, stmt)) == SQLITE_ROW) {
+    while ((rc = lua_maybe_step(sp->clnt, stmt)) == SQLITE_ROW) {
         lua_another_step(sp->clnt, stmt, rc);
     }
     lua_end_step(sp->clnt, sp, stmt);
@@ -3514,7 +3524,7 @@ static int dbstmt_emit(Lua L)
     int cols = column_count(NULL, stmt);
     int rc;
     lua_begin_step(sp->clnt, sp, stmt);
-    while ((rc = sqlite3_maybe_step(sp->clnt, stmt)) == SQLITE_ROW) {
+    while ((rc = lua_maybe_step(sp->clnt, stmt)) == SQLITE_ROW) {
         lua_another_step(sp->clnt, stmt, rc);
         if (l_send_back_row(L, stmt, cols, 0) != 0) {
             rc = -1;
@@ -3740,7 +3750,7 @@ int db_csvcopy(Lua lua)
       	  if (csv.cTerm == 0) break;
         }
         lua_begin_step(sp->clnt, sp, stmt);
-        while ((rc = sqlite3_maybe_step(sp->clnt, stmt)) == SQLITE_ROW) {
+        while ((rc = lua_maybe_step(sp->clnt, stmt)) == SQLITE_ROW) {
             lua_another_step(sp->clnt, stmt, rc);
         }
         lua_end_step(sp->clnt, sp, stmt);
@@ -3821,7 +3831,7 @@ static int db_exec(Lua lua)
     setup_first_sqlite_step(sp, dbstmt, 0);
     sqlite3 *sqldb = getdb(sp);
     lua_begin_step(sp->clnt, sp, stmt);
-    while ((rc = sqlite3_maybe_step(sp->clnt, stmt)) == SQLITE_ROW) {
+    while ((rc = lua_maybe_step(sp->clnt, stmt)) == SQLITE_ROW) {
         lua_another_step(sp->clnt, stmt, rc);
     }
     lua_end_step(sp->clnt, sp, stmt);

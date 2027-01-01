@@ -20,6 +20,7 @@ struct schema_mem {
     Mem *min;
     Mem *mout;
     int old_col0_overwrite; /* copy each result's type onto min[0], as builds before the CHECK fix did */
+    int *nondet; /* if set, the inline CHECK path stores 1 if the CHECK calls a function not on its allow-list */
 };
 
 struct mem_info {

@@ -198,6 +198,7 @@ struct comdb2_metrics_store {
     int64_t blob_cache_shrunk_bytes;
     int64_t async_dist_commit_enqueued;
     int64_t async_dist_commit_inline;
+    int64_t check_constraints_skipped;
 };
 
 static struct comdb2_metrics_store stats;
@@ -527,6 +528,8 @@ comdb2_metric gbl_metrics[] = {
      STATISTIC_INTEGER, STATISTIC_COLLECTION_TYPE_CUMULATIVE, &stats.async_dist_commit_enqueued, NULL},
     {"async_dist_commit_inline", "Commits that waited for replicants inline because that thread was full",
      STATISTIC_INTEGER, STATISTIC_COLLECTION_TYPE_CUMULATIVE, &stats.async_dist_commit_inline, NULL},
+    {"check_constraints_skipped", "CHECK constraints the master skipped because a replica said the row passes them",
+     STATISTIC_INTEGER, STATISTIC_COLLECTION_TYPE_CUMULATIVE, &stats.check_constraints_skipped, NULL},
 };
 
 const char *metric_collection_type_string(comdb2_collection_type t) {
@@ -545,6 +548,7 @@ extern int n_commits;
 extern long n_fstrap;
 extern int64_t gbl_async_dist_commit_enqueued;
 extern int64_t gbl_async_dist_commit_inline;
+extern int64_t gbl_check_constraints_skipped;
 
 /* Legacy request metrics */
 int64_t gbl_fastsql_execute_inline_params;
@@ -735,6 +739,7 @@ int refresh_metrics(void)
     stats.blob_cache_shrunk_bytes = gbl_blob_cache_shrunk_bytes;
     stats.async_dist_commit_enqueued = gbl_async_dist_commit_enqueued;
     stats.async_dist_commit_inline = gbl_async_dist_commit_inline;
+    stats.check_constraints_skipped = gbl_check_constraints_skipped;
     stats.fstraps = n_fstrap;
     stats.nonsql = n_fstrap                  /* legacy protocol over socketrequest */
                    + n_qtrap                 /* legacy protocol */

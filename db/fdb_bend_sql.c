@@ -790,7 +790,8 @@ int fdb_svc_cursor_insert(sqlclntstate *clnt, char *tblname,
 
     fdb_sequence_request(clnt, clnt->dbtran.dtran->fdb_trans.top, seq);
 
-    rc = osql_insrec(&bCur, thd, row, rowlen, rowblobs, MAXBLOBS, 0);
+    clnt->check_bits = 0; /* this row was not checked here */
+    rc = osql_insrec(&bCur, thd, row, rowlen, rowblobs, MAXBLOBS, 0, 0);
 
     Pthread_mutex_unlock(&clnt->dtran_mtx);
 
@@ -928,6 +929,7 @@ int fdb_svc_cursor_update(sqlclntstate *clnt, char *tblname,
 
     fdb_sequence_request(clnt, clnt->dbtran.dtran->fdb_trans.top, seq);
 
+    clnt->check_bits = 0; /* this row was not checked here */
     rc = osql_updrec(&bCur, thd, row, rowlen, NULL /*TODO : review updCols*/,
                      rowblobs, MAXBLOBS, 0);
 

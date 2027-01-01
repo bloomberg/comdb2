@@ -444,6 +444,7 @@ static int setup_reorder_key(blocksql_tran_t *tran, int type, osql_sess_t *sess,
     case OSQL_INSERT:
     case OSQL_INSREC:
     case OSQL_QBLOB:
+    case OSQL_CHECKS:
     case OSQL_DELIDX:
     case OSQL_INSIDX:
     case OSQL_UPDCOLS:
@@ -499,6 +500,7 @@ static int setup_reorder_key(blocksql_tran_t *tran, int type, osql_sess_t *sess,
         key->is_rec = 1;
     } /* FALL THROUGH TO NEXT CASE */
     case OSQL_QBLOB:
+    case OSQL_CHECKS:
     case OSQL_DELIDX:
     case OSQL_INSIDX:
     case OSQL_UPDCOLS: {
@@ -523,6 +525,7 @@ static int setup_reorder_key(blocksql_tran_t *tran, int type, osql_sess_t *sess,
 
     switch (type) {
     case OSQL_QBLOB:
+    case OSQL_CHECKS:
     case OSQL_DELIDX:
     case OSQL_INSIDX:
     case OSQL_UPDCOLS:
@@ -1013,6 +1016,7 @@ static int process_this_session(
     int flags = 0;
 
     iq->queryid = osql_sess_queryid(sess);
+    iq->check_bits = 0; /* a retried pass may follow one that read an OSQL_CHECKS but never applied its row */
     if (gbl_max_time_per_txn_ms)
         iq->txn_ttl_ms = gettimeofday_ms() + gbl_max_time_per_txn_ms;
 

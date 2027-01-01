@@ -880,6 +880,7 @@ struct sqlclntstate {
                                            which only tracks the local transaction */
     struct convert_failure fail_reason; /* detailed error */
     int early_retry;
+    int in_lua_sql; /* nesting depth of statements run from Lua on this clnt */
 
     /* analyze variables */
     int n_cmp_idx;
@@ -1024,6 +1025,7 @@ struct sqlclntstate {
     /* partial indexes */
     unsigned long long ins_keys;
     unsigned long long del_keys;
+    uint64_t check_bits; /* CHECK constraints the row being written passes, sent to the master */
     int has_sqliterow;
     int verify_indexes;
     void *schema_mems;
@@ -1532,6 +1534,8 @@ void clnt_to_ruleset_item_criteria(struct sqlclntstate *clnt,
 
 int dispatch_sql_query(struct sqlclntstate *);
 int dispatch_sql_query_no_wait(struct sqlclntstate *);
+int run_check_constraint_inline(struct sqlclntstate *, struct dbtable *, int);
+extern int gbl_check_constraints_inline;
 void sqlengine_appsock_done(struct sqlclntstate *);
 int send_run_error(struct sqlclntstate *, const char *err, int rc);
 void signal_clnt_as_done(struct sqlclntstate *clnt);
